@@ -1,10 +1,10 @@
-# Tilde v2
+# Tilde
 
 **Make yourself at home on Linux.** Tilde is a strictly local, durable personal assistant for Linux.
 
 It runs as a pure-TypeScript background daemon (`tilde-agentd`) over a user-private Unix socket, paired with a first-class terminal CLI and interactive TUI (`tilde`). Headless installations require only **Node.js `>=22.19.0`** and `npm` — zero GUI libraries, zero Rust, zero C++ compilers, and zero custom native addons.
 
-> **Note:** Tilde v2 (`2.0.0-alpha.1`) is under active development on the `v2` branch. The optional Tauri v2 desktop app (`tilde-desktop`) arrives in Milestone 3.
+> **Note:** Tilde `0.2.0-alpha.1` is under active development on `main`. The optional Tauri v2 desktop app (`tilde-desktop`) arrives in Milestone 3.
 
 ## Headless Install
 
@@ -92,7 +92,7 @@ npm run build        # or: npm run build:core
 npm test
 ```
 
-See the [Tilde v2 Design Specification](docs/superpowers/specs/2026-12-18-tilde-v2-design.md) for architectural details.
+See the [Design Specification](docs/superpowers/specs/2026-12-18-tilde-v2-design.md) for architectural details.
 
 ## Security & License
 

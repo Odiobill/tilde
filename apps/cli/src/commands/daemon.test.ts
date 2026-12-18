@@ -115,7 +115,7 @@ describe('tilde daemon commands', () => {
     const statusCode = await runCli(['daemon', 'status'], runningCtx);
     assert.equal(statusCode, ExitCode.Ok);
     const statusText = getRunningOut();
-    assert.match(statusText, /tilde-agentd 2\.0\.0-alpha\.1 · running · pid \d+ · on demand/);
+    assert.match(statusText, /tilde-agentd 0\.2\.0-alpha\.1 · running · pid \d+ · on demand/);
     assert.ok(statusText.includes(paths.socketPath));
   });
 
@@ -166,7 +166,7 @@ esac
     const getStatusOut = captureOutput(statusOut);
     const statusCtx = createCliContext({ env, paths, stdout: statusOut, stderr: new PassThrough() });
     assert.equal(await runCli(['daemon', 'status'], statusCtx), ExitCode.Ok);
-    assert.match(getStatusOut(), /tilde-agentd 2\.0\.0-alpha\.1 · running · pid \d+ · systemd/);
+    assert.match(getStatusOut(), /tilde-agentd 0\.2\.0-alpha\.1 · running · pid \d+ · systemd/);
     assert.ok(getStatusOut().includes(paths.socketPath));
   });
 

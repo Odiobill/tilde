@@ -82,7 +82,7 @@ describe('tilde doctor', () => {
     await fs.writeFile(path.join(binDir, 'sudo'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
 
     const fake = new FakeDaemonClient();
-    fake.respond('health', () => ({ ok: true as const, pid: 4321, version: '2.0.0-alpha.1' }));
+    fake.respond('health', () => ({ ok: true as const, pid: 4321, version: '0.2.0-alpha.1' }));
     fake.respond('auth.detectPi', () => ({
       found: true,
       path: paths.defaultPiAuthPath,
@@ -150,7 +150,7 @@ describe('tilde doctor', () => {
     );
 
     const fake = new FakeDaemonClient();
-    fake.respond('health', () => ({ ok: true as const, pid: 100, version: '2.0.0-alpha.1' }));
+    fake.respond('health', () => ({ ok: true as const, pid: 100, version: '0.2.0-alpha.1' }));
     fake.respond('auth.detectPi', () => ({
       found: false,
       path: paths.defaultPiAuthPath,

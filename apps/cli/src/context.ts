@@ -15,7 +15,7 @@ function readPackageVersion(): string {
   } catch {
     // Fall back to static package version if package.json cannot be resolved.
   }
-  return '2.0.0-alpha.1';
+  return '0.2.0-alpha.1';
 }
 
 export const CLI_VERSION = readPackageVersion();

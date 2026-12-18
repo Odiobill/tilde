@@ -102,7 +102,7 @@ describe('DaemonClient', () => {
             encodeFrame({
               jsonrpc: '2.0',
               id: received[0].id,
-              result: { ok: true, pid: 1234, version: '2.0.0-alpha.1' },
+              result: { ok: true, pid: 1234, version: '0.2.0-alpha.1' },
             }),
           );
         }
@@ -116,7 +116,7 @@ describe('DaemonClient', () => {
     const p2 = client.call('memory.get', undefined);
     const [r1, r2] = await Promise.all([p1, p2]);
 
-    assert.deepEqual(r1, { ok: true, pid: 1234, version: '2.0.0-alpha.1' });
+    assert.deepEqual(r1, { ok: true, pid: 1234, version: '0.2.0-alpha.1' });
     assert.deepEqual(r2, { content: 'second-response' });
   });
 
@@ -299,7 +299,7 @@ describe('DaemonClient', () => {
                 encodeFrame({
                   jsonrpc: '2.0',
                   id: req.id,
-                  result: { ok: true, pid: 1, version: '2.0.0-alpha.1' },
+                  result: { ok: true, pid: 1, version: '0.2.0-alpha.1' },
                 }),
               );
             }
