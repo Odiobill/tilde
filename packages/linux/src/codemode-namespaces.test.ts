@@ -164,4 +164,36 @@ describe('createLinuxCodemodeTools', () => {
       assert.ok(typeof journalRes.structuredOutput === 'object' || journalRes.isError === true);
     }
   });
+
+  it('returns toolErrorResult instead of rejecting when runUserShell or deps.profile throws', async () => {
+    const root = await makeTempDir();
+    const tools = createLinuxCodemodeTools({
+      profile: async () => {
+        throw new Error('profile probe exploded');
+      },
+    });
+    const byName = new Map<string, ToolRegistration>(tools.map((t) => [t.name, t]));
+    const api = makeFakeToolApi();
+    const ctx = BACKGROUND_CONTEXT;
+
+    const cmdTool = byName.get('linux_command')!;
+    const missingCwdRes = await cmdTool.execute(
+      { command: 'echo ok', cwd: path.join(root, 'does-not-exist') },
+      api,
+      ctx,
+    );
+    assert.equal('kind' in missingCwdRes, false);
+    if (!('kind' in missingCwdRes)) {
+      assert.equal(missingCwdRes.isError, true);
+      assert.match(missingCwdRes.diagnostics?.[0]?.message ?? '', /ENOENT|does-not-exist/);
+    }
+
+    const profileTool = byName.get('linux_machine_profile')!;
+    const profileErrRes = await profileTool.execute({}, api, ctx);
+    assert.equal('kind' in profileErrRes, false);
+    if (!('kind' in profileErrRes)) {
+      assert.equal(profileErrRes.isError, true);
+      assert.match(profileErrRes.diagnostics?.[0]?.message ?? '', /profile probe exploded/);
+    }
+  });
 });

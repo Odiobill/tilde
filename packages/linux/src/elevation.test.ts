@@ -292,5 +292,180 @@ describe('ElevationBroker', () => {
     });
     assert.equal(aborted.status, 'interrupted');
     assert.equal(aborted.exitCode, null);
+
+    // Missing pkexec binary settles cleanly as failed without hanging or unhandled rejection
+    const missingBinPlan = await store.create({
+      conversationId: 'conv-fail',
+      summary: 'Missing pkexec binary',
+      requiresRoot: true,
+      steps: [{ kind: 'shell', command: 'echo unreachable' }],
+    });
+    const missingRes = await broker.executePlan(missingBinPlan.planId, {
+      mode: 'pkexec',
+      pkexecBin: path.join(root, 'definitely-missing-pkexec'),
+    });
+    assert.equal(missingRes.status, 'failed');
+    assert.equal(missingRes.exitCode, null);
+    assert.ok((missingRes.error ?? '').length > 0);
+  });
+
+  it('preserves .log, .exit, and .sh when duplicate executePlan is rejected on settled or running plans', async () => {
+    const root = await makeTempDir();
+    const runsDir = path.join(root, 'runs');
+    const store = new PlanStore(runsDir);
+    const broker = new ElevationBroker(store, { pollIntervalMs: 25 });
+
+    const fakePkexec = path.join(root, 'fake-pkexec');
+    await fs.writeFile(fakePkexec, '#!/bin/sh\nexec "$@"\n', { mode: 0o755 });
+
+    const settledPlan = await store.create({
+      conversationId: 'conv-preserve',
+      summary: 'Already completed plan',
+      requiresRoot: true,
+      steps: [{ kind: 'shell', command: 'echo precious-log-line' }],
+    });
+    const completed = await broker.executePlan(settledPlan.planId, {
+      mode: 'pkexec',
+      pkexecBin: fakePkexec,
+    });
+    assert.equal(completed.status, 'completed');
+    const origLog = await fs.readFile(completed.logPath!, 'utf8');
+    const origExit = await fs.readFile(completed.exitPath!, 'utf8');
+    const origScript = await fs.readFile(completed.scriptPath!, 'utf8');
+    assert.match(origLog, /precious-log-line/);
+    assert.equal(origExit.trim(), '0');
+
+    for (const mode of ['pkexec', 'tty_sudo', 'none'] as const) {
+      await assert.rejects(
+        () =>
+          broker.executePlan(settledPlan.planId, {
+            mode,
+            pkexecBin: fakePkexec,
+          }),
+        (err: unknown) =>
+          err instanceof PlanAlreadySettledError && err.code === 'PLAN_ALREADY_SETTLED',
+      );
+      assert.equal(await fs.readFile(completed.logPath!, 'utf8'), origLog);
+      assert.equal(await fs.readFile(completed.exitPath!, 'utf8'), origExit);
+      assert.equal(await fs.readFile(completed.scriptPath!, 'utf8'), origScript);
+    }
+
+    // Externally running plan (different broker or pre-existing state) must also preserve .log/.exit
+    const livePlan = await store.create({
+      conversationId: 'conv-preserve',
+      summary: 'Live running plan',
+      requiresRoot: true,
+      steps: [{ kind: 'shell', command: 'echo live' }],
+    });
+    const liveLogPath = store.getLogPath(livePlan.planId);
+    const liveExitPath = store.getExitPath(livePlan.planId);
+    await fs.mkdir(runsDir, { recursive: true, mode: 0o700 });
+    await fs.writeFile(liveLogPath, 'active-stream-data\n', { mode: 0o600 });
+    await fs.writeFile(liveExitPath, '0\n', { mode: 0o600 });
+    await store.transition(livePlan.planId, 'pending', {
+      status: 'running',
+      decision: 'proceed',
+      logPath: liveLogPath,
+      exitPath: liveExitPath,
+    });
+
+    await assert.rejects(
+      () => broker.executePlan(livePlan.planId, { mode: 'tty_sudo' }),
+      (err: unknown) =>
+        err instanceof PlanAlreadySettledError && err.code === 'PLAN_ALREADY_SETTLED',
+    );
+    assert.equal(await fs.readFile(liveLogPath, 'utf8'), 'active-stream-data\n');
+    assert.equal(await fs.readFile(liveExitPath, 'utf8'), '0\n');
+  });
+
+  it('rejects concurrent tty_sudo calls on the same plan without spawning duplicate watchers', async () => {
+    const root = await makeTempDir();
+    const runsDir = path.join(root, 'runs');
+    const store = new PlanStore(runsDir);
+    const broker = new ElevationBroker(store, { pollIntervalMs: 25 });
+
+    const plan = await store.create({
+      conversationId: 'conv-concurrent-tty',
+      summary: 'Pause then attach concurrently',
+      requiresRoot: true,
+      steps: [{ kind: 'shell', command: 'echo attach' }],
+    });
+
+    await broker.executePlan(plan.planId, { mode: 'none' });
+
+    let handoffCount = 0;
+    const chunks: string[] = [];
+
+    const firstCall = broker.executePlan(plan.planId, {
+      mode: 'tty_sudo',
+      onOutput: (c) => chunks.push(c),
+      onElevationHandoff: (handoff) => {
+        handoffCount += 1;
+        setTimeout(() => {
+          void (async () => {
+            await fs.writeFile(handoff.logPath, 'single-watcher-output\n', { mode: 0o600 });
+            await new Promise((resolve) => setTimeout(resolve, 40));
+            await fs.writeFile(handoff.exitPath, '0\n', { mode: 0o600 });
+          })();
+        }, 30);
+      },
+    });
+
+    const secondCall = broker.executePlan(plan.planId, {
+      mode: 'tty_sudo',
+      onElevationHandoff: () => {
+        handoffCount += 1;
+      },
+    });
+
+    const [firstResult, secondResult] = await Promise.allSettled([firstCall, secondCall]);
+
+    assert.equal(handoffCount, 1);
+    assert.equal(firstResult.status, 'fulfilled');
+    if (firstResult.status === 'fulfilled') {
+      assert.equal(firstResult.value.status, 'completed');
+      assert.equal(firstResult.value.exitCode, 0);
+    }
+    assert.equal(secondResult.status, 'rejected');
+    if (secondResult.status === 'rejected') {
+      assert.ok(secondResult.reason instanceof PlanAlreadySettledError);
+      assert.equal((secondResult.reason as { code?: string }).code, 'PLAN_ALREADY_SETTLED');
+    }
+    assert.equal(chunks.join(''), 'single-watcher-output\n');
+  });
+
+  it('serializes drainLog when abort fires during active tty_sudo log streaming without duplicating chunks', async () => {
+    const root = await makeTempDir();
+    const runsDir = path.join(root, 'runs');
+    const store = new PlanStore(runsDir);
+    const broker = new ElevationBroker(store, { pollIntervalMs: 15 });
+
+    const plan = await store.create({
+      conversationId: 'conv-abort-race',
+      summary: 'Abort during log stream',
+      requiresRoot: true,
+      steps: [{ kind: 'shell', command: 'echo stream' }],
+    });
+
+    const controller = new AbortController();
+    const chunks: string[] = [];
+    const expectedLine = 'line-0123456789\n'.repeat(20);
+
+    const settled = await broker.executePlan(plan.planId, {
+      mode: 'tty_sudo',
+      signal: controller.signal,
+      onOutput: (c) => chunks.push(c),
+      onElevationHandoff: (handoff) => {
+        void (async () => {
+          await fs.writeFile(handoff.logPath, expectedLine, { mode: 0o600 });
+          await fs.appendFile(handoff.logPath, 'tail-part\n');
+          controller.abort();
+        })();
+      },
+    });
+
+    assert.equal(settled.status, 'interrupted');
+    assert.equal(chunks.join(''), `${expectedLine}tail-part\n`);
+    assert.equal(settled.outputTail, `${expectedLine}tail-part\n`);
   });
 });

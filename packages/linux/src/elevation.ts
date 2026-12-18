@@ -44,6 +44,7 @@ export class ElevationBroker {
   private readonly planStore: PlanStore;
   private readonly maxOutputTailBytes: number;
   private readonly pollIntervalMs: number;
+  private readonly activePlanIds = new Set<string>();
 
   constructor(planStore: PlanStore, options?: ElevationBrokerOptions) {
     this.planStore = planStore;
@@ -86,24 +87,45 @@ export class ElevationBroker {
   }
 
   async executePlan(planId: string, options: ExecutePlanOptions): Promise<PlanCheckPayload> {
-    const existing = await this.planStore.get(planId);
-    if (!existing) {
-      throw new PlanNotFoundError(planId);
+    if (this.activePlanIds.has(planId)) {
+      throw new PlanAlreadySettledError(planId, 'running', ['pending', 'awaiting_elevation']);
     }
+    this.activePlanIds.add(planId);
 
-    if (!existing.requiresRoot) {
-      return await this.executeUserPlan(existing, options);
+    try {
+      const existing = await this.planStore.get(planId);
+      if (!existing) {
+        throw new PlanNotFoundError(planId);
+      }
+
+      if (!existing.requiresRoot) {
+        return await this.executeUserPlan(existing, options);
+      }
+
+      if (options.mode === 'none') {
+        return await this.pauseAwaitingElevation(existing);
+      }
+
+      if (options.mode === 'pkexec') {
+        return await this.executePkexecPlan(existing, options);
+      }
+
+      return await this.executeTtySudoPlan(existing, options);
+    } finally {
+      this.activePlanIds.delete(planId);
     }
+  }
 
-    if (options.mode === 'none') {
-      return await this.pauseAwaitingElevation(existing);
-    }
-
-    if (options.mode === 'pkexec') {
-      return await this.executePkexecPlan(existing, options);
-    }
-
-    return await this.executeTtySudoPlan(existing, options);
+  private getPlanArtifactPaths(planId: string): {
+    scriptPath: string;
+    logPath: string;
+    exitPath: string;
+  } {
+    return {
+      scriptPath: this.planStore.getScriptPath(planId),
+      logPath: this.planStore.getLogPath(planId),
+      exitPath: this.planStore.getExitPath(planId),
+    };
   }
 
   private async prepareScriptAndLog(plan: PlanCheckPayload): Promise<{
@@ -112,9 +134,7 @@ export class ElevationBroker {
     exitPath: string;
   }> {
     await ensurePrivateDir(this.planStore.runsDir);
-    const scriptPath = this.planStore.getScriptPath(plan.planId);
-    const logPath = this.planStore.getLogPath(plan.planId);
-    const exitPath = this.planStore.getExitPath(plan.planId);
+    const { scriptPath, logPath, exitPath } = this.getPlanArtifactPaths(plan.planId);
 
     const scriptContent = renderPlanShellScript(plan.steps);
     await writeFileAtomically(scriptPath, scriptContent, 0o700);
@@ -125,8 +145,8 @@ export class ElevationBroker {
   }
 
   private async pauseAwaitingElevation(plan: PlanCheckPayload): Promise<PlanCheckPayload> {
-    const { scriptPath, logPath, exitPath } = await this.prepareScriptAndLog(plan);
-    return await this.planStore.transition(plan.planId, ['pending', 'awaiting_elevation'], {
+    const { scriptPath, logPath, exitPath } = this.getPlanArtifactPaths(plan.planId);
+    const paused = await this.planStore.transition(plan.planId, ['pending', 'awaiting_elevation'], {
       status: 'awaiting_elevation',
       decision: 'proceed',
       elevationMode: 'none',
@@ -134,17 +154,24 @@ export class ElevationBroker {
       logPath,
       exitPath,
     });
+
+    try {
+      await this.prepareScriptAndLog(plan);
+      return paused;
+    } catch (err) {
+      return await this.planStore.transition(plan.planId, 'awaiting_elevation', {
+        status: 'failed',
+        exitCode: null,
+        error: errorMessage(err),
+      });
+    }
   }
 
   private async executeUserPlan(
     plan: PlanCheckPayload,
     options: ExecutePlanOptions,
   ): Promise<PlanCheckPayload> {
-    await ensurePrivateDir(this.planStore.runsDir);
-    const logPath = this.planStore.getLogPath(plan.planId);
-    const exitPath = this.planStore.getExitPath(plan.planId);
-    await writeFileAtomically(logPath, '', 0o600);
-    await fs.rm(exitPath, { force: true });
+    const { logPath, exitPath } = this.getPlanArtifactPaths(plan.planId);
 
     await this.planStore.transition(plan.planId, ['pending', 'awaiting_elevation'], {
       status: 'running',
@@ -167,6 +194,19 @@ export class ElevationBroker {
     };
 
     try {
+      await ensurePrivateDir(this.planStore.runsDir);
+      await writeFileAtomically(logPath, '', 0o600);
+      await fs.rm(exitPath, { force: true });
+
+      if (options.signal?.aborted) {
+        return await this.planStore.transition(plan.planId, 'running', {
+          status: 'interrupted',
+          exitCode: null,
+          outputTail,
+          error: 'Plan execution aborted',
+        });
+      }
+
       for (const step of plan.steps) {
         if (options.signal?.aborted) {
           await logWriteQueue;
@@ -255,7 +295,7 @@ export class ElevationBroker {
     plan: PlanCheckPayload,
     options: ExecutePlanOptions,
   ): Promise<PlanCheckPayload> {
-    const { scriptPath, logPath, exitPath } = await this.prepareScriptAndLog(plan);
+    const { scriptPath, logPath, exitPath } = this.getPlanArtifactPaths(plan.planId);
 
     await this.planStore.transition(plan.planId, ['pending', 'awaiting_elevation'], {
       status: 'running',
@@ -275,10 +315,26 @@ export class ElevationBroker {
       });
     }
 
-    const pkexecBin = options.pkexecBin ?? 'pkexec';
-    const logHandle = await fs.open(logPath, 'w', 0o600);
-    await logHandle.chmod(0o600);
+    let logHandle: fs.FileHandle;
+    try {
+      await this.prepareScriptAndLog(plan);
+      logHandle = await fs.open(logPath, 'w', 0o600);
+      try {
+        await logHandle.chmod(0o600);
+      } catch (chmodErr) {
+        await logHandle.close().catch(() => undefined);
+        throw chmodErr;
+      }
+    } catch (err) {
+      return await this.planStore.transition(plan.planId, 'running', {
+        status: 'failed',
+        exitCode: null,
+        outputTail: '',
+        error: errorMessage(err),
+      });
+    }
 
+    const pkexecBin = options.pkexecBin ?? 'pkexec';
     let outputTail = '';
     let writeQueue: Promise<unknown> = Promise.resolve();
     const stdoutDecoder = new StringDecoder('utf8');
@@ -297,7 +353,7 @@ export class ElevationBroker {
         .catch(() => undefined);
     };
 
-    return await new Promise<PlanCheckPayload>((resolve) => {
+    return await new Promise<PlanCheckPayload>((resolve, reject) => {
       const child = spawn(pkexecBin, ['/bin/sh', scriptPath], {
         detached: true,
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -352,16 +408,20 @@ export class ElevationBroker {
         if (settled) return;
         settled = true;
         cleanup();
-        await pidWritePromise;
-        await writeQueue.catch(() => undefined);
-        await logHandle.close().catch(() => undefined);
-        const failed = await this.planStore.transition(plan.planId, 'running', {
-          status: 'failed',
-          exitCode: null,
-          outputTail,
-          error: errorMessage(err),
-        });
-        resolve(failed);
+        try {
+          await pidWritePromise;
+          await writeQueue;
+          await logHandle.close().catch(() => undefined);
+          const failed = await this.planStore.transition(plan.planId, 'running', {
+            status: 'failed',
+            exitCode: null,
+            outputTail,
+            error: errorMessage(err),
+          });
+          resolve(failed);
+        } catch (handlerErr) {
+          reject(handlerErr);
+        }
       });
 
       child.on('close', async (exitCode, signal) => {
@@ -369,51 +429,65 @@ export class ElevationBroker {
         settled = true;
         cleanup();
 
-        const tailOut = stdoutDecoder.end();
-        if (tailOut.length > 0) {
-          outputTail = appendTail(outputTail, tailOut, this.maxOutputTailBytes);
-          options.onOutput?.(tailOut);
-        }
-        const tailErr = stderrDecoder.end();
-        if (tailErr.length > 0) {
-          outputTail = appendTail(outputTail, tailErr, this.maxOutputTailBytes);
-          options.onOutput?.(tailErr);
-        }
+        try {
+          const tailOut = stdoutDecoder.end();
+          if (tailOut.length > 0) {
+            outputTail = appendTail(outputTail, tailOut, this.maxOutputTailBytes);
+            options.onOutput?.(tailOut);
+          }
+          const tailErr = stderrDecoder.end();
+          if (tailErr.length > 0) {
+            outputTail = appendTail(outputTail, tailErr, this.maxOutputTailBytes);
+            options.onOutput?.(tailErr);
+          }
 
-        await pidWritePromise;
-        await writeQueue.catch(() => undefined);
-        await logHandle.close().catch(() => undefined);
+          await pidWritePromise;
+          await writeQueue;
+          await logHandle.close().catch(() => undefined);
 
-        if (options.signal?.aborted) {
-          const interrupted = await this.planStore.transition(plan.planId, 'running', {
-            status: 'interrupted',
+          if (options.signal?.aborted) {
+            const interrupted = await this.planStore.transition(plan.planId, 'running', {
+              status: 'interrupted',
+              exitCode: exitCode ?? null,
+              outputTail,
+              error: 'Plan execution aborted',
+            });
+            resolve(interrupted);
+            return;
+          }
+
+          if (exitCode !== null) {
+            await writeFileAtomically(exitPath, `${exitCode}\n`, 0o600);
+          }
+
+          const ok = exitCode === 0;
+          const result = await this.planStore.transition(plan.planId, 'running', {
+            status: ok ? 'completed' : 'failed',
             exitCode: exitCode ?? null,
             outputTail,
-            error: 'Plan execution aborted',
+            ...(ok
+              ? {}
+              : {
+                  error:
+                    signal !== null
+                      ? `pkexec terminated by signal ${signal}`
+                      : `pkexec exited with code ${exitCode}`,
+                }),
           });
-          resolve(interrupted);
-          return;
+          resolve(result);
+        } catch (handlerErr) {
+          try {
+            const failed = await this.planStore.transition(plan.planId, 'running', {
+              status: 'failed',
+              exitCode: exitCode ?? null,
+              outputTail,
+              error: errorMessage(handlerErr),
+            });
+            resolve(failed);
+          } catch {
+            reject(handlerErr);
+          }
         }
-
-        if (exitCode !== null) {
-          await writeFileAtomically(exitPath, `${exitCode}\n`, 0o600);
-        }
-
-        const ok = exitCode === 0;
-        const result = await this.planStore.transition(plan.planId, 'running', {
-          status: ok ? 'completed' : 'failed',
-          exitCode: exitCode ?? null,
-          outputTail,
-          ...(ok
-            ? {}
-            : {
-                error:
-                  signal !== null
-                    ? `pkexec terminated by signal ${signal}`
-                    : `pkexec exited with code ${exitCode}`,
-              }),
-        });
-        resolve(result);
       });
     });
   }
@@ -422,7 +496,7 @@ export class ElevationBroker {
     plan: PlanCheckPayload,
     options: ExecutePlanOptions,
   ): Promise<PlanCheckPayload> {
-    const { scriptPath, logPath, exitPath } = await this.prepareScriptAndLog(plan);
+    const { scriptPath, logPath, exitPath } = this.getPlanArtifactPaths(plan.planId);
 
     await this.planStore.transition(plan.planId, ['pending', 'awaiting_elevation'], {
       status: 'awaiting_elevation',
@@ -432,6 +506,16 @@ export class ElevationBroker {
       logPath,
       exitPath,
     });
+
+    try {
+      await this.prepareScriptAndLog(plan);
+    } catch (err) {
+      return await this.planStore.transition(plan.planId, ['awaiting_elevation', 'running'], {
+        status: 'failed',
+        exitCode: null,
+        error: errorMessage(err),
+      });
+    }
 
     const handoff: ElevationHandoff = {
       planId: plan.planId,
@@ -445,8 +529,9 @@ export class ElevationBroker {
     let bytesRead = 0;
     let outputTail = '';
     const logDecoder = new StringDecoder('utf8');
+    let drainQueue: Promise<void> = Promise.resolve();
 
-    const drainLog = async (): Promise<void> => {
+    const drainLogImpl = async (): Promise<void> => {
       let stats: Awaited<ReturnType<typeof fs.stat>>;
       try {
         stats = await fs.stat(logPath);
@@ -486,6 +571,12 @@ export class ElevationBroker {
       }
     };
 
+    const drainLog = (): Promise<void> => {
+      const next = drainQueue.then(drainLogImpl, drainLogImpl);
+      drainQueue = next.catch(() => undefined);
+      return next;
+    };
+
     const readExitCode = async (): Promise<number | undefined> => {
       try {
         const raw = await fs.readFile(exitPath, 'utf8');
@@ -509,9 +600,20 @@ export class ElevationBroker {
       let polling = false;
       let pollRequested = false;
       let finished = false;
+      let decoderEnded = false;
 
       const handleAbort = () => {
         void onAbort();
+      };
+
+      const flushDecoder = () => {
+        if (decoderEnded) return;
+        decoderEnded = true;
+        const tail = logDecoder.end();
+        if (tail.length > 0) {
+          outputTail = appendTail(outputTail, tail, this.maxOutputTailBytes);
+          options.onOutput?.(tail);
+        }
       };
 
       const cleanup = () => {
@@ -531,11 +633,7 @@ export class ElevationBroker {
         finished = true;
         cleanup();
         await drainLog().catch(() => undefined);
-        const tail = logDecoder.end();
-        if (tail.length > 0) {
-          outputTail = appendTail(outputTail, tail, this.maxOutputTailBytes);
-          options.onOutput?.(tail);
-        }
+        flushDecoder();
         try {
           const ok = exitCode === 0;
           const settled = await this.planStore.transition(
@@ -557,6 +655,7 @@ export class ElevationBroker {
       const onAbort = async () => {
         if (finished) return;
         const exitCode = await readExitCode().catch(() => undefined);
+        if (finished) return;
         if (exitCode !== undefined) {
           await finishWithExit(exitCode);
           return;
@@ -564,11 +663,7 @@ export class ElevationBroker {
         finished = true;
         cleanup();
         await drainLog().catch(() => undefined);
-        const tail = logDecoder.end();
-        if (tail.length > 0) {
-          outputTail = appendTail(outputTail, tail, this.maxOutputTailBytes);
-          options.onOutput?.(tail);
-        }
+        flushDecoder();
         try {
           const interrupted = await this.planStore.transition(
             plan.planId,
@@ -597,7 +692,9 @@ export class ElevationBroker {
           do {
             pollRequested = false;
             await drainLog();
+            if (finished) return;
             const exitCode = await readExitCode();
+            if (finished) return;
             if (exitCode !== undefined) {
               await finishWithExit(exitCode);
               return;

@@ -342,13 +342,18 @@ export function createLinuxCodemodeTools(deps: LinuxCodemodeDeps): ToolRegistrat
         return toolErrorResult(`${verdict.code}: ${verdict.reason}`);
       }
 
-      const result = await runUserShell({
-        command: args.command,
-        cwd: args.cwd,
-        timeoutMs: args.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS,
-        maxOutputBytes: args.maxOutputBytes,
-        signal: context.abortSignal,
-      });
+      let result;
+      try {
+        result = await runUserShell({
+          command: args.command,
+          cwd: args.cwd,
+          timeoutMs: args.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS,
+          maxOutputBytes: args.maxOutputBytes,
+          signal: context.abortSignal,
+        });
+      } catch (err) {
+        return toolErrorResult(errorMessage(err));
+      }
 
       const structuredOutput = {
         exitCode: result.exitCode,
@@ -390,7 +395,12 @@ export function createLinuxCodemodeTools(deps: LinuxCodemodeDeps): ToolRegistrat
     parameters: linuxMachineProfileParameters,
     structuredOutputSchema: linuxMachineProfileOutput,
     async execute() {
-      const profile = await deps.profile();
+      let profile: MachineProfile;
+      try {
+        profile = await deps.profile();
+      } catch (err) {
+        return toolErrorResult(errorMessage(err));
+      }
       const structuredOutput = {
         hostname: profile.hostname,
         distro: {
