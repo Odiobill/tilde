@@ -14,7 +14,11 @@ import type {
 } from '@tilde/protocol';
 import { createCliContext, ExitCode } from '../context.js';
 import type { DaemonClient } from '../client.js';
-import type { HandoffRequest, HandoffResult } from '../handoff.js';
+import {
+  handoffFromPlan,
+  type HandoffRequest,
+  type HandoffResult,
+} from '../handoff.js';
 import { runTui, TildeTuiApp } from './app.js';
 import { createTuiTheme } from './theme.js';
 
@@ -1081,6 +1085,176 @@ describe('TildeTuiApp', () => {
 
     const raw = h.terminal.output();
     assert.ok(!/\x1b\[(?:48;|4[0-7]m|10[0-7]m)/.test(raw), 'must never paint terminal background');
+
+    h.terminal.type('\x04');
+    assert.equal(await runPromise, ExitCode.Ok);
+  });
+
+  it('ctrl+n clears detached plan view and keeps Editor focused', async () => {
+    const pendingPlan = makePlan({
+      planId: 'plan-stale',
+      summary: 'Pending plan on conv 1',
+      status: 'pending',
+    });
+    const h = makeTuiHarness({
+      snapshots: {
+        '1': {
+          summary: makeSummary(),
+          messages: [makeMessage()],
+          pendingPlans: [pendingPlan],
+        },
+      },
+    });
+
+    const runPromise = h.app.run();
+    await waitFor(() => h.terminal.plainOutput().includes('Pending plan on conv 1'));
+
+    h.terminal.type('\x0e');
+    await waitFor(() => h.terminal.plainOutput().includes('new conversation'));
+
+    h.terminal.type('fresh prompt');
+    h.terminal.type('\r');
+
+    await waitFor(() => h.clients[0]!.callsFor('conversations.send').length === 1);
+    assert.equal(h.clients[0]!.callsFor('plans.decide').length, 0);
+    assert.deepEqual(h.clients[0]!.callsFor('conversations.send')[0]!.params, {
+      conversationId: '99',
+      content: 'fresh prompt',
+    });
+
+    h.terminal.type('\x04');
+    assert.equal(await runPromise, ExitCode.Ok);
+  });
+
+  it('broadcast tty_sudo plan allows explicit r to run sudo here and Esc to defer to Editor', async () => {
+    const h = makeTuiHarness();
+    const runPromise = h.app.run();
+    await waitFor(() => h.terminal.plainOutput().includes('PipeWire is healthy.'));
+
+    const client = h.clients[0]!;
+    const elevatedPlan = makePlan({
+      planId: 'plan-other-action',
+      status: 'awaiting_elevation',
+      elevationMode: 'tty_sudo',
+      scriptPath: '/tmp/runs/plan-other-action.sh',
+      logPath: '/tmp/runs/plan-other-action.log',
+      exitPath: '/tmp/runs/plan-other-action.exit',
+    });
+    client.emit({
+      type: 'plan_updated',
+      conversationId: '1',
+      plan: elevatedPlan,
+      timestamp: '2026-12-18T10:03:00.000Z',
+    });
+    client.emit({
+      type: 'elevation_handoff',
+      conversationId: '1',
+      handoff: {
+        planId: elevatedPlan.planId,
+        conversationId: '1',
+        summary: elevatedPlan.summary,
+        scriptPath: elevatedPlan.scriptPath!,
+        logPath: elevatedPlan.logPath!,
+        exitPath: elevatedPlan.exitPath!,
+      },
+      timestamp: '2026-12-18T10:03:00.000Z',
+    });
+
+    await waitFor(() =>
+      h.terminal.plainOutput().includes('Waiting for sudo in another terminal'),
+    );
+    assert.equal(h.handoffCalls.length, 0);
+
+    h.terminal.type('r');
+    await waitFor(() => h.handoffCalls.length === 1);
+    assert.deepEqual(h.handoffCalls[0], handoffFromPlan(elevatedPlan));
+    await waitFor(() => client.callsFor('plans.notifyElevationStarted').length === 1);
+
+    const secondPlan = makePlan({
+      planId: 'plan-other-defer',
+      summary: 'Second remote sudo plan',
+      status: 'awaiting_elevation',
+      elevationMode: 'tty_sudo',
+      createdAt: '2026-12-18T10:04:00.000Z',
+      updatedAt: '2026-12-18T10:04:00.000Z',
+      scriptPath: '/tmp/runs/plan-other-defer.sh',
+      logPath: '/tmp/runs/plan-other-defer.log',
+      exitPath: '/tmp/runs/plan-other-defer.exit',
+    });
+    client.emit({
+      type: 'plan_updated',
+      conversationId: '1',
+      plan: secondPlan,
+      timestamp: '2026-12-18T10:04:00.000Z',
+    });
+
+    await waitFor(() => h.terminal.plainOutput().includes('Second remote sudo plan'));
+    h.terminal.type('\x1b');
+    await flushTicks();
+    h.terminal.type('still typing');
+    h.terminal.type('\r');
+
+    await waitFor(() => client.callsFor('conversations.send').length === 1);
+    assert.deepEqual(client.callsFor('conversations.send')[0]!.params, {
+      conversationId: '1',
+      content: 'still typing',
+    });
+    assert.equal(h.handoffCalls.length, 1);
+
+    h.terminal.type('\x04');
+    assert.equal(await runPromise, ExitCode.Ok);
+  });
+
+  it('in-flight plans.decide does not leak old plan into another conversation', async () => {
+    const oldPlan = makePlan({
+      planId: 'plan-old',
+      conversationId: '1',
+      summary: 'OLD_PLAN_SHOULD_NOT_LEAK',
+      requiresRoot: false,
+      status: 'pending',
+    });
+    const c1 = makeSummary({ id: '1', title: 'Conv one', updatedAt: '2026-12-18T10:10:00.000Z' });
+    const c2 = makeSummary({ id: '2', title: 'Conv two', updatedAt: '2026-12-18T10:05:00.000Z' });
+    let resolveDecide!: (value: PlanCheckPayload) => void;
+
+    const h = makeTuiHarness({
+      conversations: [c1, c2],
+      snapshots: {
+        '1': { summary: c1, messages: [makeMessage()], pendingPlans: [oldPlan] },
+        '2': {
+          summary: c2,
+          messages: [makeMessage({ id: 'm2', conversationId: '2', content: 'Clean conv two' })],
+          pendingPlans: [],
+        },
+      },
+      rpcOverride: (method) => {
+        if (method === 'plans.decide') {
+          return new Promise<PlanCheckPayload>((resolve) => {
+            resolveDecide = resolve;
+          });
+        }
+        return FALLTHROUGH;
+      },
+    });
+
+    const runPromise = h.app.run();
+    await waitFor(() => h.terminal.plainOutput().includes('OLD_PLAN_SHOULD_NOT_LEAK'));
+
+    h.terminal.type('p');
+    await waitFor(() => h.clients[0]!.callsFor('plans.decide').length === 1);
+
+    h.terminal.type('\x14');
+    await waitFor(() => h.terminal.plainOutput().includes('#2 Conv two'));
+    h.terminal.type('\x1b[B');
+    h.terminal.type('\x1b[B');
+    h.terminal.type('\r');
+    await waitFor(() => h.terminal.plainOutput().includes('Clean conv two'));
+
+    h.terminal.clearOutput();
+    resolveDecide({ ...oldPlan, status: 'completed', decision: 'proceed' });
+    await sleep(30);
+
+    assert.ok(!h.terminal.plainOutput().includes('OLD_PLAN_SHOULD_NOT_LEAK'));
 
     h.terminal.type('\x04');
     assert.equal(await runPromise, ExitCode.Ok);

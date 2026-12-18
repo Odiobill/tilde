@@ -851,7 +851,7 @@ export class TildeTuiApp {
     if (this.exiting || this.handoffInFlight || this.switcherOverlay) {
       return;
     }
-    const focusable = this.view.getFocusablePlan();
+    const focusable = this.state ? this.view.getFocusablePlan() : undefined;
     if (focusable) {
       const plan = focusable.getPlan();
       const key = planFocusKey(plan, focusable.hasNotice());
@@ -860,6 +860,32 @@ export class TildeTuiApp {
         return;
       }
     }
+
+    if (this.state) {
+      let newestOtherSudo: PlanCheckPayload | undefined;
+      for (const plan of this.state.plans.values()) {
+        if (
+          plan.status === 'awaiting_elevation' &&
+          plan.elevationMode === 'tty_sudo' &&
+          !this.ownedElevationPlanIds.has(plan.planId)
+        ) {
+          if (!newestOtherSudo || plan.createdAt >= newestOtherSudo.createdAt) {
+            newestOtherSudo = plan;
+          }
+        }
+      }
+      if (newestOtherSudo) {
+        const planView = this.view.getPlanView(newestOtherSudo.planId);
+        if (planView) {
+          const key = planFocusKey(newestOtherSudo, planView.hasNotice());
+          if (this.deferredKeys.get(newestOtherSudo.planId) !== key) {
+            this.tui.setFocus(planView);
+            return;
+          }
+        }
+      }
+    }
+
     this.tui.setFocus(this.editor);
   }
 
@@ -881,7 +907,13 @@ export class TildeTuiApp {
           : { planId, decision },
       );
 
-      if (this.state) {
+      if (this.exiting) {
+        return;
+      }
+
+      const sameConversation =
+        this.state !== undefined && this.state.summary.id === updated.conversationId;
+      if (sameConversation && this.state) {
         const plans = new Map(this.state.plans);
         plans.set(updated.planId, updated);
         this.state = { ...this.state, plans };
@@ -891,30 +923,39 @@ export class TildeTuiApp {
         this.ownedElevationPlanIds.delete(planId);
         this.handoffRequests.delete(planId);
         this.deferredKeys.delete(planId);
-        this.view.getPlanView(planId)?.setNotice(undefined);
-        this.syncView();
-        this.syncFocus();
-        this.requestRender();
+        if (sameConversation) {
+          this.view.getPlanView(planId)?.setNotice(undefined);
+          this.syncView();
+          this.syncFocus();
+          this.requestRender();
+        }
         return;
       }
 
       // Only the client whose own plans.decide returned the handoff runs sudo.
       const request = handoffFromPlan(updated);
       if (!request) {
-        this.deferredKeys.delete(planId);
-        this.syncView();
-        this.syncFocus();
-        this.requestRender();
+        if (sameConversation) {
+          this.deferredKeys.delete(planId);
+          this.syncView();
+          this.syncFocus();
+          this.requestRender();
+        }
         return;
       }
 
       this.ownedElevationPlanIds.add(planId);
       this.handoffRequests.set(planId, request);
-      this.deferredKeys.delete(planId);
-      this.syncView();
-      const planView = this.view.getPlanView(planId);
-      planView?.setElevationOwner(true);
-      planView?.setNotice(undefined);
+      if (sameConversation) {
+        this.deferredKeys.delete(planId);
+        this.syncView();
+        const planView = this.view.getPlanView(planId);
+        planView?.setElevationOwner(true);
+        planView?.setNotice(undefined);
+      }
+      if (this.exiting) {
+        return;
+      }
       await this.runHandoff(planId, request);
     } catch (err) {
       if (!this.exiting && !this.reconnecting) {

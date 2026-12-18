@@ -215,6 +215,16 @@ export class ConversationView extends Container {
     return this.planViews.get(planId);
   }
 
+  override clear(): void {
+    super.clear();
+    this.messageViews.clear();
+    this.activityViews.clear();
+    this.planViews.clear();
+    this.streamingMarkdown.setText('');
+    this.errorView.setText('');
+    this.invalidate();
+  }
+
   override render(width: number): readonly string[] {
     if (width <= 0) {
       return [];
