@@ -1,0 +1,12 @@
+[Unit]
+Description=Tilde local Linux assistant daemon
+Documentation=https://github.com/Odiobill/tilde
+
+[Service]
+Type=simple
+ExecStart=/bin/sh -lc 'exec "$0" --foreground' @TILDE_AGENTD_BIN@
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

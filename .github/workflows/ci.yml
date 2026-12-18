@@ -26,6 +26,42 @@ jobs:
           node-version: ${{ matrix.node-version }}
           cache: npm
 
-      - run: npm ci
+      - run: npm ci --ignore-scripts
+      - run: node scripts/check-headless-deps.mjs
       - run: npm run typecheck
       - run: npm test
+
+  headless-install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container: node:22-bookworm-slim
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install sudo and util-linux only
+        run: apt-get update && apt-get install -y --no-install-recommends sudo util-linux && rm -rf /var/lib/apt/lists/*
+
+      - name: Verify no native compiler toolchain is present
+        shell: sh
+        run: '! command -v gcc && ! command -v cc && ! command -v cmake && ! command -v cargo'
+
+      - name: Install and smoke-test as non-root user
+        shell: sh
+        run: |
+          set -eu
+          useradd -m -s /bin/sh tilde
+          cp -a . /home/tilde/tilde
+          chown -R tilde:tilde /home/tilde/tilde
+          sudo -u tilde -H env "HOME=/home/tilde" "PATH=/home/tilde/.local/bin:$PATH" sh -eu <<'EOF'
+            cd /home/tilde/tilde
+            ./scripts/install.sh --headless --prefix "$HOME/.local" --no-systemd
+            tilde --version
+            tilde daemon start
+            tilde daemon status
+            rc=0
+            tilde doctor --json > "$HOME/doctor.json" || rc=$?
+            test "$rc" -eq 0 -o "$rc" -eq 1
+            node -e 'const fs = require("node:fs"); const report = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); if (!report || !report.daemon || report.daemon.running !== true) { console.error(report); process.exit(1); }' "$HOME/doctor.json"
+            tilde tasks --json
+            tilde daemon stop
+          EOF
