@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -428,5 +429,79 @@ describe('renderPlanShellScript', () => {
       (err: unknown) => (err as { code?: number }).code === 23,
     );
     await assert.rejects(() => fs.stat(sentinel), { code: 'ENOENT' });
+  });
+
+  it('produces identical scripts across calls for write_file and edit_file steps', () => {
+    const steps: PlanStep[] = [
+      { kind: 'write_file', path: '/tmp/example.conf', content: 'alpha=1\nbeta=2\n' },
+      { kind: 'edit_file', path: '/tmp/example.conf', oldText: 'alpha=1', newText: 'alpha=3' },
+      { kind: 'shell', command: 'cat /tmp/example.conf' },
+    ];
+
+    const first = renderPlanShellScript(steps);
+    const second = renderPlanShellScript(steps);
+    assert.equal(second, first);
+
+    const writeHash = crypto
+      .createHash('sha256')
+      .update('TILDE_EOF')
+      .update('\0')
+      .update('alpha=1\nbeta=2\n')
+      .digest('hex')
+      .slice(0, 16);
+    assert.match(first, new RegExp(`cat <<'__TILDE_EOF_${writeHash}__'`));
+  });
+
+  it('deterministically avoids collision when content contains the first candidate delimiter', async (t) => {
+    const root = await makeTempDir();
+    const targetPath = path.join(root, 'collision.txt');
+    const collidingDigest = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+    const collidingDelimiter = '__TILDE_EOF_0123456789abcdef__';
+    const content = `before\n${collidingDelimiter}\nafter\n`;
+    const steps: PlanStep[] = [{ kind: 'write_file', path: targetPath, content }];
+
+    const origCreateHash = crypto.createHash.bind(crypto);
+    const renderWithForcedFirstCollision = (): string => {
+      let callCount = 0;
+      const hashMock = t.mock.method(crypto, 'createHash', (algorithm: string) => {
+        callCount += 1;
+        if (callCount === 1) {
+          const fakeHash = {
+            update() {
+              return fakeHash;
+            },
+            digest() {
+              return collidingDigest;
+            },
+          };
+          return fakeHash as unknown as crypto.Hash;
+        }
+        return origCreateHash(algorithm);
+      });
+      try {
+        return renderPlanShellScript(steps);
+      } finally {
+        hashMock.mock.restore();
+      }
+    };
+
+    const first = renderWithForcedFirstCollision();
+    const second = renderWithForcedFirstCollision();
+
+    assert.equal(second, first);
+    const expectedRetryHash = origCreateHash('sha256')
+      .update('TILDE_EOF')
+      .update('\0')
+      .update('1')
+      .update('\0')
+      .update(content)
+      .digest('hex')
+      .slice(0, 16);
+    assert.match(first, new RegExp(`cat <<'__TILDE_EOF_${expectedRetryHash}__'`));
+
+    const scriptPath = path.join(root, 'collision.sh');
+    await fs.writeFile(scriptPath, first, { mode: 0o700 });
+    await execFileAsync('/bin/sh', [scriptPath], { cwd: root });
+    assert.equal(await fs.readFile(targetPath, 'utf8'), content);
   });
 });

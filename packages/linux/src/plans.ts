@@ -189,9 +189,27 @@ function shellQuote(value: string): string {
 }
 
 function makeUniqueDelimiter(prefix: string, forbiddenContent: string): string {
-  let delimiter = `__${prefix}_${crypto.randomBytes(8).toString('hex')}__`;
+  const initialHash = crypto
+    .createHash('sha256')
+    .update(prefix)
+    .update('\0')
+    .update(forbiddenContent)
+    .digest('hex')
+    .slice(0, 16);
+  let delimiter = `__${prefix}_${initialHash}__`;
+  let attempt = 1;
   while (forbiddenContent.includes(delimiter)) {
-    delimiter += crypto.randomBytes(4).toString('hex');
+    const retryHash = crypto
+      .createHash('sha256')
+      .update(prefix)
+      .update('\0')
+      .update(String(attempt))
+      .update('\0')
+      .update(forbiddenContent)
+      .digest('hex')
+      .slice(0, 16);
+    delimiter = `__${prefix}_${retryHash}__`;
+    attempt += 1;
   }
   return delimiter;
 }

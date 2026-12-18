@@ -552,5 +552,37 @@ describe(
       assert.equal(await pathExists(path.join(fixture.tmpDir, 'pwned')), false);
       assert.equal(await pathExists(path.join(fixture.runsDir, 'pwned')), false);
     });
+
+    it('accepts and executes plans with write_file (trailing newline) and edit_file steps', async () => {
+      const targetRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'tilde-handoff-files-'));
+      tempDirs.push(targetRoot);
+      const targetFile = path.join(targetRoot, 'config.ini');
+
+      const steps: PlanStep[] = [
+        { kind: 'write_file', path: targetFile, content: 'mode=old\nkeep=true\n' },
+        { kind: 'edit_file', path: targetFile, oldText: 'mode=old', newText: 'mode=new' },
+      ];
+      const fixture = await createFixture(steps);
+
+      await verifyHandoffArtifacts(fixture.request, fixture.runsDir, currentUid);
+
+      const result = await runSudoHandoff(fixture.request, {
+        runsDir: fixture.runsDir,
+        env: process.env,
+        sudoBin: fixture.sudoBin,
+        setsidBin: realSetsid!,
+        uid: currentUid,
+        hasTty: true,
+      });
+
+      assert.equal(result.status, 'started');
+      if (result.pid) {
+        spawnedPids.push(result.pid);
+      }
+
+      const exitContent = await waitForFile(fixture.request.exitPath, 3000);
+      assert.equal(exitContent, '0\n');
+      assert.equal(await fs.readFile(targetFile, 'utf8'), 'mode=new\nkeep=true\n');
+    });
   },
 );
