@@ -3,6 +3,7 @@ import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { helpText, parseCli, UsageError, type CliCommand } from './args.js';
 import { DaemonUnavailableError } from './client.js';
+import { runAsk } from './commands/ask.js';
 import { runCancel } from './commands/cancel.js';
 import { runDaemonCommand } from './commands/daemon.js';
 import { runDoctor } from './commands/doctor.js';
@@ -33,8 +34,9 @@ async function dispatchCommand(cmd: CliCommand, ctx: CliContext): Promise<number
       return await runMemory(ctx, cmd);
     case 'doctor':
       return await runDoctor(ctx, cmd);
-    case 'tui':
     case 'ask':
+      return await runAsk(ctx, cmd);
+    case 'tui':
     case 'attach':
     case 'setup':
       ctx.stderr.write(`${ctx.errStyle.accent('tilde:')} ${cmd.kind} is not implemented yet\n`);
