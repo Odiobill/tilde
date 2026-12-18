@@ -182,6 +182,38 @@ function formatPlanResultText(plan: PlanCheckPayload): string {
   });
 }
 
+function buildPlanWakeResult(
+  payload: { planId: string; status: string; error?: string },
+  text: string,
+): ToolExecutionResult<{ [key: string]: string }> {
+  const failed = payload.status === 'failed' || payload.status === 'interrupted';
+  return {
+    ...(failed ? { isError: true } : {}),
+    output: [{ type: 'text', text }],
+    details: { planId: payload.planId, status: payload.status },
+    ...(failed && payload.error
+      ? {
+          diagnostics: [
+            {
+              severity: 'error',
+              ...(payload.status === 'interrupted' ? { code: 'interrupted' } : {}),
+              message: payload.error,
+            },
+          ],
+        }
+      : {}),
+  };
+}
+
+function isTerminalPlanStatus(status: PlanStatus): boolean {
+  return (
+    status === 'completed' ||
+    status === 'failed' ||
+    status === 'skipped' ||
+    status === 'interrupted'
+  );
+}
+
 /**
  * Creates Tilde's core extension providing system prompt injection, user-env tools,
  * living memory tools, and the suspendable `propose_plan` Plan Check tool.
@@ -375,36 +407,20 @@ export function createTildeToolsExtension(deps: TildeToolsDeps): Extension {
       if (api.wake !== undefined && api.checkpoint?.planId) {
         const planId = api.checkpoint.planId;
         const latest = await deps.planStore.get(planId);
-        if (latest) {
-          const failed = latest.status === 'failed' || latest.status === 'interrupted';
-          return {
-            ...(failed ? { isError: true } : {}),
-            output: [{ type: 'text', text: formatPlanResultText(latest) }],
-            details: { planId: latest.planId, status: latest.status },
-            ...(failed && latest.error
-              ? {
-                  diagnostics: [
-                    {
-                      severity: 'error',
-                      ...(latest.status === 'interrupted' ? { code: 'interrupted' } : {}),
-                      message: latest.error,
-                    },
-                  ],
-                }
-              : {}),
-          };
+        if (latest && isTerminalPlanStatus(latest.status)) {
+          return buildPlanWakeResult(latest, formatPlanResultText(latest));
         }
 
         const signalState = await api.readSignal(PLAN_DECISION_SIGNAL, planId, context);
         if (signalState?.kind === 'value') {
           const sig = signalState.value;
-          const failed = sig.status === 'failed' || sig.status === 'interrupted';
-          return {
-            ...(failed ? { isError: true } : {}),
-            output: [{ type: 'text', text: JSON.stringify(sig) }],
-            details: { planId: sig.planId, status: sig.status },
-          };
+          return buildPlanWakeResult(sig, JSON.stringify(sig));
         }
+
+        if (latest) {
+          return buildPlanWakeResult(latest, formatPlanResultText(latest));
+        }
+
         return {
           isError: true,
           output: [{ type: 'text', text: `PLAN_NOT_FOUND: Plan "${planId}" not found after wake` }],

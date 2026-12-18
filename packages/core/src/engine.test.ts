@@ -965,4 +965,281 @@ describe('TildeEngine', () => {
     const finalPlan = await planStore.get(crashEvt.plan.planId);
     assert.equal(finalPlan?.status, 'interrupted');
   });
+
+  it('observes all resumed conversations before signalling or resuming tasks on restart so fast stream events are never dropped', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({ defaultProvider: 'faux', defaultModel: 'faux-model' });
+    const auth = createAuthManager({ paths, config, env: {} });
+    const memory = createMemoryStore(paths.memoryPath);
+
+    // Zero-latency fauxProvider (no tokensPerSecond throttling) so wake -> LLM completion happens immediately.
+    const models = buildFauxModels('faux', (ctx) => {
+      const toolResults = ctx.messages.filter((m) => m.role === 'toolResult');
+      const prompt = lastUserText(ctx);
+
+      if (toolResults.length === 0) {
+        return fauxAssistantMessage(
+          fauxToolCall('propose_plan', {
+            summary: `Parked plan for ${prompt}`,
+            requiresRoot: true,
+            steps: [{ kind: 'shell', command: 'echo never-rerun-after-crash' }],
+          }),
+          { stopReason: 'toolUse' },
+        );
+      }
+
+      const resultText = toolResults[0]!.content
+        .filter((c): c is { type: 'text'; text: string } => c.type === 'text')
+        .map((c) => c.text)
+        .join('\n');
+      return fauxAssistantMessage(`Resumed summary for ${prompt}: ${resultText}`);
+    });
+
+    const engine1 = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => models,
+    });
+    enginesToClose.push(engine1);
+    await engine1.start();
+
+    const events1: DaemonEvent[] = [];
+    engine1.subscribe((e) => events1.push(e));
+
+    const conv1 = await engine1.createConversation({ title: 'Resume Conv 1' });
+    const conv2 = await engine1.createConversation({ title: 'Resume Conv 2' });
+    const p1 = waitForEvent(events1, engine1, (e) => e.conversationId === conv1.id, 'plan_pending');
+    const p2 = waitForEvent(events1, engine1, (e) => e.conversationId === conv2.id, 'plan_pending');
+
+    await engine1.sendMessage(conv1.id, 'turn-one');
+    await engine1.sendMessage(conv2.id, 'turn-two');
+    const [pending1, pending2] = await Promise.all([p1, p2]);
+
+    const planStore = new PlanStore(paths.runsDir);
+    await Promise.all([
+      planStore.transition(pending1.plan.planId, 'pending', {
+        status: 'running',
+        decision: 'proceed',
+        pid: 999_999_98,
+      }),
+      planStore.transition(pending2.plan.planId, 'pending', {
+        status: 'running',
+        decision: 'proceed',
+        pid: 999_999_97,
+      }),
+    ]);
+
+    await engine1.close();
+
+    const engine2 = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => models,
+    });
+    enginesToClose.push(engine2);
+
+    const events2: DaemonEvent[] = [];
+    engine2.subscribe((e) => events2.push(e));
+
+    const done1 = waitForEvent(events2, engine2, (e) => e.conversationId === conv1.id, 'run_completed');
+    const done2 = waitForEvent(events2, engine2, (e) => e.conversationId === conv2.id, 'run_completed');
+
+    await engine2.start();
+    const [completed1, completed2] = await Promise.all([done1, done2]);
+
+    for (const [convId, label, completed] of [
+      [conv1.id, 'turn-one', completed1],
+      [conv2.id, 'turn-two', completed2],
+    ] as const) {
+      assert.ok(
+        events2.some((e) => e.type === 'run_started' && e.conversationId === convId),
+        `expected run_started on ${convId}`,
+      );
+      assert.ok(
+        events2.some(
+          (e) =>
+            e.type === 'activity_completed' &&
+            e.conversationId === convId &&
+            e.activity.name === 'propose_plan' &&
+            e.activity.status === 'interrupted',
+        ),
+        `expected interrupted activity_completed on ${convId}`,
+      );
+      const streamed = events2
+        .filter(
+          (e): e is Extract<DaemonEvent, { type: 'text_delta' }> =>
+            e.type === 'text_delta' && e.conversationId === convId,
+        )
+        .map((e) => e.delta)
+        .join('');
+      assert.match(streamed, new RegExp(`Resumed summary for ${label}:.*interrupted`));
+      assert.equal(completed.message?.content, streamed);
+    }
+  });
+
+  it('guards concurrent decidePlan calls and wakes parked propose_plan on tty_sudo background errors and cancelRun', async () => {
+    const { root, paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({ defaultProvider: 'faux', defaultModel: 'faux-model' });
+    const auth = createAuthManager({ paths, config, env: {} });
+    const memory = createMemoryStore(paths.memoryPath);
+
+    let rootFileCounter = 0;
+    const models = buildFauxModels('faux', (ctx) => {
+      const toolResults = ctx.messages.filter((m) => m.role === 'toolResult');
+      const prompt = lastUserText(ctx);
+
+      if (toolResults.length === 0) {
+        if (prompt.includes('concurrent-nonroot')) {
+          const target = path.join(root, `concurrent-${++rootFileCounter}.txt`);
+          return fauxAssistantMessage(
+            fauxToolCall('propose_plan', {
+              summary: 'Concurrent proceed race test',
+              requiresRoot: false,
+              steps: [{ kind: 'write_file', path: target, content: 'ok\n' }],
+            }),
+            { stopReason: 'toolUse' },
+          );
+        }
+
+        if (prompt.includes('tty-bg-error')) {
+          return fauxAssistantMessage(
+            fauxToolCall('propose_plan', {
+              summary: 'TTY sudo background failure test',
+              requiresRoot: true,
+              steps: [{ kind: 'shell', command: 'echo tty-should-fail' }],
+            }),
+            { stopReason: 'toolUse' },
+          );
+        }
+
+        if (prompt.includes('tty-bg-cancel')) {
+          return fauxAssistantMessage(
+            fauxToolCall('propose_plan', {
+              summary: 'TTY sudo cancel test',
+              requiresRoot: true,
+              steps: [{ kind: 'shell', command: 'echo tty-should-cancel' }],
+            }),
+            { stopReason: 'toolUse' },
+          );
+        }
+      }
+
+      const resultText = toolResults[0]!.content
+        .filter((c): c is { type: 'text'; text: string } => c.type === 'text')
+        .map((c) => c.text)
+        .join('\n');
+      return fauxAssistantMessage(`Plan outcome: ${resultText}`);
+    });
+
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      storage: new MemoryStorage(),
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => models,
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    const events: DaemonEvent[] = [];
+    engine.subscribe((e) => events.push(e));
+    const planStore = new PlanStore(paths.runsDir);
+
+    // 1. Concurrent decidePlan('proceed') + decidePlan('skip') race on the same planId
+    const convRace1 = await engine.createConversation({ title: 'Race Proceed/Proceed' });
+    const pRace1 = waitForEvent(events, engine, (e) => e.conversationId === convRace1.id, 'plan_pending');
+    const dRace1 = waitForEvent(events, engine, (e) => e.conversationId === convRace1.id, 'run_completed');
+    await engine.sendMessage(convRace1.id, 'Run concurrent-nonroot #1');
+    const raceEvt1 = await pRace1;
+
+    const [resA, resB] = await Promise.allSettled([
+      engine.decidePlan(raceEvt1.plan.planId, 'proceed'),
+      engine.decidePlan(raceEvt1.plan.planId, 'proceed'),
+    ]);
+    assert.equal([resA, resB].filter((r) => r.status === 'fulfilled').length, 1);
+    const rejected1 = [resA, resB].find((r): r is PromiseRejectedResult => r.status === 'rejected');
+    assert.ok(rejected1?.reason instanceof PlanAlreadySettledError);
+    await dRace1;
+
+    const convRace2 = await engine.createConversation({ title: 'Race Proceed/Skip' });
+    const pRace2 = waitForEvent(events, engine, (e) => e.conversationId === convRace2.id, 'plan_pending');
+    const dRace2 = waitForEvent(events, engine, (e) => e.conversationId === convRace2.id, 'run_completed');
+    await engine.sendMessage(convRace2.id, 'Run concurrent-nonroot #2');
+    const raceEvt2 = await pRace2;
+
+    const [resProceed, resSkip] = await Promise.allSettled([
+      engine.decidePlan(raceEvt2.plan.planId, 'proceed'),
+      engine.decidePlan(raceEvt2.plan.planId, 'skip'),
+    ]);
+    assert.equal([resProceed, resSkip].filter((r) => r.status === 'fulfilled').length, 1);
+    const rejected2 = [resProceed, resSkip].find((r): r is PromiseRejectedResult => r.status === 'rejected');
+    assert.ok(rejected2?.reason instanceof PlanAlreadySettledError);
+    await dRace2;
+
+    // 2. tty_sudo background failure after handoff wakes parked ToolTask cleanly
+    const convBgErr = await engine.createConversation({ title: 'TTY Background Error' });
+    const pBgErr = waitForEvent(events, engine, (e) => e.conversationId === convBgErr.id, 'plan_pending');
+    const handoffBgErrPromise = waitForEvent(
+      events,
+      engine,
+      (e) => e.conversationId === convBgErr.id,
+      'elevation_handoff',
+    );
+    const failedPlanEvtPromise = waitForEvent(
+      events,
+      engine,
+      (e) => e.conversationId === convBgErr.id && e.plan.status === 'failed',
+      'plan_updated',
+    );
+    const dBgErr = waitForEvent(events, engine, (e) => e.conversationId === convBgErr.id, 'run_completed');
+    await engine.sendMessage(convBgErr.id, 'Run tty-bg-error');
+    const bgErrPending = await pBgErr;
+
+    const ttyAwait = await engine.decidePlan(bgErrPending.plan.planId, 'proceed', {
+      elevationMode: 'tty_sudo',
+    });
+    assert.equal(ttyAwait.status, 'awaiting_elevation');
+    const bgErrHandoff = await handoffBgErrPromise;
+
+    // Replace exitPath with a directory so ElevationBroker's background runPoll rejects with EISDIR
+    await fs.mkdir(bgErrHandoff.handoff.exitPath);
+
+    const failedPlanEvt = await failedPlanEvtPromise;
+    assert.equal(failedPlanEvt.plan.status, 'failed');
+    assert.ok(failedPlanEvt.plan.error);
+
+    const bgErrCompleted = await dBgErr;
+    assert.match(bgErrCompleted.message?.content ?? '', /"status":"failed"/);
+    assert.equal((await planStore.get(bgErrPending.plan.planId))?.status, 'failed');
+
+    // 3. tty_sudo active handoff cancelled cleanly via cancelRun
+    const convBgCancel = await engine.createConversation({ title: 'TTY Background Cancel' });
+    const pBgCancel = waitForEvent(events, engine, (e) => e.conversationId === convBgCancel.id, 'plan_pending');
+    const dBgCancelled = waitForEvent(events, engine, (e) => e.conversationId === convBgCancel.id, 'run_cancelled');
+    await engine.sendMessage(convBgCancel.id, 'Run tty-bg-cancel');
+    const bgCancelPending = await pBgCancel;
+
+    const ttyCancelAwait = await engine.decidePlan(bgCancelPending.plan.planId, 'proceed', {
+      elevationMode: 'tty_sudo',
+    });
+    assert.equal(ttyCancelAwait.status, 'awaiting_elevation');
+
+    await engine.cancelRun(convBgCancel.id);
+    await dBgCancelled;
+
+    const afterTtyCancel = await engine.getConversation(convBgCancel.id);
+    assert.equal(afterTtyCancel.summary.status, 'idle');
+    assert.equal(afterTtyCancel.pendingPlans.length, 0);
+    assert.equal((await planStore.get(bgCancelPending.plan.planId))?.status, 'interrupted');
+  });
 });

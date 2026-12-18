@@ -475,6 +475,7 @@ export async function createTildeEngine(
 
   const planToTaskId = new Map<string, TaskId>();
   const planToCallId = new Map<string, string>();
+  const inflightPlanDecisions = new Set<string>();
   const activeElevations = new Map<string, ActiveElevationRun>();
 
   function emit(event: DaemonEvent): void {
@@ -1049,6 +1050,20 @@ export async function createTildeEngine(
         BACKGROUND_CONTEXT,
       );
 
+      const initialLive = obs.value.docs[LiveDoc.definition.kind] as
+        | { generation?: { attempt: number; message?: AssistantMessage } }
+        | undefined;
+      if (initialLive?.generation) {
+        state.lastGenerationAttempt = initialLive.generation.attempt;
+        const initialContent = initialLive.generation.message?.content ?? [];
+        for (let i = 0; i < initialContent.length; i++) {
+          const block = initialContent[i];
+          if (block?.type === 'text' && block.text.length > 0) {
+            state.streamedTextByBlock.set(i, block.text);
+          }
+        }
+      }
+
       for (const entry of obs.value.entries) {
         state.seenEntryIds.add(entry.id);
         if (AssistantEntry.is(entry)) {
@@ -1357,6 +1372,37 @@ export async function createTildeEngine(
         const inspection = await openedHarness.inspect(BACKGROUND_CONTEXT);
         const reconciledById = new Map(reconciledPlans.map((p) => [p.planId, p]));
 
+        // Scheduling is still paused here: attach observers to every referenced conversation
+        // BEFORE calling submission.wait() or signal() (both of which resume scheduling),
+        // so fast providers cannot emit partials/completions before observers attach.
+        const convIdsToObserve = new Map<number, ConversationId>();
+        for (const subRec of inspection.submissions) {
+          convIdsToObserve.set(Number(subRec.conversationId), subRec.conversationId);
+        }
+        for (const item of inspection.tasks) {
+          convIdsToObserve.set(Number(item.record.conversationId), item.record.conversationId);
+        }
+        for (const convId of convIdsToObserve.values()) {
+          await ensureObserved(convId);
+        }
+
+        const pendingSubmissionTracks: { conv: Conversation; sub: Submission }[] = [];
+        for (const subRec of inspection.submissions) {
+          const conv = await openedHarness.conversation(
+            subRec.conversationId,
+            BACKGROUND_CONTEXT,
+          );
+          const sub = await openedHarness.submission(subRec.id, BACKGROUND_CONTEXT);
+          if (conv && sub) {
+            pendingSubmissionTracks.push({ conv, sub });
+          }
+        }
+
+        const signalsToSend: {
+          taskId: TaskId;
+          planId: string;
+          payload: PlanSignalPayload;
+        }[] = [];
         for (const item of inspection.tasks) {
           const state = item.record.state;
           if (state.status !== 'sleeping' || !state.signals) {
@@ -1380,34 +1426,33 @@ export async function createTildeEngine(
               plan.status === 'skipped' ||
               plan.status === 'interrupted'
             ) {
-              const signalPayload: PlanSignalPayload = plan
-                ? toSignalPayload(plan)
-                : {
-                    planId,
-                    status: 'interrupted',
-                    error: 'Plan record missing on restart',
-                  };
-              await openedHarness.signal(
-                item.record.id,
-                PLAN_DECISION_SIGNAL,
+              signalsToSend.push({
+                taskId: item.record.id,
                 planId,
-                signalPayload,
-                BACKGROUND_CONTEXT,
-              );
+                payload: plan
+                  ? toSignalPayload(plan)
+                  : {
+                      planId,
+                      status: 'interrupted',
+                      error: 'Plan record missing on restart',
+                    },
+              });
             }
           }
         }
 
-        for (const subRec of inspection.submissions) {
-          const conv = await openedHarness.conversation(
-            subRec.conversationId,
+        for (const { conv, sub } of pendingSubmissionTracks) {
+          trackSubmission(openedHarness, conv, sub);
+        }
+
+        for (const sig of signalsToSend) {
+          await openedHarness.signal(
+            sig.taskId,
+            PLAN_DECISION_SIGNAL,
+            sig.planId,
+            sig.payload,
             BACKGROUND_CONTEXT,
           );
-          const sub = await openedHarness.submission(subRec.id, BACKGROUND_CONTEXT);
-          if (conv && sub) {
-            await ensureObserved(conv.id);
-            trackSubmission(openedHarness, conv, sub);
-          }
         }
 
         openedHarness.resume();
@@ -1649,164 +1694,236 @@ export async function createTildeEngine(
       decideOptions?: { elevationMode?: ElevationMode },
     ): Promise<PlanCheckPayload> {
       assertStarted();
-      const current = await planStore.get(planId);
-      if (!current) {
-        throw new PlanNotFoundError(planId);
-      }
-
-      if (decision === 'skip') {
-        if (activeElevations.has(planId)) {
-          throw new PlanAlreadySettledError(planId, current.status, ['pending', 'awaiting_elevation']);
-        }
-        const skipped = await planStore.transition(
-          planId,
-          ['pending', 'awaiting_elevation'],
-          { status: 'skipped', decision: 'skip' },
-        );
-        emit({
-          type: 'plan_updated',
-          conversationId: skipped.conversationId,
-          plan: skipped,
-          timestamp: nowIso(),
-        });
-        const piId = parseConversationId(skipped.conversationId);
-        if (piId !== undefined) {
-          await emitConversationUpdated(piId);
-        }
-        await signalPlanOutcome(skipped);
-        return skipped;
-      }
-
-      if (current.status !== 'pending' && current.status !== 'awaiting_elevation') {
-        throw new PlanAlreadySettledError(planId, current.status, ['pending', 'awaiting_elevation']);
-      }
-
-      if (activeElevations.has(planId)) {
+      if (inflightPlanDecisions.has(planId) || activeElevations.has(planId)) {
         throw new PlanAlreadySettledError(planId, 'running', ['pending', 'awaiting_elevation']);
       }
+      inflightPlanDecisions.add(planId);
 
-      const mode = decideOptions?.elevationMode ?? (await resolveDefaultElevationMode());
-      const controller = new AbortController();
-      const piId = parseConversationId(current.conversationId);
-      const activityId = planToCallId.get(planId) ?? planId;
+      try {
+        const current = await planStore.get(planId);
+        if (!current) {
+          throw new PlanNotFoundError(planId);
+        }
 
-      if ((!current.requiresRoot || mode === 'pkexec') && piId !== undefined && harness) {
-        try {
-          const summary = await buildSummary(harness, piId);
+        if (decision === 'skip') {
+          const skipped = await planStore.transition(
+            planId,
+            ['pending', 'awaiting_elevation'],
+            { status: 'skipped', decision: 'skip' },
+          );
           emit({
-            type: 'conversation_updated',
-            conversation: { ...summary, status: 'running' },
+            type: 'plan_updated',
+            conversationId: skipped.conversationId,
+            plan: skipped,
             timestamp: nowIso(),
           });
-        } catch {
-          // Ignore transient summary read error.
+          const piId = parseConversationId(skipped.conversationId);
+          if (piId !== undefined) {
+            await emitConversationUpdated(piId);
+          }
+          await signalPlanOutcome(skipped);
+          return skipped;
         }
-      }
 
-      let resolveTtyHandoff: ((payload: PlanCheckPayload) => void) | undefined;
-      let rejectTtyHandoff: ((err: unknown) => void) | undefined;
-      let handoffResolved = false;
+        if (current.status !== 'pending' && current.status !== 'awaiting_elevation') {
+          throw new PlanAlreadySettledError(planId, current.status, ['pending', 'awaiting_elevation']);
+        }
 
-      const isAsyncTtySudo = current.requiresRoot && mode === 'tty_sudo';
-      const ttyHandoffPromise = isAsyncTtySudo
-        ? new Promise<PlanCheckPayload>((resolve, reject) => {
-            resolveTtyHandoff = resolve;
-            rejectTtyHandoff = reject;
+        const mode = decideOptions?.elevationMode ?? (await resolveDefaultElevationMode());
+        const activeHarness = assertStarted();
+        const piId = parseConversationId(current.conversationId);
+        const summaryBeforeLaunch =
+          (!current.requiresRoot || mode === 'pkexec') && piId !== undefined
+            ? await buildSummary(activeHarness, piId).catch(() => undefined)
+            : undefined;
+
+        assertStarted();
+        const latestBeforeLaunch = await planStore.get(planId);
+        if (!latestBeforeLaunch) {
+          throw new PlanNotFoundError(planId);
+        }
+        if (
+          latestBeforeLaunch.status !== 'pending' &&
+          latestBeforeLaunch.status !== 'awaiting_elevation'
+        ) {
+          throw new PlanAlreadySettledError(planId, latestBeforeLaunch.status, [
+            'pending',
+            'awaiting_elevation',
+          ]);
+        }
+
+        const controller = new AbortController();
+        const activityId = planToCallId.get(planId) ?? planId;
+
+        let resolveTtyHandoff: ((payload: PlanCheckPayload) => void) | undefined;
+        let rejectTtyHandoff: ((err: unknown) => void) | undefined;
+        let handoffResolved = false;
+
+        const isAsyncTtySudo = current.requiresRoot && mode === 'tty_sudo';
+        const ttyHandoffPromise = isAsyncTtySudo
+          ? new Promise<PlanCheckPayload>((resolve, reject) => {
+              resolveTtyHandoff = resolve;
+              rejectTtyHandoff = reject;
+            })
+          : undefined;
+
+        const execPromise = broker
+          .executePlan(planId, {
+            mode,
+            pkexecBin: options.pkexecBin,
+            signal: controller.signal,
+            onOutput: (chunk) => {
+              emit({
+                type: 'activity_output',
+                conversationId: current.conversationId,
+                activityId,
+                chunk,
+                timestamp: nowIso(),
+              });
+            },
+            onElevationHandoff: (handoff) => {
+              const awaitingPayload: PlanCheckPayload = {
+                ...latestBeforeLaunch,
+                status: 'awaiting_elevation',
+                decision: 'proceed',
+                elevationMode: 'tty_sudo',
+                scriptPath: handoff.scriptPath,
+                logPath: handoff.logPath,
+                exitPath: handoff.exitPath,
+                updatedAt: nowIso(),
+              };
+              emit({
+                type: 'plan_updated',
+                conversationId: handoff.conversationId,
+                plan: awaitingPayload,
+                timestamp: nowIso(),
+              });
+              emit({
+                type: 'elevation_handoff',
+                conversationId: handoff.conversationId,
+                handoff,
+                timestamp: nowIso(),
+              });
+              if (piId !== undefined) {
+                void emitConversationUpdated(piId);
+              }
+              if (!handoffResolved) {
+                handoffResolved = true;
+                resolveTtyHandoff?.(awaitingPayload);
+              }
+            },
           })
-        : undefined;
+          .then(
+            async (settled) => {
+              activeElevations.delete(planId);
+              emit({
+                type: 'plan_updated',
+                conversationId: settled.conversationId,
+                plan: settled,
+                timestamp: nowIso(),
+              });
+              if (piId !== undefined) {
+                await emitConversationUpdated(piId);
+              }
+              if (settled.status !== 'awaiting_elevation') {
+                await signalPlanOutcome(settled);
+              }
+              if (isAsyncTtySudo && !handoffResolved) {
+                handoffResolved = true;
+                resolveTtyHandoff?.(settled);
+              }
+              return settled;
+            },
+            async (err) => {
+              activeElevations.delete(planId);
+              const errorMsg = err instanceof Error ? err.message : String(err);
 
-      const execPromise = broker
-        .executePlan(planId, {
+              if (isAsyncTtySudo && handoffResolved) {
+                let latest = await planStore.get(planId).catch(() => undefined);
+                if (
+                  latest &&
+                  (latest.status === 'pending' ||
+                    latest.status === 'awaiting_elevation' ||
+                    latest.status === 'running')
+                ) {
+                  latest = await planStore
+                    .transition(planId, ['pending', 'awaiting_elevation', 'running'], {
+                      status: 'failed',
+                      exitCode: null,
+                      error: errorMsg,
+                    })
+                    .catch(() => latest);
+                }
+
+                const settledFailure: PlanCheckPayload =
+                  latest &&
+                  (latest.status === 'completed' ||
+                    latest.status === 'failed' ||
+                    latest.status === 'skipped' ||
+                    latest.status === 'interrupted')
+                    ? latest
+                    : {
+                        ...(latest ?? latestBeforeLaunch),
+                        status: 'failed',
+                        decision: 'proceed',
+                        elevationMode: mode,
+                        exitCode: null,
+                        error: errorMsg,
+                        updatedAt: nowIso(),
+                      };
+
+                emit({
+                  type: 'plan_updated',
+                  conversationId: settledFailure.conversationId,
+                  plan: settledFailure,
+                  timestamp: nowIso(),
+                });
+                if (piId !== undefined) {
+                  await emitConversationUpdated(piId);
+                }
+                if (!closing && !closed) {
+                  await signalPlanOutcome(settledFailure);
+                }
+                return settledFailure;
+              }
+
+              if (piId !== undefined) {
+                await emitConversationUpdated(piId);
+              }
+              if (isAsyncTtySudo && !handoffResolved) {
+                handoffResolved = true;
+                rejectTtyHandoff?.(err);
+              }
+              throw err;
+            },
+          );
+
+        activeElevations.set(planId, {
+          planId,
+          conversationId: current.conversationId,
+          controller,
+          promise: execPromise,
           mode,
-          pkexecBin: options.pkexecBin,
-          signal: controller.signal,
-          onOutput: (chunk) => {
-            emit({
-              type: 'activity_output',
-              conversationId: current.conversationId,
-              activityId,
-              chunk,
-              timestamp: nowIso(),
-            });
-          },
-          onElevationHandoff: (handoff) => {
-            const awaitingPayload: PlanCheckPayload = {
-              ...current,
-              status: 'awaiting_elevation',
-              decision: 'proceed',
-              elevationMode: 'tty_sudo',
-              scriptPath: handoff.scriptPath,
-              logPath: handoff.logPath,
-              exitPath: handoff.exitPath,
-              updatedAt: nowIso(),
-            };
-            emit({
-              type: 'plan_updated',
-              conversationId: handoff.conversationId,
-              plan: awaitingPayload,
-              timestamp: nowIso(),
-            });
-            emit({
-              type: 'elevation_handoff',
-              conversationId: handoff.conversationId,
-              handoff,
-              timestamp: nowIso(),
-            });
-            if (piId !== undefined) {
-              void emitConversationUpdated(piId);
-            }
-            if (!handoffResolved) {
-              handoffResolved = true;
-              resolveTtyHandoff?.(awaitingPayload);
-            }
-          },
-        })
-        .then(
-          async (settled) => {
-            activeElevations.delete(planId);
-            emit({
-              type: 'plan_updated',
-              conversationId: settled.conversationId,
-              plan: settled,
-              timestamp: nowIso(),
-            });
-            if (piId !== undefined) {
-              await emitConversationUpdated(piId);
-            }
-            if (settled.status !== 'awaiting_elevation') {
-              await signalPlanOutcome(settled);
-            }
-            if (isAsyncTtySudo && !handoffResolved) {
-              handoffResolved = true;
-              resolveTtyHandoff?.(settled);
-            }
-            return settled;
-          },
-          (err) => {
-            activeElevations.delete(planId);
-            if (isAsyncTtySudo && !handoffResolved) {
-              handoffResolved = true;
-              rejectTtyHandoff?.(err);
-            }
-            throw err;
-          },
-        );
+        });
 
-      activeElevations.set(planId, {
-        planId,
-        conversationId: current.conversationId,
-        controller,
-        promise: execPromise,
-        mode,
-      });
+        if (summaryBeforeLaunch !== undefined) {
+          emit({
+            type: 'conversation_updated',
+            conversation: { ...summaryBeforeLaunch, status: 'running' },
+            timestamp: nowIso(),
+          });
+        }
 
-      if (ttyHandoffPromise) {
-        // Keep background promise rejection observed if caller only awaits handoff.
-        execPromise.catch(() => undefined);
-        return await ttyHandoffPromise;
+        if (ttyHandoffPromise) {
+          // Keep background promise rejection observed if caller only awaits handoff.
+          execPromise.catch(() => undefined);
+          return await ttyHandoffPromise;
+        }
+
+        return await execPromise;
+      } finally {
+        inflightPlanDecisions.delete(planId);
       }
-
-      return await execPromise;
     },
 
     async notifyClientElevationStarted(planId: string, pid?: number): Promise<void> {
