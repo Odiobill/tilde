@@ -1095,4 +1095,88 @@ exit 1
       ),
     );
   });
+
+  it('does not trigger unhandledRejection when daemon disconnects during auth.startOAuth', async () => {
+    const fake = new FakeDaemonClient();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      fake.respond('auth.startOAuth', async () => {
+        fake.disconnect(new Error('socket closed'));
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        return {
+          sessionId: 's-disconnect',
+          authUrl: 'https://auth.example/disconnect',
+          instructions: 'Should not print.',
+          acceptsManualCode: true,
+        };
+      });
+
+      const { io } = makeIo();
+      await assert.rejects(
+        () =>
+          runOAuthFlow(fake, 'openai', io, {
+            openBrowser: async () => undefined,
+          }),
+        /Daemon connection closed during OAuth sign-in|Daemon disconnected/,
+      );
+
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.deepEqual(unhandled, []);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  it('cancels OAuth session on SIGINT after submitting a manual code', async () => {
+    const fake = new FakeDaemonClient();
+    let submitted = false;
+    fake.respond('auth.startOAuth', () => ({
+      sessionId: 's-sigint',
+      authUrl: 'https://auth.example/sigint',
+      instructions: 'Paste code and wait.',
+      acceptsManualCode: true,
+    }));
+    fake.respond('auth.submitOAuthCode', () => {
+      submitted = true;
+      return { accepted: true };
+    });
+    fake.respond('auth.cancelOAuth', () => ({ cancelled: true }));
+
+    const { io } = makeIo('manual-code-123\n');
+    const flowPromise = runOAuthFlow(fake, 'openai', io, {
+      openBrowser: async () => undefined,
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      const deadline = Date.now() + 1000;
+      const poll = (): void => {
+        if (submitted) {
+          resolve();
+          return;
+        }
+        if (Date.now() > deadline) {
+          reject(new Error('Timed out waiting for auth.submitOAuthCode'));
+          return;
+        }
+        setTimeout(poll, 5);
+      };
+      poll();
+    });
+
+    const sigintListenersBefore = process.listenerCount('SIGINT');
+    assert.ok(sigintListenersBefore > 0, 'SIGINT handler must be registered while waiting after submit');
+
+    process.emit('SIGINT');
+    const result = await flowPromise;
+    assert.equal(result, 'cancelled');
+
+    const cancelCall = fake.calls.find((c) => c.method === 'auth.cancelOAuth');
+    assert.ok(cancelCall);
+    assert.deepEqual(cancelCall.params, { sessionId: 's-sigint' });
+  });
 });

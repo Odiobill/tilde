@@ -229,6 +229,8 @@ async function runOAuthAttempt(
     resolveWait = resolve;
     rejectWait = reject;
   });
+  // Prevent unhandledRejection when an early exit (e.g. auth.startOAuth rejection or buffered event) skips awaiting waitPromise.
+  waitPromise.catch(() => undefined);
 
   const finishOutcome = (outcome: OAuthAttemptOutcome): void => {
     if (settled) {
@@ -256,6 +258,22 @@ async function runOAuthAttempt(
     await client
       .call('auth.cancelOAuth', { sessionId: targetSessionId })
       .catch(() => undefined);
+  };
+
+  const registerSigInt = (targetSessionId: string): void => {
+    if (onSigInt || settled) {
+      return;
+    }
+    onSigInt = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      void cancelSession(targetSessionId).finally(() => {
+        resolveWait({ type: 'cancelled' });
+      });
+    };
+    process.once('SIGINT', onSigInt);
   };
 
   const handleConnectionEvent = (event: ConnectionEvent): void => {
@@ -303,6 +321,9 @@ async function runOAuthAttempt(
     if (earlyOutcome) {
       return earlyOutcome;
     }
+    if (settled) {
+      return await waitPromise;
+    }
 
     if (start.authUrl) {
       writeLine(io, start.authUrl);
@@ -342,6 +363,8 @@ async function runOAuthAttempt(
           if (settled) {
             return;
           }
+          // readline has closed; handle Ctrl+C while awaiting completion or submitting the code.
+          registerSigInt(start.sessionId);
           const code = rawCode.trim();
           if (!code) {
             return;
@@ -385,16 +408,7 @@ async function runOAuthAttempt(
         },
       );
     } else {
-      onSigInt = () => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        void cancelSession(start.sessionId).finally(() => {
-          resolveWait({ type: 'cancelled' });
-        });
-      };
-      process.once('SIGINT', onSigInt);
+      registerSigInt(start.sessionId);
     }
 
     return await waitPromise;
