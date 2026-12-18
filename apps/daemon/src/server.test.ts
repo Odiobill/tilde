@@ -1142,6 +1142,9 @@ describe('DaemonServer & tilde-agentd IPC', () => {
       });
       assert.equal(exitCode, 0);
       await assert.rejects(() => fs.lstat(paths.socketPath), { code: 'ENOENT' });
+      await assert.rejects(() => fs.lstat(path.join(paths.dataDir, 'agentd.lock')), {
+        code: 'ENOENT',
+      });
     } finally {
       if (child.exitCode === null) {
         child.kill('SIGKILL');
@@ -1149,7 +1152,84 @@ describe('DaemonServer & tilde-agentd IPC', () => {
     }
   });
 
-  it('rejects duplicate tilde-agentd CLI process without touching live socket or state, and cleans up filtered subscriptions on disconnect', async () => {
+  it('exits 0 with pid when a duplicate tilde-agentd CLI process races against a running tilde-agentd CLI process', async () => {
+    const { root, paths } = await makeTestEnv();
+    const mainJsPath = path.resolve(import.meta.dirname, 'main.js');
+    const childEnv = {
+      ...process.env,
+      HOME: path.join(root, 'home'),
+      XDG_DATA_HOME: path.join(root, 'data'),
+      XDG_CONFIG_HOME: path.join(root, 'config'),
+      XDG_RUNTIME_DIR: path.join(root, 'runtime'),
+    };
+
+    const child1 = spawn(process.execPath, [mainJsPath], {
+      env: childEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    try {
+      const deadline = Date.now() + 10_000;
+      let client: RpcClient | undefined;
+      while (Date.now() < deadline) {
+        if (child1.exitCode !== null) {
+          throw new Error(`tilde-agentd exited prematurely with code ${child1.exitCode}`);
+        }
+        try {
+          client = await connectRpcClient(paths.socketPath);
+          break;
+        } catch {
+          await new Promise((r) => setTimeout(r, 50));
+        }
+      }
+      assert.ok(client, 'Expected primary tilde-agentd to bind Unix socket');
+
+      const child2 = spawn(process.execPath, [mainJsPath], {
+        env: childEnv,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let child2Stderr = '';
+      child2.stderr.on('data', (chunk: Buffer) => {
+        child2Stderr += chunk.toString('utf8');
+      });
+
+      const child2Code = await new Promise<number | null>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('Timed out waiting for duplicate exit')), 5_000);
+        child2.once('exit', (code) => {
+          clearTimeout(timer);
+          resolve(code);
+        });
+      });
+      assert.equal(child2Code, 0);
+      assert.equal(child2Stderr.trim(), `tilde-agentd is already running (pid ${child1.pid})`);
+
+      const lockPayload = JSON.parse(
+        await fs.readFile(path.join(paths.dataDir, 'agentd.lock'), 'utf8'),
+      ) as { pid: number };
+      assert.equal(lockPayload.pid, child1.pid);
+
+      const health = await client.call<{ ok: boolean; pid: number }>('health');
+      assert.equal(health.ok, true);
+      assert.equal(health.pid, child1.pid);
+
+      await client.close();
+      child1.kill('SIGTERM');
+      const exitCode = await new Promise<number | null>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('Timed out waiting for SIGTERM exit')), 5_000);
+        child1.once('exit', (code) => {
+          clearTimeout(timer);
+          resolve(code);
+        });
+      });
+      assert.equal(exitCode, 0);
+    } finally {
+      if (child1.exitCode === null) {
+        child1.kill('SIGKILL');
+      }
+    }
+  });
+
+  it('exits 0 for duplicate tilde-agentd CLI process without touching live socket or state, and cleans up filtered subscriptions on disconnect', async () => {
     const { root, paths } = await makeTestEnv();
     const config = createConfigStore(paths);
     await config.update({ defaultProvider: 'faux', defaultModel: 'faux-model' });
@@ -1176,7 +1256,8 @@ describe('DaemonServer & tilde-agentd IPC', () => {
     serversToStop.push(server);
     await server.start();
 
-    // Spawning a second tilde-agentd process against the live socket must exit non-zero cleanly
+    // Spawning a second tilde-agentd process against the live socket must exit 0 cleanly
+    // without touching the live socket, state, or leaving a stale lock behind.
     const mainJsPath = path.resolve(import.meta.dirname, 'main.js');
     const duplicateProc = spawn(process.execPath, [mainJsPath], {
       env: {
@@ -1201,8 +1282,11 @@ describe('DaemonServer & tilde-agentd IPC', () => {
         resolve(code);
       });
     });
-    assert.equal(dupCode, 1);
-    assert.match(dupStderr, /DAEMON_ALREADY_RUNNING/);
+    assert.equal(dupCode, 0);
+    assert.match(dupStderr, /tilde-agentd is already running/);
+    await assert.rejects(() => fs.lstat(path.join(paths.dataDir, 'agentd.lock')), {
+      code: 'ENOENT',
+    });
 
     // Original socket and conversation subscription filtering must still work cleanly
     const clientA = await connectRpcClient(paths.socketPath);
@@ -1487,5 +1571,200 @@ describe('DaemonServer & tilde-agentd IPC', () => {
       await new Promise((r) => setTimeout(r, 10));
     }
     assert.deepEqual(cancelledSessions, ['sess-pending-close']);
+  });
+
+  it('recreates its socket after the socket directory is removed', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    const auth = createAuthManager({ paths, config, env: {} });
+    const memory = createMemoryStore(paths.memoryPath);
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    const server = createDaemonServer({
+      paths,
+      engine,
+      config,
+      auth,
+      memory,
+      watchdogIntervalMs: 50,
+    });
+    serversToStop.push(server);
+    await server.start();
+
+    const clientBefore = await connectRpcClient(paths.socketPath);
+    const initialHealth = await clientBefore.call<{ ok: boolean }>('health');
+    assert.equal(initialHealth.ok, true);
+
+    await fs.rm(paths.socketDir, { recursive: true, force: true });
+
+    const deadline = Date.now() + 1_000;
+    let clientAfter: RpcClient | undefined;
+    while (Date.now() < deadline) {
+      try {
+        clientAfter = await connectRpcClient(paths.socketPath);
+        break;
+      } catch {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    }
+    assert.ok(clientAfter, 'Expected watchdog to recreate socket within 1s');
+
+    const healedHealth = await clientAfter.call<{ ok: boolean; pid: number }>('health');
+    assert.equal(healedHealth.ok, true);
+    assert.equal(healedHealth.pid, process.pid);
+
+    const socketStat = await fs.lstat(paths.socketPath);
+    assert.equal(socketStat.mode & 0o777, 0o600);
+    const dirStat = await fs.lstat(paths.socketDir);
+    assert.equal(dirStat.mode & 0o777, 0o700);
+
+    // Pre-existing client connections must remain open and functional
+    const beforeHealthAfterHeal = await clientBefore.call<{ ok: boolean }>('health');
+    assert.equal(beforeHealthAfterHeal.ok, true);
+  });
+
+  it('does not recreate socket when watchdogIntervalMs is 0', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    const auth = createAuthManager({ paths, config, env: {} });
+    const memory = createMemoryStore(paths.memoryPath);
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    const server = createDaemonServer({
+      paths,
+      engine,
+      config,
+      auth,
+      memory,
+      watchdogIntervalMs: 0,
+    });
+    serversToStop.push(server);
+    await server.start();
+
+    await fs.rm(paths.socketDir, { recursive: true, force: true });
+    await new Promise((r) => setTimeout(r, 120));
+    await assert.rejects(() => fs.lstat(paths.socketPath), { code: 'ENOENT' });
+  });
+
+  it('converges concurrent tilde-agentd CLI startups against stale lock and stale socket onto one daemon', async () => {
+    const { root, paths } = await makeTestEnv();
+    await createDeadUnixSocketFile(paths.socketPath);
+    await fs.mkdir(paths.dataDir, { recursive: true, mode: 0o700 });
+    await fs.writeFile(
+      path.join(paths.dataDir, 'agentd.lock'),
+      JSON.stringify({ pid: 999_999_999, starttime: '1' }),
+      { mode: 0o600 },
+    );
+
+    const mainJsPath = path.resolve(import.meta.dirname, 'main.js');
+    const childEnv = {
+      ...process.env,
+      HOME: path.join(root, 'home'),
+      XDG_DATA_HOME: path.join(root, 'data'),
+      XDG_CONFIG_HOME: path.join(root, 'config'),
+      XDG_RUNTIME_DIR: path.join(root, 'runtime'),
+    };
+
+    const children = [0, 1, 2].map(() =>
+      spawn(process.execPath, [mainJsPath], {
+        env: childEnv,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }),
+    );
+    const stderrs = ['', '', ''];
+    children.forEach((child, idx) => {
+      child.stderr.on('data', (chunk: Buffer) => {
+        stderrs[idx] += chunk.toString('utf8');
+      });
+    });
+
+    try {
+      const deadline = Date.now() + 10_000;
+      let client: RpcClient | undefined;
+      while (Date.now() < deadline) {
+        try {
+          client = await connectRpcClient(paths.socketPath);
+          break;
+        } catch {
+          await new Promise((r) => setTimeout(r, 30));
+        }
+      }
+      assert.ok(client, 'Expected one tilde-agentd to recover stale lock/socket and listen');
+
+      const health = await client.call<{ ok: boolean; pid: number }>('health');
+      assert.equal(health.ok, true);
+      const winnerPid = health.pid;
+      assert.ok(children.some((c) => c.pid === winnerPid));
+
+      // Both losing processes must exit 0 with already-running message naming winnerPid
+      const loserPromises = children
+        .filter((c) => c.pid !== winnerPid)
+        .map((loser) => {
+          const idx = children.indexOf(loser);
+          return new Promise<void>((resolve, reject) => {
+            if (loser.exitCode !== null) {
+              try {
+                assert.equal(loser.exitCode, 0);
+                assert.match(stderrs[idx]!, new RegExp(`tilde-agentd is already running \\(pid ${winnerPid}\\)`));
+                resolve();
+              } catch (err) {
+                reject(err);
+              }
+              return;
+            }
+            const timer = setTimeout(() => reject(new Error('Timed out waiting for loser exit')), 5_000);
+            loser.once('exit', (code) => {
+              clearTimeout(timer);
+              try {
+                assert.equal(code, 0);
+                assert.match(stderrs[idx]!, new RegExp(`tilde-agentd is already running \\(pid ${winnerPid}\\)`));
+                resolve();
+              } catch (err) {
+                reject(err);
+              }
+            });
+          });
+        });
+      await Promise.all(loserPromises);
+
+      const lockPayload = JSON.parse(
+        await fs.readFile(path.join(paths.dataDir, 'agentd.lock'), 'utf8'),
+      ) as { pid: number };
+      assert.equal(lockPayload.pid, winnerPid);
+
+      await client.close();
+      const winner = children.find((c) => c.pid === winnerPid)!;
+      winner.kill('SIGTERM');
+      const winnerExit = await new Promise<number | null>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('Timed out waiting for winner SIGTERM')), 5_000);
+        winner.once('exit', (code) => {
+          clearTimeout(timer);
+          resolve(code);
+        });
+      });
+      assert.equal(winnerExit, 0);
+    } finally {
+      for (const child of children) {
+        if (child.exitCode === null) {
+          child.kill('SIGKILL');
+        }
+      }
+    }
   });
 });

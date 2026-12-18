@@ -1,13 +1,34 @@
 #!/usr/bin/env node
-import { createAuthManager, createConfigStore, createTildeEngine } from '@tilde/core';
+import {
+  createAuthManager,
+  createConfigStore,
+  createTildeEngine,
+  type TildeEngine,
+} from '@tilde/core';
 import { createMemoryStore } from '@tilde/linux';
 import { resolveRuntimePaths } from '@tilde/protocol';
+import { acquireDaemonLock, type DaemonLock } from './lock.js';
 import { DAEMON_VERSION } from './rpc.js';
 import {
   assertDaemonSocketAvailable,
   createDaemonServer,
+  DaemonAlreadyRunningError,
   type DaemonServer,
 } from './server.js';
+
+function isDaemonAlreadyRunningError(err: unknown): err is DaemonAlreadyRunningError {
+  return (
+    err instanceof DaemonAlreadyRunningError ||
+    (typeof err === 'object' &&
+      err !== null &&
+      (err as { code?: unknown }).code === 'DAEMON_ALREADY_RUNNING')
+  );
+}
+
+function reportAlreadyRunning(err: DaemonAlreadyRunningError): void {
+  const pidSuffix = typeof err.pid === 'number' ? ` (pid ${err.pid})` : '';
+  process.stderr.write(`tilde-agentd is already running${pidSuffix}\n`);
+}
 
 function printHelp(): void {
   process.stdout.write(
@@ -44,13 +65,19 @@ async function main(): Promise<void> {
   }
 
   const paths = resolveRuntimePaths(process.env);
-  await assertDaemonSocketAvailable(paths);
 
-  const config = createConfigStore(paths);
-  const auth = createAuthManager({ paths, config });
-  const memory = createMemoryStore(paths.memoryPath);
-  const engine = await createTildeEngine({ paths, config, auth, memory });
+  let lock: DaemonLock;
+  try {
+    lock = await acquireDaemonLock(paths);
+  } catch (err) {
+    if (isDaemonAlreadyRunningError(err)) {
+      reportAlreadyRunning(err);
+      return;
+    }
+    throw err;
+  }
 
+  let engine: TildeEngine | undefined;
   let server: DaemonServer | undefined;
   let shutdownPromise: Promise<void> | undefined;
 
@@ -62,7 +89,8 @@ async function main(): Promise<void> {
       process.off('SIGINT', onSignal);
       process.off('SIGTERM', onSignal);
       await server?.stop().catch(() => undefined);
-      await engine.close().catch(() => undefined);
+      await engine?.close().catch(() => undefined);
+      await lock.release().catch(() => undefined);
     })();
     return shutdownPromise;
   };
@@ -74,17 +102,28 @@ async function main(): Promise<void> {
     );
   };
 
-  server = createDaemonServer({ paths, engine, config, auth, memory });
   process.on('SIGINT', onSignal);
   process.on('SIGTERM', onSignal);
 
   try {
+    await assertDaemonSocketAvailable(paths);
+
+    const config = createConfigStore(paths);
+    const auth = createAuthManager({ paths, config });
+    const memory = createMemoryStore(paths.memoryPath);
+    engine = await createTildeEngine({ paths, config, auth, memory });
+    server = createDaemonServer({ paths, engine, config, auth, memory });
+
     await engine.start();
     await server.start();
 
     process.stderr.write(`tilde-agentd ${DAEMON_VERSION} listening on ${server.socketPath}\n`);
   } catch (err) {
     await shutdown();
+    if (isDaemonAlreadyRunningError(err)) {
+      reportAlreadyRunning(err);
+      return;
+    }
     throw err;
   }
 }

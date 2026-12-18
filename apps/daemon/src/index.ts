@@ -1,4 +1,10 @@
 export {
+  acquireDaemonLock,
+  parseProcStatStarttime,
+  type AcquireDaemonLockOptions,
+  type DaemonLock,
+} from './lock.js';
+export {
   DAEMON_VERSION,
   InvalidRpcParamsError,
   JSON_RPC_INVALID_PARAMS,

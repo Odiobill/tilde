@@ -12,15 +12,22 @@ import {
 import { createRpcDispatcher } from './rpc.js';
 
 const SOCKET_PROBE_TIMEOUT_MS = 200;
+const DEFAULT_WATCHDOG_INTERVAL_MS = 2000;
 
 export class DaemonAlreadyRunningError extends Error {
   readonly code = 'DAEMON_ALREADY_RUNNING';
+  readonly pid?: number;
 
-  constructor(socketPath: string) {
+  constructor(socketPath: string, pid?: number) {
     super(
-      `DAEMON_ALREADY_RUNNING: another tilde-agentd instance is already listening at ${socketPath}`,
+      pid !== undefined
+        ? `DAEMON_ALREADY_RUNNING: another tilde-agentd instance (pid ${pid}) is already listening at ${socketPath}`
+        : `DAEMON_ALREADY_RUNNING: another tilde-agentd instance is already listening at ${socketPath}`,
     );
     this.name = 'DaemonAlreadyRunningError';
+    if (pid !== undefined) {
+      this.pid = pid;
+    }
   }
 }
 
@@ -37,6 +44,7 @@ export interface CreateDaemonServerOptions {
   auth: AuthManager;
   memory: MemoryStore;
   version?: string;
+  watchdogIntervalMs?: number;
 }
 
 async function probeSocket(
@@ -137,13 +145,122 @@ export function createDaemonServer(options: CreateDaemonServerOptions): DaemonSe
     version: options.version,
   });
 
+  const watchdogIntervalMs = options.watchdogIntervalMs ?? DEFAULT_WATCHDOG_INTERVAL_MS;
+  if (!Number.isFinite(watchdogIntervalMs) || watchdogIntervalMs < 0) {
+    throw new RangeError(`Invalid watchdogIntervalMs: ${watchdogIntervalMs}`);
+  }
+
   const clients = new Set<TrackedClient>();
+  const orphanClosings = new Set<Promise<void>>();
   let netServer: net.Server | undefined;
   let ownsSocket = false;
   let listening = false;
   let stopping = false;
+  let watchdogTimer: NodeJS.Timeout | undefined;
+  let healPromise: Promise<void> | undefined;
   let startPromise: Promise<void> | undefined;
   let stopPromise: Promise<void> | undefined;
+
+  async function bindFreshServer(): Promise<net.Server> {
+    const server = net.createServer((socket) => {
+      attachSocket(socket);
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      const onError = (err: NodeJS.ErrnoException): void => {
+        server.off('listening', onListening);
+        if (err.code === 'EADDRINUSE') {
+          reject(new DaemonAlreadyRunningError(options.paths.socketPath));
+          return;
+        }
+        reject(err);
+      };
+
+      const onListening = (): void => {
+        server.off('error', onError);
+        ownsSocket = true;
+        resolve();
+      };
+
+      server.once('error', onError);
+      server.once('listening', onListening);
+      server.listen(options.paths.socketPath);
+    });
+
+    try {
+      await fs.chmod(options.paths.socketPath, 0o600);
+    } catch (err) {
+      ownsSocket = false;
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+      server.removeAllListeners();
+      await fs.unlink(options.paths.socketPath).catch(() => undefined);
+      throw err;
+    }
+
+    // Prevent unhandled runtime error events on the listening socket after startup.
+    server.on('error', () => undefined);
+    return server;
+  }
+
+  function retireOrphanedServer(server: net.Server): void {
+    let resolveDone!: () => void;
+    const done = new Promise<void>((resolve) => {
+      resolveDone = resolve;
+    });
+    orphanClosings.add(done);
+
+    let settled = false;
+    // Stop accepting new connections immediately while keeping active client sockets alive.
+    server.close(() => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      orphanClosings.delete(done);
+      server.removeAllListeners();
+      resolveDone();
+    });
+  }
+
+  async function healSocketIfMissing(): Promise<void> {
+    if (!listening || stopping) {
+      return;
+    }
+
+    try {
+      await fs.lstat(options.paths.socketPath);
+      return;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+        return;
+      }
+    }
+
+    if (!listening || stopping) {
+      return;
+    }
+
+    const oldServer = netServer;
+    netServer = undefined;
+    ownsSocket = false;
+    if (oldServer) {
+      retireOrphanedServer(oldServer);
+    }
+
+    try {
+      await ensurePrivateDir(options.paths.socketDir);
+      if (!listening || stopping) {
+        return;
+      }
+      const freshServer = await bindFreshServer();
+      netServer = freshServer;
+    } catch {
+      // Never crash the daemon from a background watchdog tick;
+      // if the path is still missing, the next tick will retry.
+    }
+  }
 
   function attachSocket(socket: net.Socket): void {
     if (stopping) {
@@ -212,47 +329,20 @@ export function createDaemonServer(options: CreateDaemonServerOptions): DaemonSe
         stopping = false;
         await assertDaemonSocketAvailable(options.paths);
 
-        const server = net.createServer((socket) => {
-          attachSocket(socket);
-        });
-        netServer = server;
+        netServer = await bindFreshServer();
+        listening = true;
 
-        await new Promise<void>((resolve, reject) => {
-          const onError = (err: NodeJS.ErrnoException): void => {
-            server.off('listening', onListening);
-            if (err.code === 'EADDRINUSE') {
-              reject(new DaemonAlreadyRunningError(options.paths.socketPath));
+        if (watchdogIntervalMs > 0) {
+          watchdogTimer = setInterval(() => {
+            if (!listening || stopping || healPromise) {
               return;
             }
-            reject(err);
-          };
-
-          const onListening = (): void => {
-            server.off('error', onError);
-            ownsSocket = true;
-            resolve();
-          };
-
-          server.once('error', onError);
-          server.once('listening', onListening);
-          server.listen(options.paths.socketPath);
-        });
-
-        try {
-          await fs.chmod(options.paths.socketPath, 0o600);
-        } catch (err) {
-          ownsSocket = false;
-          await new Promise<void>((resolve) => {
-            server.close(() => resolve());
-          });
-          await fs.unlink(options.paths.socketPath).catch(() => undefined);
-          netServer = undefined;
-          throw err;
+            healPromise = healSocketIfMissing().finally(() => {
+              healPromise = undefined;
+            });
+          }, watchdogIntervalMs);
+          watchdogTimer.unref();
         }
-
-        // Prevent unhandled runtime error events on the listening socket after startup.
-        server.on('error', () => undefined);
-        listening = true;
       })();
 
       startPromise = run.finally(() => {
@@ -271,8 +361,17 @@ export function createDaemonServer(options: CreateDaemonServerOptions): DaemonSe
           await startPromise.catch(() => undefined);
         }
 
+        if (watchdogTimer) {
+          clearInterval(watchdogTimer);
+          watchdogTimer = undefined;
+        }
+
         stopping = true;
         listening = false;
+
+        if (healPromise) {
+          await healPromise.catch(() => undefined);
+        }
 
         for (const client of [...clients]) {
           client.dispose();
@@ -291,6 +390,10 @@ export function createDaemonServer(options: CreateDaemonServerOptions): DaemonSe
             });
           }
           server.removeAllListeners();
+        }
+
+        if (orphanClosings.size > 0) {
+          await Promise.all([...orphanClosings]);
         }
 
         if (ownsSocket) {
