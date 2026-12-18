@@ -1,0 +1,22 @@
+{
+  "name": "@tilde/cli",
+  "version": "2.0.0-alpha.1",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "tilde": "./dist/main.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -b && chmod +x dist/main.js",
+    "typecheck": "tsc -b --emitDeclarationOnly"
+  },
+  "dependencies": {
+    "@earendil-works/pi-tui": "^1.10.0",
+    "@tilde/daemon": "*",
+    "@tilde/linux": "*",
+    "@tilde/protocol": "*"
+  }
+}
