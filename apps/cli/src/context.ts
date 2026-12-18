@@ -1,8 +1,24 @@
-import fs from 'node:fs';
+import fs, { readFileSync } from 'node:fs';
 import tty from 'node:tty';
 import { resolveRuntimePaths, type RuntimePaths } from '@tilde/protocol';
+import { ensureDaemon } from './autostart.js';
 import { connectDaemon, type DaemonClient } from './client.js';
 import { createStyle, detectThemeName, shouldUseColor, type Style } from './format.js';
+
+function readPackageVersion(): string {
+  try {
+    const raw = readFileSync(new URL('../package.json', import.meta.url), 'utf8');
+    const parsed = JSON.parse(raw) as { version?: unknown };
+    if (typeof parsed.version === 'string' && parsed.version.length > 0) {
+      return parsed.version;
+    }
+  } catch {
+    // Fall back to static package version if package.json cannot be resolved.
+  }
+  return '2.0.0-alpha.1';
+}
+
+export const CLI_VERSION = readPackageVersion();
 
 export const ExitCode = {
   Ok: 0,
@@ -47,7 +63,14 @@ export function createCliContext(options?: {
     stderr,
     style: createStyle({ enabled: shouldUseColor(stdout, env), theme }),
     errStyle: createStyle({ enabled: shouldUseColor(stderr, env), theme }),
-    connect: options?.connect ?? (() => connectDaemon(paths.socketPath)),
+    connect:
+      options?.connect ??
+      (async (connectOptions) => {
+        if (connectOptions?.autostart ?? true) {
+          await ensureDaemon({ paths, env });
+        }
+        return await connectDaemon(paths.socketPath);
+      }),
   };
 }
 

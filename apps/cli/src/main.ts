@@ -1,24 +1,12 @@
 #!/usr/bin/env node
-import { readFileSync, realpathSync } from 'node:fs';
+import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { helpText, parseCli, UsageError, type CliCommand } from './args.js';
 import { DaemonUnavailableError } from './client.js';
-import { createCliContext, ExitCode, type CliContext } from './context.js';
+import { runDaemonCommand } from './commands/daemon.js';
+import { CLI_VERSION, createCliContext, ExitCode, type CliContext } from './context.js';
 
-function readPackageVersion(): string {
-  try {
-    const raw = readFileSync(new URL('../package.json', import.meta.url), 'utf8');
-    const parsed = JSON.parse(raw) as { version?: unknown };
-    if (typeof parsed.version === 'string' && parsed.version.length > 0) {
-      return parsed.version;
-    }
-  } catch {
-    // Fall back to static package version if package.json cannot be resolved.
-  }
-  return '2.0.0-alpha.1';
-}
-
-export const CLI_VERSION = readPackageVersion();
+export { CLI_VERSION };
 
 async function dispatchCommand(cmd: CliCommand, ctx: CliContext): Promise<number> {
   switch (cmd.kind) {
@@ -28,6 +16,8 @@ async function dispatchCommand(cmd: CliCommand, ctx: CliContext): Promise<number
     case 'version':
       ctx.stdout.write(`${CLI_VERSION}\n`);
       return ExitCode.Ok;
+    case 'daemon':
+      return await runDaemonCommand(ctx, cmd.action);
     case 'tui':
     case 'ask':
     case 'tasks':
@@ -37,7 +27,6 @@ async function dispatchCommand(cmd: CliCommand, ctx: CliContext): Promise<number
     case 'setup':
     case 'doctor':
     case 'memory':
-    case 'daemon':
       ctx.stderr.write(`${ctx.errStyle.accent('tilde:')} ${cmd.kind} is not implemented yet\n`);
       return ExitCode.Error;
   }
