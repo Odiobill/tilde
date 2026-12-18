@@ -3,7 +3,12 @@ import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { helpText, parseCli, UsageError, type CliCommand } from './args.js';
 import { DaemonUnavailableError } from './client.js';
+import { runCancel } from './commands/cancel.js';
 import { runDaemonCommand } from './commands/daemon.js';
+import { runDoctor } from './commands/doctor.js';
+import { runLogs } from './commands/logs.js';
+import { runMemory } from './commands/memory.js';
+import { runTasks } from './commands/tasks.js';
 import { CLI_VERSION, createCliContext, ExitCode, type CliContext } from './context.js';
 
 export { CLI_VERSION };
@@ -18,15 +23,20 @@ async function dispatchCommand(cmd: CliCommand, ctx: CliContext): Promise<number
       return ExitCode.Ok;
     case 'daemon':
       return await runDaemonCommand(ctx, cmd.action);
+    case 'tasks':
+      return await runTasks(ctx, cmd);
+    case 'logs':
+      return await runLogs(ctx, cmd);
+    case 'cancel':
+      return await runCancel(ctx, cmd);
+    case 'memory':
+      return await runMemory(ctx, cmd);
+    case 'doctor':
+      return await runDoctor(ctx, cmd);
     case 'tui':
     case 'ask':
-    case 'tasks':
     case 'attach':
-    case 'logs':
-    case 'cancel':
     case 'setup':
-    case 'doctor':
-    case 'memory':
       ctx.stderr.write(`${ctx.errStyle.accent('tilde:')} ${cmd.kind} is not implemented yet\n`);
       return ExitCode.Error;
   }

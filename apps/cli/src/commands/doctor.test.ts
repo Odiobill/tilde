@@ -1,0 +1,185 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { PassThrough } from 'node:stream';
+import { describe, it } from 'node:test';
+import type { MachineProfile } from '@tilde/protocol';
+import { createCliContext, ExitCode } from '../context.js';
+import { runCli } from '../main.js';
+import { FakeDaemonClient, makeTempPaths } from '../test-helpers.js';
+import { runDoctor, type DoctorReport } from './doctor.js';
+
+function captureStream(stream: PassThrough): () => string {
+  const chunks: Buffer[] = [];
+  stream.on('data', (chunk: Buffer) => chunks.push(chunk));
+  return () => Buffer.concat(chunks).toString('utf8');
+}
+
+const SAMPLE_PROFILE: MachineProfile = {
+  hostname: 'thinkpad',
+  distro: {
+    id: 'arch',
+    name: 'Arch Linux',
+    version: 'rolling',
+    prettyName: 'Arch Linux',
+  },
+  kernel: '6.12.0-arch1-1',
+  arch: 'x86_64',
+  initSystem: 'systemd',
+  systemdUserActive: false,
+  packageManagers: ['pacman'],
+  session: {
+    sessionType: 'wayland',
+    desktop: 'sway',
+  },
+  shell: '/bin/bash',
+  cpuModel: 'AMD Ryzen 7',
+  memoryGb: 32,
+  collectedAt: '2026-12-18T12:00:00.000Z',
+};
+
+describe('tilde doctor', () => {
+  it('reports unreachable daemon with daemon.running === false, parses --json, and exits 1 when TILDE_NO_AUTOSTART=1', async () => {
+    const { root, paths, env } = await makeTempPaths();
+    const binDir = path.join(root, 'bin');
+    await fs.mkdir(binDir, { recursive: true });
+    await fs.writeFile(path.join(binDir, 'systemctl'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const getStdout = captureStream(stdout);
+    const ctx = createCliContext({
+      env: {
+        ...env,
+        PATH: binDir,
+        TILDE_NO_AUTOSTART: '1',
+        NO_COLOR: '1',
+      },
+      paths,
+      stdout,
+      stderr,
+    });
+
+    try {
+      const code = await runDoctor(ctx, { kind: 'doctor', json: true });
+      assert.equal(code, ExitCode.Error);
+      const report = JSON.parse(getStdout()) as DoctorReport;
+      assert.equal(report.daemon.running, false);
+      assert.ok(report.daemon.error && report.daemon.error.length > 0);
+      assert.equal(report.daemon.socketPath, paths.socketPath);
+      assert.equal(report.node.version, process.versions.node);
+      assert.equal(typeof report.node.ok, 'boolean');
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('exits 0 and shows checkmarks and all sections when daemon, anthropic, and default model are configured', async () => {
+    const { root, paths, env } = await makeTempPaths();
+    const binDir = path.join(root, 'bin');
+    await fs.mkdir(binDir, { recursive: true });
+    await fs.writeFile(path.join(binDir, 'systemctl'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    await fs.writeFile(path.join(binDir, 'sudo'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
+    const fake = new FakeDaemonClient();
+    fake.respond('health', () => ({ ok: true as const, pid: 4321, version: '2.0.0-alpha.1' }));
+    fake.respond('auth.detectPi', () => ({
+      found: true,
+      path: paths.defaultPiAuthPath,
+      providers: ['anthropic'],
+    }));
+    fake.respond('auth.listProviders', () => [
+      {
+        providerId: 'anthropic',
+        name: 'Anthropic',
+        kind: 'builtin' as const,
+        configured: true,
+        authType: 'api_key' as const,
+      },
+    ]);
+    fake.respond('config.get', () => ({
+      defaultProvider: 'anthropic',
+      defaultModel: 'claude-sonnet-4-5',
+    }));
+    fake.respond('profile.refresh', () => SAMPLE_PROFILE);
+
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const getStdout = captureStream(stdout);
+    const ctx = createCliContext({
+      env: { ...env, PATH: binDir, NO_COLOR: '1' },
+      paths,
+      stdout,
+      stderr,
+      connect: async () => fake,
+    });
+
+    try {
+      const code = await runCli(['doctor'], ctx);
+      assert.equal(code, ExitCode.Ok);
+      const out = getStdout();
+      assert.ok(out.includes('✓'));
+      assert.ok(out.includes('Daemon'));
+      assert.ok(out.includes('Model access'));
+      assert.ok(out.includes('Privileges'));
+      assert.ok(out.includes('Machine'));
+      assert.ok(out.includes('anthropic'));
+      assert.ok(out.includes('Arch Linux'));
+      assert.ok(
+        fake.calls.some((c) => c.method === 'profile.refresh'),
+        'doctor should refresh machine profile via profile.refresh',
+      );
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('adds loginctl enable-linger hint when systemd user is available and linger is disabled', async () => {
+    const { root, paths, env } = await makeTempPaths();
+    const binDir = path.join(root, 'bin');
+    await fs.mkdir(binDir, { recursive: true });
+    await fs.writeFile(
+      path.join(binDir, 'systemctl'),
+      '#!/bin/sh\nif [ "$1" = "--user" ] && [ "$2" = "show-environment" ]; then exit 0; fi\nexit 1\n',
+      { mode: 0o755 },
+    );
+    await fs.writeFile(
+      path.join(binDir, 'loginctl'),
+      '#!/bin/sh\nprintf "no\\n"\nexit 0\n',
+      { mode: 0o755 },
+    );
+
+    const fake = new FakeDaemonClient();
+    fake.respond('health', () => ({ ok: true as const, pid: 100, version: '2.0.0-alpha.1' }));
+    fake.respond('auth.detectPi', () => ({
+      found: false,
+      path: paths.defaultPiAuthPath,
+      providers: [],
+    }));
+    fake.respond('auth.listProviders', () => []);
+    fake.respond('config.get', () => ({}));
+    fake.respond('profile.refresh', () => SAMPLE_PROFILE);
+
+    const stdout = new PassThrough();
+    const getStdout = captureStream(stdout);
+    const ctx = createCliContext({
+      env: { ...env, USER: 'davide', PATH: binDir, NO_COLOR: '1' },
+      paths,
+      stdout,
+      stderr: new PassThrough(),
+      connect: async () => fake,
+    });
+
+    try {
+      const code = await runDoctor(ctx, { kind: 'doctor', json: false });
+      assert.equal(code, ExitCode.Error);
+      assert.ok(
+        getStdout().includes(
+          'Background tasks stop at logout unless you run: loginctl enable-linger',
+        ),
+      );
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+});
