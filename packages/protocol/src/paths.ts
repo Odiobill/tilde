@@ -1,0 +1,147 @@
+import type { Stats } from 'node:fs';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+
+export interface RuntimePaths {
+  dataDir: string;
+  stateDbPath: string;
+  memoryPath: string;
+  runsDir: string;
+  configDir: string;
+  configPath: string;
+  defaultPiAuthPath: string;
+  socketDir: string;
+  socketPath: string;
+}
+
+export class UnsafePrivateDirError extends Error {
+  readonly code = 'UNSAFE_PRIVATE_DIR';
+
+  constructor(message: string) {
+    super(`UNSAFE_PRIVATE_DIR: ${message}`);
+    this.name = 'UnsafePrivateDirError';
+  }
+}
+
+function defaultUid(): number {
+  return typeof process.getuid === 'function' ? process.getuid() : os.userInfo().uid;
+}
+
+function resolveXdgDir(value: string | undefined, fallback: string): string {
+  if (value && path.isAbsolute(value)) {
+    return path.join(value, 'tilde');
+  }
+  return fallback;
+}
+
+/**
+ * Resolves Tilde's XDG data, config, Pi-compatible auth, and runtime socket paths.
+ * Falls back to `/tmp/tilde-<uid>` when `XDG_RUNTIME_DIR` is unset or non-absolute.
+ */
+export function resolveRuntimePaths(
+  env: NodeJS.ProcessEnv = process.env,
+  uid: number = defaultUid(),
+): RuntimePaths {
+  const homeDir = env.HOME && path.isAbsolute(env.HOME) ? path.normalize(env.HOME) : os.homedir();
+
+  const dataDir = resolveXdgDir(
+    env.XDG_DATA_HOME,
+    path.join(homeDir, '.local', 'share', 'tilde'),
+  );
+  const configDir = resolveXdgDir(
+    env.XDG_CONFIG_HOME,
+    path.join(homeDir, '.config', 'tilde'),
+  );
+  const socketDir = resolveXdgDir(
+    env.XDG_RUNTIME_DIR,
+    path.join('/tmp', `tilde-${uid}`),
+  );
+
+  return {
+    dataDir,
+    stateDbPath: path.join(dataDir, 'state.sqlite'),
+    memoryPath: path.join(dataDir, 'memory.md'),
+    runsDir: path.join(dataDir, 'runs'),
+    configDir,
+    configPath: path.join(configDir, 'config.json'),
+    defaultPiAuthPath: path.join(homeDir, '.pi', 'agent', 'auth.json'),
+    socketDir,
+    socketPath: path.join(socketDir, 'agentd.sock'),
+  };
+}
+
+function assertSafeDirStats(dirPath: string, stats: Stats, expectedUid: number): void {
+  if (stats.isSymbolicLink()) {
+    throw new UnsafePrivateDirError(`Refusing symlinked directory path: ${dirPath}`);
+  }
+  if (!stats.isDirectory()) {
+    throw new UnsafePrivateDirError(`Path exists and is not a directory: ${dirPath}`);
+  }
+  if (stats.uid !== expectedUid) {
+    throw new UnsafePrivateDirError(
+      `Directory owner UID ${stats.uid} does not match expected UID ${expectedUid}: ${dirPath}`,
+    );
+  }
+}
+
+async function createDirAtomically(dirPath: string): Promise<boolean> {
+  try {
+    await fs.mkdir(dirPath, { mode: 0o700 });
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'EEXIST') {
+      return false;
+    }
+    if (code === 'ENOENT') {
+      const parent = path.dirname(dirPath);
+      if (parent !== dirPath) {
+        await fs.mkdir(parent, { recursive: true, mode: 0o700 });
+      }
+      try {
+        await fs.mkdir(dirPath, { mode: 0o700 });
+        return true;
+      } catch (retryErr) {
+        if ((retryErr as NodeJS.ErrnoException).code === 'EEXIST') {
+          return false;
+        }
+        throw retryErr;
+      }
+    }
+    throw err;
+  }
+}
+
+/**
+ * Ensures `dirPath` exists as a non-symlink `0700` directory owned by `expectedUid`.
+ * Refuses pre-existing directories that have group/other permissions (`mode & 0o077 !== 0`).
+ */
+export async function ensurePrivateDir(
+  dirPath: string,
+  expectedUid: number = defaultUid(),
+): Promise<void> {
+  const resolvedPath = path.resolve(dirPath);
+  const createdByUs = await createDirAtomically(resolvedPath);
+  let stats = await fs.lstat(resolvedPath);
+
+  assertSafeDirStats(resolvedPath, stats, expectedUid);
+
+  if (!createdByUs && (stats.mode & 0o077) !== 0) {
+    throw new UnsafePrivateDirError(
+      `Existing directory has unsafe permissions (${(stats.mode & 0o777).toString(8).padStart(4, '0')}): ${resolvedPath}`,
+    );
+  }
+
+  if ((stats.mode & 0o777) !== 0o700) {
+    await fs.chmod(resolvedPath, 0o700);
+    stats = await fs.lstat(resolvedPath);
+    assertSafeDirStats(resolvedPath, stats, expectedUid);
+  }
+
+  if ((stats.mode & 0o077) !== 0) {
+    throw new UnsafePrivateDirError(
+      `Directory retains unsafe permissions (${(stats.mode & 0o777).toString(8).padStart(4, '0')}): ${resolvedPath}`,
+    );
+  }
+}

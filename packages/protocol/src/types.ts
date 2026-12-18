@@ -1,0 +1,278 @@
+export interface DistroInfo {
+  id: string;
+  name: string;
+  version: string;
+  prettyName: string;
+}
+
+export interface DesktopSessionInfo {
+  sessionType: 'wayland' | 'x11' | 'headless';
+  desktop: string;
+}
+
+export interface MachineProfile {
+  hostname: string;
+  distro: DistroInfo;
+  kernel: string;
+  arch: string;
+  initSystem: 'systemd' | 'openrc' | 'runit' | 'container' | 'unknown';
+  systemdUserActive?: boolean;
+  packageManagers: string[];
+  session: DesktopSessionInfo;
+  shell: string;
+  user?: string;
+  homeDir?: string;
+  cpuModel: string;
+  cpuCores?: number;
+  memoryGb: number;
+  rootDiskFreeGb?: number;
+  homeDiskFreeGb?: number;
+  gpus?: string[];
+  audioStack?: string;
+  networkManager?: string;
+  collectedAt: string;
+}
+
+export interface ProviderAuthStatus {
+  providerId: string;
+  name: string;
+  kind: 'builtin' | 'custom';
+  configured: boolean;
+  authType?: 'api_key' | 'oauth' | 'env' | 'none';
+  supportsOAuth?: boolean;
+  baseUrl?: string;
+  models?: string[];
+  defaultModel?: string;
+}
+
+export interface LocalModelCandidate {
+  name: string;
+  baseUrl: string;
+  modelId: string;
+  providerId?: string;
+}
+
+export type ElevationMode = 'pkexec' | 'tty_sudo' | 'none';
+
+export interface CustomProviderConfig {
+  id: string;
+  name: string;
+  baseUrl: string;
+  api?: 'openai-completions' | 'openai-responses';
+  models: string[];
+  keyless?: boolean;
+}
+
+export interface TildeConfig {
+  defaultProvider?: string;
+  defaultModel?: string;
+  authFile?: string;
+  customProviders?: CustomProviderConfig[];
+  elevationMode?: ElevationMode;
+}
+
+export type PlanStep =
+  | { kind: 'shell'; command: string; cwd?: string }
+  | { kind: 'write_file'; path: string; content: string }
+  | { kind: 'edit_file'; path: string; oldText: string; newText: string };
+
+export type PlanDecision = 'proceed' | 'skip';
+
+export type PlanStatus =
+  | 'pending'
+  | 'running'
+  | 'awaiting_elevation'
+  | 'completed'
+  | 'failed'
+  | 'skipped'
+  | 'interrupted';
+
+export interface PlanCheckPayload {
+  planId: string;
+  conversationId: string;
+  summary: string;
+  warning?: string;
+  requiresRoot: boolean;
+  steps: PlanStep[];
+  status: PlanStatus;
+  createdAt: string;
+  updatedAt: string;
+  decidedAt?: string;
+  completedAt?: string;
+  decision?: PlanDecision;
+  elevationMode?: ElevationMode;
+  pid?: number;
+  exitCode?: number | null;
+  outputTail?: string;
+  error?: string;
+  scriptPath?: string;
+  logPath?: string;
+  exitPath?: string;
+}
+
+export interface ElevationHandoff {
+  planId: string;
+  conversationId: string;
+  summary: string;
+  scriptPath: string;
+  logPath: string;
+  exitPath: string;
+}
+
+export type ConversationStatus =
+  | 'idle'
+  | 'running'
+  | 'awaiting_plan'
+  | 'awaiting_elevation'
+  | 'error';
+
+export interface ConversationSummary {
+  id: string;
+  title: string;
+  status: ConversationStatus;
+  providerId?: string;
+  modelId?: string;
+  createdAt: string;
+  updatedAt: string;
+  lastMessagePreview?: string;
+}
+
+export interface ActivityItem {
+  id: string;
+  conversationId: string;
+  kind: 'tool' | 'shell' | 'file' | 'codemode' | 'plan';
+  name: string;
+  title: string;
+  status: 'running' | 'completed' | 'failed' | 'interrupted';
+  output?: string;
+  startedAt: string;
+  completedAt?: string;
+  exitCode?: number | null;
+}
+
+export interface ConversationMessage {
+  id: string;
+  conversationId: string;
+  role: 'user' | 'assistant' | 'system' | 'tool';
+  content: string;
+  createdAt: string;
+  activities?: ActivityItem[];
+  planId?: string;
+}
+
+export interface TaskSummary {
+  conversationId: string;
+  title: string;
+  status: ConversationStatus;
+  activePlanId?: string;
+  updatedAt: string;
+}
+
+export type DaemonEvent =
+  | {
+      type: 'run_started';
+      conversationId: string;
+      submissionId: string;
+      timestamp: string;
+    }
+  | {
+      type: 'text_delta';
+      conversationId: string;
+      submissionId?: string;
+      delta: string;
+      timestamp: string;
+    }
+  | {
+      type: 'activity_started';
+      conversationId: string;
+      activity: ActivityItem;
+      timestamp: string;
+    }
+  | {
+      type: 'activity_output';
+      conversationId: string;
+      activityId: string;
+      stream?: 'stdout' | 'stderr';
+      chunk: string;
+      timestamp: string;
+    }
+  | {
+      type: 'activity_completed';
+      conversationId: string;
+      activity: ActivityItem;
+      timestamp: string;
+    }
+  | {
+      type: 'plan_pending';
+      conversationId: string;
+      plan: PlanCheckPayload;
+      timestamp: string;
+    }
+  | {
+      type: 'plan_updated';
+      conversationId: string;
+      plan: PlanCheckPayload;
+      timestamp: string;
+    }
+  | {
+      type: 'elevation_handoff';
+      conversationId: string;
+      handoff: ElevationHandoff;
+      timestamp: string;
+    }
+  | {
+      type: 'run_completed';
+      conversationId: string;
+      submissionId?: string;
+      message?: ConversationMessage;
+      timestamp: string;
+    }
+  | {
+      type: 'run_failed';
+      conversationId: string;
+      submissionId?: string;
+      error: string;
+      timestamp: string;
+    }
+  | {
+      type: 'run_cancelled';
+      conversationId: string;
+      submissionId?: string;
+      timestamp: string;
+    }
+  | {
+      type: 'conversation_updated';
+      conversation: ConversationSummary;
+      timestamp: string;
+    };
+
+export interface JsonRpcError {
+  code: number;
+  message: string;
+  data?: unknown;
+}
+
+export interface JsonRpcRequest<TParams = unknown> {
+  jsonrpc: '2.0';
+  id: string | number;
+  method: string;
+  params?: TParams;
+}
+
+export interface JsonRpcResponse<TResult = unknown> {
+  jsonrpc: '2.0';
+  id: string | number | null;
+  result?: TResult;
+  error?: JsonRpcError;
+}
+
+export interface JsonRpcNotification<TParams = unknown> {
+  jsonrpc: '2.0';
+  method: string;
+  params?: TParams;
+}
+
+export type JsonRpcMessage =
+  | JsonRpcRequest
+  | JsonRpcResponse
+  | JsonRpcNotification;

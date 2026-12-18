@@ -1,0 +1,38 @@
+export {
+  DEFAULT_MAX_LINE_BYTES,
+  FrameTooLargeError,
+  createFrameDecoder,
+  encodeFrame,
+} from './framing.js';
+export {
+  UnsafePrivateDirError,
+  ensurePrivateDir,
+  resolveRuntimePaths,
+  type RuntimePaths,
+} from './paths.js';
+export type {
+  ActivityItem,
+  ConversationMessage,
+  ConversationStatus,
+  ConversationSummary,
+  CustomProviderConfig,
+  DaemonEvent,
+  DesktopSessionInfo,
+  DistroInfo,
+  ElevationHandoff,
+  ElevationMode,
+  JsonRpcError,
+  JsonRpcMessage,
+  JsonRpcNotification,
+  JsonRpcRequest,
+  JsonRpcResponse,
+  LocalModelCandidate,
+  MachineProfile,
+  PlanCheckPayload,
+  PlanDecision,
+  PlanStatus,
+  PlanStep,
+  ProviderAuthStatus,
+  TaskSummary,
+  TildeConfig,
+} from './types.js';
