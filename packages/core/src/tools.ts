@@ -1,0 +1,479 @@
+import os from 'node:os';
+import {
+  defineExtension,
+  defineSignal,
+  defineTool,
+  section,
+  type Extension,
+  type TaskId,
+  type ToolExecutionResult,
+  type ToolRegistration,
+} from '@earendil-works/pi-durable';
+import {
+  checkCommandGuardrails,
+  editFilePatch,
+  listDirectory,
+  PlanStore,
+  readFileSlice,
+  runUserShell,
+  writeFileFull,
+  type MemoryStore,
+} from '@tilde/linux';
+import type {
+  MachineProfile,
+  PlanCheckPayload,
+  PlanStatus,
+  PlanStep,
+} from '@tilde/protocol';
+import { Type } from 'typebox';
+import { buildSystemPrompt } from './prompt.js';
+
+export interface PlanSignalPayload {
+  planId: string;
+  status: PlanStatus;
+  decision?: string;
+  exitCode?: number | null;
+  outputTail?: string;
+  error?: string;
+}
+
+const PlanSignalSchema = Type.Object({
+  planId: Type.String(),
+  status: Type.String(),
+  decision: Type.Optional(Type.String()),
+  exitCode: Type.Optional(Type.Union([Type.Integer(), Type.Null()])),
+  outputTail: Type.Optional(Type.String()),
+  error: Type.Optional(Type.String()),
+});
+
+export const PLAN_DECISION_SIGNAL = defineSignal({
+  name: 'tilde.plan_decision',
+  version: 1,
+  schema: PlanSignalSchema,
+});
+
+export interface TildeToolsDeps {
+  memory: MemoryStore;
+  planStore: PlanStore;
+  getProfile: () => Promise<MachineProfile>;
+  onActivityOutput?: (
+    conversationId: string,
+    callId: string,
+    stream: 'stdout' | 'stderr' | undefined,
+    chunk: string,
+  ) => void;
+  onPlanPending?: (
+    plan: PlanCheckPayload,
+    taskId: TaskId,
+    callId: string,
+  ) => void;
+  onPlanCancelled?: (plan: PlanCheckPayload) => void;
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function toolError(
+  message: string,
+  code?: string,
+  details?: Record<string, unknown>,
+): ToolExecutionResult {
+  return {
+    isError: true,
+    output: [{ type: 'text', text: code ? `${code}: ${message}` : message }],
+    diagnostics: [{ severity: 'error', ...(code ? { code } : {}), message }],
+    ...(details !== undefined ? { details: details as ToolExecutionResult['details'] } : {}),
+  };
+}
+
+const shellRunParameters = Type.Object({
+  command: Type.String({ description: 'Shell command to execute in the user environment.' }),
+  cwd: Type.Optional(Type.String({ description: 'Optional working directory.' })),
+  timeoutMs: Type.Optional(
+    Type.Integer({
+      minimum: 1,
+      maximum: 600_000,
+      description: 'Timeout in milliseconds (default 120000).',
+    }),
+  ),
+});
+
+const fileReadParameters = Type.Object({
+  path: Type.String({ description: 'Path to the UTF-8 file to read.' }),
+  startLine: Type.Optional(
+    Type.Integer({ minimum: 1, description: '1-based start line (default 1).' }),
+  ),
+  endLine: Type.Optional(
+    Type.Integer({ minimum: 1, description: '1-based inclusive end line.' }),
+  ),
+  maxBytes: Type.Optional(
+    Type.Integer({ minimum: 0, description: 'Maximum UTF-8 bytes to return.' }),
+  ),
+});
+
+const fileWriteParameters = Type.Object({
+  path: Type.String({ description: 'Target file path (parent directories created automatically).' }),
+  content: Type.String({ description: 'Full UTF-8 text content to write.' }),
+});
+
+const fileEditParameters = Type.Object({
+  path: Type.String({ description: 'Target file path to patch.' }),
+  oldText: Type.String({ description: 'Exact single-occurrence text to replace.' }),
+  newText: Type.String({ description: 'Replacement text.' }),
+});
+
+const dirListParameters = Type.Object({
+  path: Type.String({ description: 'Directory path to list.' }),
+  maxEntries: Type.Optional(
+    Type.Integer({ minimum: 0, description: 'Maximum number of entries to return.' }),
+  ),
+});
+
+const memoryReadParameters = Type.Object({});
+
+const memoryAppendParameters = Type.Object({
+  note: Type.String({ description: 'Concise durable note to append to memory.md.' }),
+});
+
+const planStepSchema = Type.Union([
+  Type.Object({
+    kind: Type.Literal('shell'),
+    command: Type.String({ description: 'Shell command to run verbatim.' }),
+    cwd: Type.Optional(Type.String({ description: 'Optional working directory for this command.' })),
+  }),
+  Type.Object({
+    kind: Type.Literal('write_file'),
+    path: Type.String({ description: 'File path to write.' }),
+    content: Type.String({ description: 'Exact file content to write.' }),
+  }),
+  Type.Object({
+    kind: Type.Literal('edit_file'),
+    path: Type.String({ description: 'File path to edit.' }),
+    oldText: Type.String({ description: 'Exact unique text to replace.' }),
+    newText: Type.String({ description: 'Replacement text.' }),
+  }),
+]);
+
+const proposePlanParameters = Type.Object({
+  summary: Type.String({ description: 'Plain-language summary of what this plan will do.' }),
+  warning: Type.Optional(
+    Type.String({ description: 'Plain-language warning describing risks or side effects.' }),
+  ),
+  requiresRoot: Type.Boolean({
+    description: 'True if any step requires root / elevated privileges.',
+  }),
+  steps: Type.Array(planStepSchema, {
+    minItems: 1,
+    description: 'Ordered, frozen list of steps to execute verbatim upon approval.',
+  }),
+});
+
+function formatPlanResultText(plan: PlanCheckPayload): string {
+  return JSON.stringify({
+    planId: plan.planId,
+    status: plan.status,
+    decision: plan.decision,
+    summary: plan.summary,
+    requiresRoot: plan.requiresRoot,
+    exitCode: plan.exitCode ?? null,
+    ...(plan.error !== undefined ? { error: plan.error } : {}),
+    ...(plan.outputTail !== undefined ? { outputTail: plan.outputTail } : {}),
+  });
+}
+
+/**
+ * Creates Tilde's core extension providing system prompt injection, user-env tools,
+ * living memory tools, and the suspendable `propose_plan` Plan Check tool.
+ */
+export function createTildeToolsExtension(deps: TildeToolsDeps): Extension {
+  const shellRun = defineTool({
+    name: 'shell_run',
+    description:
+      'Execute a shell command in the real user login environment (no TTY, SUDO_ASKPASS=/bin/false). Destructive targets are blocked and require propose_plan.',
+    replay: 'unsafe',
+    callers: ['model', 'tools'],
+    parameters: shellRunParameters,
+    async execute(args, api, context) {
+      const homeDir = process.env.HOME?.trim() || os.homedir();
+      const verdict = checkCommandGuardrails(args.command, homeDir);
+      if (!verdict.allowed) {
+        return toolError(verdict.reason, verdict.code);
+      }
+
+      const conversationId = String(api.conversationId);
+      try {
+        const result = await runUserShell({
+          command: args.command,
+          cwd: args.cwd,
+          timeoutMs: args.timeoutMs,
+          signal: context.abortSignal,
+          onOutput: (chunk) => {
+            api.output(chunk.text);
+            deps.onActivityOutput?.(conversationId, api.callId, chunk.stream, chunk.text);
+          },
+        });
+
+        const combined = [result.stdout, result.stderr].filter(Boolean).join('\n');
+        const details = {
+          exitCode: result.exitCode,
+          timedOut: result.timedOut,
+          truncated: result.truncated,
+          durationMs: result.durationMs,
+        };
+
+        if (result.timedOut || result.exitCode !== 0) {
+          const msg = result.timedOut
+            ? 'Command timed out'
+            : `Command exited with code ${result.exitCode ?? 'null'}`;
+          return {
+            isError: true,
+            output: [{ type: 'text', text: combined || msg }],
+            diagnostics: [{ severity: 'error', message: msg }],
+            details,
+          };
+        }
+
+        return {
+          output: [{ type: 'text', text: combined || '(completed with no output)' }],
+          details,
+        };
+      } catch (err) {
+        return toolError(errorMessage(err));
+      }
+    },
+  });
+
+  const fileRead = defineTool({
+    name: 'file_read',
+    description: 'Read a 1-based inclusive line slice of a UTF-8 file on the machine.',
+    replay: 'safe',
+    callers: ['model', 'tools'],
+    parameters: fileReadParameters,
+    async execute(args) {
+      try {
+        const result = await readFileSlice(args.path, {
+          startLine: args.startLine,
+          endLine: args.endLine,
+          maxBytes: args.maxBytes,
+        });
+        return {
+          output: [{ type: 'text', text: result.content }],
+          details: { totalLines: result.totalLines, truncated: result.truncated },
+        };
+      } catch (err) {
+        return toolError(errorMessage(err));
+      }
+    },
+  });
+
+  const fileWrite = defineTool({
+    name: 'file_write',
+    description: 'Write full UTF-8 content to a user-owned file, creating parent directories if needed.',
+    replay: 'unsafe',
+    callers: ['model', 'tools'],
+    parameters: fileWriteParameters,
+    async execute(args) {
+      try {
+        const result = await writeFileFull(args.path, args.content);
+        return {
+          output: [{ type: 'text', text: `Wrote ${result.bytesWritten} bytes to ${args.path}` }],
+          details: { bytesWritten: result.bytesWritten },
+        };
+      } catch (err) {
+        return toolError(errorMessage(err));
+      }
+    },
+  });
+
+  const fileEdit = defineTool({
+    name: 'file_edit',
+    description: 'Apply an exact single-occurrence text replacement to a user-owned file.',
+    replay: 'unsafe',
+    callers: ['model', 'tools'],
+    parameters: fileEditParameters,
+    async execute(args) {
+      try {
+        const result = await editFilePatch(args.path, args.oldText, args.newText);
+        return {
+          output: [{ type: 'text', text: `Patched ${args.path} (${result.replacements} replacement)` }],
+          details: { replacements: result.replacements },
+        };
+      } catch (err) {
+        return toolError(errorMessage(err));
+      }
+    },
+  });
+
+  const dirList = defineTool({
+    name: 'dir_list',
+    description: 'List directory entries sorted by name with kind and byte size.',
+    replay: 'safe',
+    callers: ['model', 'tools'],
+    parameters: dirListParameters,
+    async execute(args) {
+      try {
+        const entries = await listDirectory(args.path, { maxEntries: args.maxEntries });
+        return {
+          output: [{ type: 'text', text: JSON.stringify(entries, null, 2) }],
+          details: { count: entries.length },
+        };
+      } catch (err) {
+        return toolError(errorMessage(err));
+      }
+    },
+  });
+
+  const memoryRead = defineTool({
+    name: 'memory_read',
+    description: 'Read the current contents of living machine memory (memory.md).',
+    replay: 'safe',
+    callers: ['model', 'tools'],
+    parameters: memoryReadParameters,
+    async execute() {
+      try {
+        const content = await deps.memory.read();
+        return {
+          output: [{ type: 'text', text: content || '(empty)' }],
+        };
+      } catch (err) {
+        return toolError(errorMessage(err));
+      }
+    },
+  });
+
+  const memoryAppend = defineTool({
+    name: 'memory_append',
+    description: 'Append a concise durable machine fact or user preference to memory.md.',
+    replay: 'unsafe',
+    callers: ['model', 'tools'],
+    parameters: memoryAppendParameters,
+    async execute(args) {
+      try {
+        const next = await deps.memory.append(args.note);
+        return {
+          output: [{ type: 'text', text: `Updated memory.md (${Buffer.byteLength(next, 'utf8')} bytes)` }],
+        };
+      } catch (err) {
+        return toolError(errorMessage(err));
+      }
+    },
+  });
+
+  const proposePlan = defineTool<
+    typeof proposePlanParameters,
+    { [key: string]: string },
+    { planId: string }
+  >({
+    name: 'propose_plan',
+    description:
+      'Propose a frozen, inspectable execution plan for explicit user approval before running privileged (requiresRoot) or high-impact/destructive steps.',
+    replay: 'unsafe',
+    callers: ['model'],
+    parameters: proposePlanParameters,
+    async execute(args, api, context) {
+      if (api.wake !== undefined && api.checkpoint?.planId) {
+        const planId = api.checkpoint.planId;
+        const latest = await deps.planStore.get(planId);
+        if (latest) {
+          const failed = latest.status === 'failed' || latest.status === 'interrupted';
+          return {
+            ...(failed ? { isError: true } : {}),
+            output: [{ type: 'text', text: formatPlanResultText(latest) }],
+            details: { planId: latest.planId, status: latest.status },
+            ...(failed && latest.error
+              ? {
+                  diagnostics: [
+                    {
+                      severity: 'error',
+                      ...(latest.status === 'interrupted' ? { code: 'interrupted' } : {}),
+                      message: latest.error,
+                    },
+                  ],
+                }
+              : {}),
+          };
+        }
+
+        const signalState = await api.readSignal(PLAN_DECISION_SIGNAL, planId, context);
+        if (signalState?.kind === 'value') {
+          const sig = signalState.value;
+          const failed = sig.status === 'failed' || sig.status === 'interrupted';
+          return {
+            ...(failed ? { isError: true } : {}),
+            output: [{ type: 'text', text: JSON.stringify(sig) }],
+            details: { planId: sig.planId, status: sig.status },
+          };
+        }
+        return {
+          isError: true,
+          output: [{ type: 'text', text: `PLAN_NOT_FOUND: Plan "${planId}" not found after wake` }],
+          diagnostics: [{ severity: 'error', code: 'PLAN_NOT_FOUND', message: `Plan "${planId}" not found after wake` }],
+          details: { planId, status: 'failed' },
+        };
+      }
+
+      const conversationId = String(api.conversationId);
+      const plan = await deps.planStore.create({
+        conversationId,
+        summary: args.summary,
+        ...(args.warning !== undefined ? { warning: args.warning } : {}),
+        requiresRoot: args.requiresRoot,
+        steps: args.steps as PlanStep[],
+      });
+
+      await api.details({ planId: plan.planId, status: plan.status }, context);
+      deps.onPlanPending?.(plan, api.taskId, api.callId);
+
+      return {
+        kind: 'sleep',
+        checkpoint: { planId: plan.planId },
+        signals: [PLAN_DECISION_SIGNAL.key(plan.planId)],
+      };
+    },
+    async cancel(_args, api) {
+      const planId = api.checkpoint?.planId;
+      if (!planId) {
+        return;
+      }
+      const current = await deps.planStore.get(planId);
+      if (!current) {
+        return;
+      }
+      if (current.status === 'pending' || current.status === 'awaiting_elevation') {
+        const updated = await deps.planStore.transition(
+          planId,
+          ['pending', 'awaiting_elevation'],
+          {
+            status: 'interrupted',
+            exitCode: null,
+            error: 'Run was cancelled while awaiting plan execution',
+          },
+        );
+        deps.onPlanCancelled?.(updated);
+      }
+    },
+  });
+
+  const tools: ToolRegistration[] = [
+    shellRun,
+    fileRead,
+    fileWrite,
+    fileEdit,
+    dirList,
+    memoryRead,
+    memoryAppend,
+    proposePlan as unknown as ToolRegistration,
+  ];
+
+  const tildePromptSection = section('tilde_context', async () => {
+    const [profile, memory] = await Promise.all([deps.getProfile(), deps.memory.read()]);
+    return buildSystemPrompt(profile, memory);
+  });
+
+  return defineExtension({
+    name: 'tilde-core',
+    tools,
+    sections: [tildePromptSection],
+  });
+}

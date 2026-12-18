@@ -19,3 +19,16 @@ export {
   probeLocalEndpoints,
   type LocalProbeEndpoint,
 } from './local-probe.js';
+export { buildSystemPrompt } from './prompt.js';
+export {
+  PLAN_DECISION_SIGNAL,
+  createTildeToolsExtension,
+  type PlanSignalPayload,
+  type TildeToolsDeps,
+} from './tools.js';
+export {
+  ConversationNotFoundError,
+  createTildeEngine,
+  type CreateTildeEngineOptions,
+  type TildeEngine,
+} from './engine.js';

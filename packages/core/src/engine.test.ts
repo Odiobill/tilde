@@ -1,0 +1,968 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, it } from 'node:test';
+import {
+  createModels,
+  fauxAssistantMessage,
+  fauxProvider,
+  fauxToolCall,
+  type AssistantMessage,
+  type Models,
+  type TranscriptContext,
+} from '@earendil-works/pi-ai';
+import { MemoryStorage } from '@earendil-works/pi-durable';
+import { createMemoryStore, PlanAlreadySettledError, PlanStore } from '@tilde/linux';
+import {
+  resolveRuntimePaths,
+  type DaemonEvent,
+  type MachineProfile,
+  type RuntimePaths,
+} from '@tilde/protocol';
+import {
+  buildSystemPrompt,
+  createAuthManager,
+  createConfigStore,
+  createTildeEngine,
+  type TildeEngine,
+} from './index.js';
+
+const tempDirs: string[] = [];
+const enginesToClose: TildeEngine[] = [];
+
+const SAMPLE_PROFILE: MachineProfile = {
+  hostname: 'tilde-test-box',
+  distro: { id: 'cachyos', name: 'CachyOS Linux', version: '', prettyName: 'CachyOS Linux' },
+  kernel: '6.12.5-cachyos',
+  arch: 'x86_64',
+  initSystem: 'systemd',
+  systemdUserActive: true,
+  packageManagers: ['pacman', 'paru', 'flatpak'],
+  session: { sessionType: 'wayland', desktop: 'Hyprland' },
+  shell: '/bin/zsh',
+  user: 'davide',
+  homeDir: '/home/davide',
+  cpuModel: 'AMD Ryzen 9 7950X',
+  cpuCores: 16,
+  memoryGb: 64,
+  rootDiskFreeGb: 120.5,
+  homeDiskFreeGb: 450.2,
+  gpus: ['AMD Radeon RX 7900 XTX'],
+  audioStack: 'pipewire',
+  networkManager: 'NetworkManager',
+  collectedAt: '2026-12-18T12:00:00.000Z',
+};
+
+async function makeTestEnv(): Promise<{ root: string; paths: RuntimePaths }> {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'tilde-core-engine-'));
+  tempDirs.push(root);
+  const paths = resolveRuntimePaths({
+    HOME: path.join(root, 'home'),
+    XDG_DATA_HOME: path.join(root, 'data'),
+    XDG_CONFIG_HOME: path.join(root, 'config'),
+    XDG_RUNTIME_DIR: path.join(root, 'runtime'),
+  });
+  return { root, paths };
+}
+
+function buildFauxModels(
+  providerId: string,
+  stepFn: (ctx: TranscriptContext) => AssistantMessage | Promise<AssistantMessage>,
+  options?: { tokensPerSecond?: number },
+): Models {
+  const faux = fauxProvider({
+    provider: providerId,
+    models: [{ id: `${providerId}-model`, name: `${providerId} Model` }],
+    tokensPerSecond: options?.tokensPerSecond,
+  });
+  const nextResponse = async (ctx: TranscriptContext): Promise<AssistantMessage> => {
+    faux.appendResponses([nextResponse]);
+    return await stepFn(ctx);
+  };
+  faux.setResponses([nextResponse]);
+  const models = createModels();
+  models.setProvider(faux.provider);
+  return models;
+}
+
+function waitForEvent<T extends DaemonEvent['type']>(
+  events: DaemonEvent[],
+  engine: TildeEngine,
+  predicate: (event: Extract<DaemonEvent, { type: T }>) => boolean,
+  type: T,
+  timeoutMs = 10_000,
+): Promise<Extract<DaemonEvent, { type: T }>> {
+  const existing = events.find(
+    (e): e is Extract<DaemonEvent, { type: T }> => e.type === type && predicate(e as Extract<DaemonEvent, { type: T }>),
+  );
+  if (existing) {
+    return Promise.resolve(existing);
+  }
+
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      unsubscribe();
+      reject(new Error(`Timed out waiting for event "${type}" after ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    const unsubscribe = engine.subscribe((event) => {
+      if (event.type === type && predicate(event as Extract<DaemonEvent, { type: T }>)) {
+        clearTimeout(timer);
+        unsubscribe();
+        resolve(event as Extract<DaemonEvent, { type: T }>);
+      }
+    });
+  });
+}
+
+function lastUserText(ctx: TranscriptContext): string {
+  for (let i = ctx.messages.length - 1; i >= 0; i--) {
+    const msg = ctx.messages[i];
+    if (msg.role === 'user') {
+      if (typeof msg.content === 'string') return msg.content;
+      return msg.content
+        .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+        .map((b) => b.text)
+        .join('\n');
+    }
+  }
+  return '';
+}
+
+function systemText(ctx: TranscriptContext): string {
+  return ctx.messages
+    .filter((m) => m.role === 'system')
+    .map((m) => {
+      const parts: string[] = [];
+      if (typeof m.content === 'string' && m.content) parts.push(m.content);
+      if (m.sections) {
+        for (const v of Object.values(m.sections)) {
+          if (typeof v === 'string') parts.push(v);
+        }
+      }
+      return parts.join('\n');
+    })
+    .join('\n');
+}
+
+afterEach(async () => {
+  while (enginesToClose.length > 0) {
+    const engine = enginesToClose.pop();
+    if (engine) {
+      await engine.close().catch(() => undefined);
+    }
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe('buildSystemPrompt', () => {
+  it('includes machine distro, kernel, package managers, desktop session, living memory, and prudence rules', () => {
+    const memory = '- Preferred AUR helper: paru\n- Root filesystem uses Btrfs subvolumes\n';
+    const prompt = buildSystemPrompt(SAMPLE_PROFILE, memory);
+
+    assert.match(prompt, /CachyOS Linux/);
+    assert.match(prompt, /6\.12\.5-cachyos/);
+    assert.match(prompt, /pacman, paru, flatpak/);
+    assert.match(prompt, /Hyprland \(wayland\)/);
+    assert.match(prompt, /Preferred AUR helper: paru/);
+    assert.match(prompt, /Root filesystem uses Btrfs subvolumes/);
+    assert.match(prompt, /propose_plan/);
+    assert.match(prompt, /codemode/);
+  });
+});
+
+describe('TildeEngine', () => {
+  it('streams text_delta, persists history in SqliteStorage, and survives close + reopen', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({ defaultProvider: 'faux', defaultModel: 'faux-model' });
+    const auth = createAuthManager({ paths, config, env: {} });
+    const memory = createMemoryStore(paths.memoryPath);
+    await memory.write('- Remember: test note from memory.md\n');
+
+    const seenContexts: TranscriptContext[] = [];
+    const models = buildFauxModels(
+      'faux',
+      (ctx) => {
+        seenContexts.push(ctx);
+        const prompt = lastUserText(ctx);
+        if (prompt.includes('first turn')) {
+          return fauxAssistantMessage('Hello Davide, your CachyOS kernel is ready.');
+        }
+        return fauxAssistantMessage('Follow-up response referencing prior turn.');
+      },
+      { tokensPerSecond: 300 },
+    );
+
+    const engine1 = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => models,
+    });
+    enginesToClose.push(engine1);
+    await engine1.start();
+
+    const events1: DaemonEvent[] = [];
+    engine1.subscribe((e) => events1.push(e));
+
+    const conv = await engine1.createConversation({ title: 'Kernel Check' });
+    assert.equal(conv.title, 'Kernel Check');
+    assert.equal(conv.providerId, 'faux');
+    assert.equal(conv.modelId, 'faux-model');
+
+    const completedPromise = waitForEvent(
+      events1,
+      engine1,
+      (e) => e.conversationId === conv.id,
+      'run_completed',
+    );
+    const { submissionId } = await engine1.sendMessage(conv.id, 'Hello first turn');
+    assert.ok(submissionId.length > 0);
+    const completed = await completedPromise;
+
+    assert.equal(completed.message?.role, 'assistant');
+    assert.equal(completed.message?.content, 'Hello Davide, your CachyOS kernel is ready.');
+
+    const textDeltas = events1
+      .filter((e): e is Extract<DaemonEvent, { type: 'text_delta' }> => e.type === 'text_delta')
+      .map((e) => e.delta)
+      .join('');
+    assert.equal(textDeltas, 'Hello Davide, your CachyOS kernel is ready.');
+    assert.ok(events1.some((e) => e.type === 'run_started' && e.conversationId === conv.id));
+    assert.match(systemText(seenContexts[0]!), /Remember: test note from memory\.md/);
+    assert.match(systemText(seenContexts[0]!), /CachyOS Linux/);
+
+    await engine1.close();
+
+    // Reopen fresh engine on the same state.sqlite
+    const models2 = buildFauxModels('faux', (ctx) => {
+      seenContexts.push(ctx);
+      return fauxAssistantMessage('Follow-up response after restart.');
+    });
+
+    const engine2 = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => models2,
+    });
+    enginesToClose.push(engine2);
+    await engine2.start();
+
+    const listAfterReopen = await engine2.listConversations();
+    assert.equal(listAfterReopen.length, 1);
+    assert.equal(listAfterReopen[0]?.id, conv.id);
+    assert.equal(listAfterReopen[0]?.title, 'Kernel Check');
+    assert.equal(listAfterReopen[0]?.status, 'idle');
+
+    const loaded = await engine2.getConversation(conv.id);
+    assert.equal(loaded.summary.id, conv.id);
+    assert.equal(loaded.messages.length, 2);
+    assert.equal(loaded.messages[0]?.role, 'user');
+    assert.equal(loaded.messages[0]?.content, 'Hello first turn');
+    assert.equal(loaded.messages[1]?.role, 'assistant');
+    assert.equal(loaded.messages[1]?.content, 'Hello Davide, your CachyOS kernel is ready.');
+
+    const events2: DaemonEvent[] = [];
+    engine2.subscribe((e) => events2.push(e));
+    const completed2 = waitForEvent(
+      events2,
+      engine2,
+      (e) => e.conversationId === conv.id,
+      'run_completed',
+    );
+    await engine2.sendMessage(conv.id, 'Second turn after restart');
+    await completed2;
+
+    // Prior conversation history must be passed to the model after reopen
+    const secondCallUserMessages = seenContexts[1]!.messages
+      .filter((m) => m.role === 'user')
+      .map((m) => (typeof m.content === 'string' ? m.content : ''));
+    assert.ok(secondCallUserMessages.includes('Hello first turn'));
+    assert.ok(secondCallUserMessages.includes('Second turn after restart'));
+  });
+
+  it('runs parallel conversations concurrently without blocking quick questions on paused Plan Checks (Review Focus #4)', async () => {
+    const { root, paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({ defaultProvider: 'faux', defaultModel: 'faux-model' });
+    const auth = createAuthManager({ paths, config, env: {} });
+    const memory = createMemoryStore(paths.memoryPath);
+
+    const planOutputFile = path.join(root, 'parallel-plan-target.txt');
+    const completionOrder: string[] = [];
+
+    const models = buildFauxModels('faux', (ctx) => {
+      const hasToolResult = ctx.messages.some((m) => m.role === 'toolResult');
+      const userPrompt = lastUserText(ctx);
+
+      if (userPrompt.includes('spot question')) {
+        return fauxAssistantMessage('Spot answer: Hyprland on Wayland.');
+      }
+
+      if (!hasToolResult && userPrompt.includes('risky task')) {
+        return fauxAssistantMessage(
+          fauxToolCall('propose_plan', {
+            summary: 'Write protected file for task A',
+            warning: 'Will modify target file',
+            requiresRoot: false,
+            steps: [{ kind: 'write_file', path: planOutputFile, content: 'from-conv-a\n' }],
+          }),
+          { stopReason: 'toolUse' },
+        );
+      }
+
+      return fauxAssistantMessage('Conv A finished after plan decision.');
+    });
+
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      storage: new MemoryStorage(),
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => models,
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    const events: DaemonEvent[] = [];
+    engine.subscribe((e) => {
+      events.push(e);
+      if (e.type === 'run_completed') {
+        completionOrder.push(e.conversationId);
+      }
+    });
+
+    const convA = await engine.createConversation({ title: 'Long Task A' });
+    const convB = await engine.createConversation({ title: 'Spot Question B' });
+
+    const planPendingPromise = waitForEvent(
+      events,
+      engine,
+      (e) => e.conversationId === convA.id,
+      'plan_pending',
+    );
+    const convACompletedPromise = waitForEvent(
+      events,
+      engine,
+      (e) => e.conversationId === convA.id,
+      'run_completed',
+    );
+
+    await engine.sendMessage(convA.id, 'Start risky task');
+    const pendingEvent = await planPendingPromise;
+    assert.equal(pendingEvent.plan.status, 'pending');
+
+    const convAState = await engine.getConversation(convA.id);
+    assert.equal(convAState.summary.status, 'awaiting_plan');
+    assert.equal(convAState.pendingPlans.length, 1);
+
+    const activeTasks = await engine.listActiveTasks();
+    assert.ok(activeTasks.some((t) => t.conversationId === convA.id && t.status === 'awaiting_plan'));
+
+    // Now send Conv B spot question while Conv A is paused in awaiting_plan
+    const convBCompletedPromise = waitForEvent(
+      events,
+      engine,
+      (e) => e.conversationId === convB.id,
+      'run_completed',
+    );
+    await engine.sendMessage(convB.id, 'Quick spot question');
+    const convBCompleted = await convBCompletedPromise;
+
+    assert.equal(convBCompleted.message?.content, 'Spot answer: Hyprland on Wayland.');
+    const convBDelta = events
+      .filter(
+        (e): e is Extract<DaemonEvent, { type: 'text_delta' }> =>
+          e.type === 'text_delta' && e.conversationId === convB.id,
+      )
+      .map((e) => e.delta)
+      .join('');
+    assert.equal(convBDelta, 'Spot answer: Hyprland on Wayland.');
+
+    // Conv A must still be awaiting_plan until user decides
+    assert.deepEqual(completionOrder, [convB.id]);
+
+    const decided = await engine.decidePlan(pendingEvent.plan.planId, 'proceed');
+    assert.equal(decided.status, 'completed');
+    const convACompleted = await convACompletedPromise;
+    assert.equal(convACompleted.message?.content, 'Conv A finished after plan decision.');
+    assert.deepEqual(completionOrder, [convB.id, convA.id]);
+    assert.equal(await fs.readFile(planOutputFile, 'utf8'), 'from-conv-a\n');
+  });
+
+  it('executes frozen Plan Checks deterministically on proceed, respects skip, rejects double decisions, and reconciles interrupted plans on restart (Review Focus #3)', async () => {
+    const { root, paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({ defaultProvider: 'faux', defaultModel: 'faux-model' });
+    const auth = createAuthManager({ paths, config, env: {} });
+    const memory = createMemoryStore(paths.memoryPath);
+
+    const writtenFile = path.join(root, 'plan-written.txt');
+    const copiedFile = path.join(root, 'plan-copied.txt');
+    const skippedFile = path.join(root, 'plan-skipped.txt');
+
+    let turnToolResultText = '';
+
+    const models = buildFauxModels('faux', (ctx) => {
+      const toolResults = ctx.messages.filter((m) => m.role === 'toolResult');
+      const prompt = lastUserText(ctx);
+
+      if (prompt.includes('execute-plan-check')) {
+        if (toolResults.length === 0) {
+          return fauxAssistantMessage(
+            fauxToolCall('propose_plan', {
+              summary: 'Write file and copy via shell',
+              warning: 'Creates files in workspace',
+              requiresRoot: false,
+              steps: [
+                { kind: 'write_file', path: writtenFile, content: 'frozen-content\n' },
+                { kind: 'shell', command: `cat "${writtenFile}" > "${copiedFile}" && echo "plan-shell-ok"` },
+              ],
+            }),
+            { stopReason: 'toolUse' },
+          );
+        }
+        const block = toolResults[0]!.content.find((c): c is { type: 'text'; text: string } => c.type === 'text');
+        turnToolResultText = block?.text ?? '';
+        return fauxAssistantMessage('Verified plan completed cleanly.');
+      }
+
+      if (prompt.includes('skip-plan-check')) {
+        if (toolResults.length === 0) {
+          return fauxAssistantMessage(
+            fauxToolCall('propose_plan', {
+              summary: 'Should be skipped',
+              requiresRoot: false,
+              steps: [{ kind: 'write_file', path: skippedFile, content: 'must-not-exist\n' }],
+            }),
+            { stopReason: 'toolUse' },
+          );
+        }
+        const block = toolResults[0]!.content.find((c): c is { type: 'text'; text: string } => c.type === 'text');
+        return fauxAssistantMessage(`Skipped outcome: ${block?.text ?? ''}`);
+      }
+
+      return fauxAssistantMessage('Done');
+    });
+
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => models,
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    const events: DaemonEvent[] = [];
+    engine.subscribe((e) => events.push(e));
+
+    // 1. Proceed flow
+    const conv1 = await engine.createConversation({ title: 'Plan Proceed' });
+    const pending1 = waitForEvent(events, engine, (e) => e.conversationId === conv1.id, 'plan_pending');
+    const done1 = waitForEvent(events, engine, (e) => e.conversationId === conv1.id, 'run_completed');
+    await engine.sendMessage(conv1.id, 'Please execute-plan-check');
+    const pendingEvt1 = await pending1;
+
+    const proceeded = await engine.decidePlan(pendingEvt1.plan.planId, 'proceed');
+    assert.equal(proceeded.status, 'completed');
+    assert.equal(proceeded.exitCode, 0);
+    assert.match(proceeded.outputTail ?? '', /plan-shell-ok/);
+
+    const completedEvt1 = await done1;
+    assert.equal(completedEvt1.message?.content, 'Verified plan completed cleanly.');
+    assert.match(turnToolResultText, /completed/);
+    assert.equal(await fs.readFile(writtenFile, 'utf8'), 'frozen-content\n');
+    assert.equal(await fs.readFile(copiedFile, 'utf8'), 'frozen-content\n');
+    assert.ok(events.some((e) => e.type === 'activity_output' && e.conversationId === conv1.id && e.chunk.includes('plan-shell-ok')));
+    assert.ok(events.some((e) => e.type === 'plan_updated' && e.plan.planId === pendingEvt1.plan.planId && e.plan.status === 'completed'));
+
+    // Double decision must fail with PLAN_ALREADY_SETTLED
+    await assert.rejects(
+      () => engine.decidePlan(pendingEvt1.plan.planId, 'proceed'),
+      (err: unknown) => err instanceof PlanAlreadySettledError && err.code === 'PLAN_ALREADY_SETTLED',
+    );
+
+    // 2. Skip flow
+    const conv2 = await engine.createConversation({ title: 'Plan Skip' });
+    const pending2 = waitForEvent(events, engine, (e) => e.conversationId === conv2.id, 'plan_pending');
+    const done2 = waitForEvent(events, engine, (e) => e.conversationId === conv2.id, 'run_completed');
+    await engine.sendMessage(conv2.id, 'Please skip-plan-check');
+    const pendingEvt2 = await pending2;
+
+    const skipped = await engine.decidePlan(pendingEvt2.plan.planId, 'skip');
+    assert.equal(skipped.status, 'skipped');
+    const completedEvt2 = await done2;
+    assert.match(completedEvt2.message?.content ?? '', /skipped/i);
+    await assert.rejects(() => fs.stat(skippedFile), { code: 'ENOENT' });
+
+    // 3. Reconcile interrupted plan on restart without re-executing
+    const planStore = new PlanStore(paths.runsDir);
+    const crashedMarker = path.join(root, 'must-never-rerun.txt');
+    const crashedPlan = await planStore.create({
+      conversationId: conv2.id,
+      summary: 'Interrupted before crash',
+      requiresRoot: false,
+      steps: [{ kind: 'write_file', path: crashedMarker, content: 'should-not-run' }],
+    });
+    await planStore.transition(crashedPlan.planId, 'pending', {
+      status: 'running',
+      decision: 'proceed',
+      pid: 999_999_99,
+    });
+
+    await engine.close();
+
+    const engineRestarted = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => models,
+    });
+    enginesToClose.push(engineRestarted);
+    await engineRestarted.start();
+
+    const reconciled = await planStore.get(crashedPlan.planId);
+    assert.equal(reconciled?.status, 'interrupted');
+    await assert.rejects(() => fs.stat(crashedMarker), { code: 'ENOENT' });
+  });
+
+  it('wires CodeMode with the linux namespace and executes tools.linux_machine_profile() inside QuickJS', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({ defaultProvider: 'faux', defaultModel: 'faux-model' });
+    const auth = createAuthManager({ paths, config, env: {} });
+    const memory = createMemoryStore(paths.memoryPath);
+
+    let offeredToolNames: string[] = [];
+    let codemodeSectionText = '';
+    let codemodeToolResult = '';
+
+    const models = buildFauxModels('faux', (ctx) => {
+      const sysMsg = ctx.messages.find((m) => m.role === 'system');
+      if (sysMsg?.toolsAdded) {
+        offeredToolNames = sysMsg.toolsAdded.map((t) => t.name);
+      }
+      codemodeSectionText = systemText(ctx);
+
+      const toolResults = ctx.messages.filter((m) => m.role === 'toolResult');
+      if (toolResults.length === 0) {
+        return fauxAssistantMessage(
+          fauxToolCall('codemode', {
+            code: [
+              'const profile = await tools.linux_machine_profile({});',
+              'return { distroId: profile.distro.id, kernel: profile.kernel, desktop: profile.session.desktop };',
+            ].join('\n'),
+          }),
+          { stopReason: 'toolUse' },
+        );
+      }
+
+      codemodeToolResult = toolResults[0]!.content
+        .filter((c): c is { type: 'text'; text: string } => c.type === 'text')
+        .map((c) => c.text)
+        .join('\n');
+      return fauxAssistantMessage(`Profile check complete: ${codemodeToolResult}`);
+    });
+
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      storage: new MemoryStorage(),
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => models,
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    const events: DaemonEvent[] = [];
+    engine.subscribe((e) => events.push(e));
+
+    const conv = await engine.createConversation({ title: 'CodeMode Check' });
+    const done = waitForEvent(events, engine, (e) => e.conversationId === conv.id, 'run_completed');
+    await engine.sendMessage(conv.id, 'Inspect my machine profile via CodeMode');
+    const completed = await done;
+
+    assert.ok(offeredToolNames.includes('codemode'));
+    assert.ok(offeredToolNames.includes('propose_plan'));
+    assert.ok(offeredToolNames.includes('shell_run'));
+    assert.equal(offeredToolNames.includes('linux_machine_profile'), false);
+    assert.match(codemodeSectionText, /\blinux\b/);
+
+    assert.match(codemodeToolResult, /cachyos/);
+    assert.match(codemodeToolResult, /6\.12\.5-cachyos/);
+    assert.match(codemodeToolResult, /Hyprland/);
+    assert.match(completed.message?.content ?? '', /cachyos/);
+
+    const details = await engine.getConversation(conv.id);
+    assert.ok(
+      details.messages.some((m) =>
+        m.activities?.some((a) => a.kind === 'codemode' && a.status === 'completed'),
+      ),
+    );
+  });
+
+  it('enforces shell_run guardrails, streams slow shell activity without blocking parallel turns, updates memory, and supports cancelRun', async () => {
+    const { root, paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({ defaultProvider: 'faux', defaultModel: 'faux-model' });
+    const auth = createAuthManager({ paths, config, env: {} });
+    const memory = createMemoryStore(paths.memoryPath);
+
+    const seenSystems: string[] = [];
+    const completionOrder: string[] = [];
+
+    const models = buildFauxModels('faux', (ctx) => {
+      seenSystems.push(systemText(ctx));
+      const toolResults = ctx.messages.filter((m) => m.role === 'toolResult');
+      const prompt = lastUserText(ctx);
+
+      if (prompt.includes('spot-during-shell')) {
+        return fauxAssistantMessage('Spot answer while shell is sleeping.');
+      }
+
+      if (prompt.includes('slow-shell')) {
+        if (toolResults.length === 0) {
+          return fauxAssistantMessage(
+            fauxToolCall('shell_run', { command: 'echo chunk-start; sleep 0.25; echo chunk-end' }),
+            { stopReason: 'toolUse' },
+          );
+        }
+        return fauxAssistantMessage('Slow shell completed.');
+      }
+
+      if (prompt.includes('blocked-rm')) {
+        if (toolResults.length === 0) {
+          return fauxAssistantMessage(
+            fauxToolCall('shell_run', { command: 'rm -rf ~/.ssh' }),
+            { stopReason: 'toolUse' },
+          );
+        }
+        const text = toolResults[0]!.content
+          .filter((c): c is { type: 'text'; text: string } => c.type === 'text')
+          .map((c) => c.text)
+          .join('\n');
+        return fauxAssistantMessage(`Blocked with: ${text}`);
+      }
+
+      if (prompt.includes('remember-fact')) {
+        if (toolResults.length === 0) {
+          return fauxAssistantMessage(
+            fauxToolCall('memory_append', { note: '- Preferred editor: neovim' }),
+            { stopReason: 'toolUse' },
+          );
+        }
+        return fauxAssistantMessage('Saved to memory.');
+      }
+
+      if (prompt.includes('cancel-this-plan')) {
+        if (toolResults.length === 0) {
+          return fauxAssistantMessage(
+            fauxToolCall('propose_plan', {
+              summary: 'Will be cancelled',
+              requiresRoot: false,
+              steps: [{ kind: 'write_file', path: path.join(root, 'never.txt'), content: 'x' }],
+            }),
+            { stopReason: 'toolUse' },
+          );
+        }
+        return fauxAssistantMessage('Unreachable');
+      }
+
+      return fauxAssistantMessage('Ack.');
+    });
+
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      storage: new MemoryStorage(),
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => models,
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    const events: DaemonEvent[] = [];
+    engine.subscribe((e) => {
+      events.push(e);
+      if (e.type === 'run_completed') {
+        completionOrder.push(e.conversationId);
+      }
+    });
+
+    // 1. Slow shell in Conv A while Conv B runs concurrently and finishes first
+    const convA = await engine.createConversation({ title: 'Slow Shell A' });
+    const convB = await engine.createConversation({ title: 'Quick Spot B' });
+
+    const slowOutputPromise = waitForEvent(
+      events,
+      engine,
+      (e) => e.conversationId === convA.id && e.chunk.includes('chunk-start'),
+      'activity_output',
+    );
+    const doneA = waitForEvent(events, engine, (e) => e.conversationId === convA.id, 'run_completed');
+    await engine.sendMessage(convA.id, 'Run slow-shell');
+    await slowOutputPromise;
+
+    const doneB = waitForEvent(events, engine, (e) => e.conversationId === convB.id, 'run_completed');
+    await engine.sendMessage(convB.id, 'Answer spot-during-shell');
+    await doneB;
+    await doneA;
+
+    assert.deepEqual(completionOrder.slice(0, 2), [convB.id, convA.id]);
+    assert.ok(events.some((e) => e.type === 'activity_output' && e.conversationId === convA.id && e.chunk.includes('chunk-end')));
+
+    // 2. Guardrail rejection on rm -rf ~/.ssh
+    const convGuard = await engine.createConversation({ title: 'Guardrail Check' });
+    const doneGuard = waitForEvent(events, engine, (e) => e.conversationId === convGuard.id, 'run_completed');
+    await engine.sendMessage(convGuard.id, 'Run blocked-rm');
+    const guardDoneEvt = await doneGuard;
+    assert.match(guardDoneEvt.message?.content ?? '', /GUARDRAIL_REQUIRES_PLAN/);
+    assert.match(guardDoneEvt.message?.content ?? '', /propose_plan/);
+
+    // 3. Living memory append reflects in subsequent turn's system prompt
+    const convMem = await engine.createConversation({ title: 'Memory Check' });
+    const doneMem1 = waitForEvent(events, engine, (e) => e.conversationId === convMem.id, 'run_completed');
+    await engine.sendMessage(convMem.id, 'Please remember-fact');
+    await doneMem1;
+
+    const countBefore = seenSystems.length;
+    const doneMem2 = waitForEvent(
+      events,
+      engine,
+      (e) => e.conversationId === convMem.id && e.message?.content === 'Ack.',
+      'run_completed',
+    );
+    await engine.sendMessage(convMem.id, 'What is my editor?');
+    await doneMem2;
+    assert.match(seenSystems[countBefore] ?? '', /Preferred editor: neovim/);
+
+    // 4. cancelRun cancels an awaiting_plan conversation cleanly
+    const convCancel = await engine.createConversation({ title: 'Cancel Check' });
+    const pendingCancel = waitForEvent(
+      events,
+      engine,
+      (e) => e.conversationId === convCancel.id,
+      'plan_pending',
+    );
+    const cancelledEvtPromise = waitForEvent(
+      events,
+      engine,
+      (e) => e.conversationId === convCancel.id,
+      'run_cancelled',
+    );
+    await engine.sendMessage(convCancel.id, 'Please cancel-this-plan');
+    const pendingEvt = await pendingCancel;
+
+    await engine.cancelRun(convCancel.id);
+    await cancelledEvtPromise;
+
+    const afterCancel = await engine.getConversation(convCancel.id);
+    assert.equal(afterCancel.summary.status, 'idle');
+    assert.equal(afterCancel.pendingPlans.length, 0);
+    await assert.rejects(
+      () => engine.decidePlan(pendingEvt.plan.planId, 'proceed'),
+      (err: unknown) => err instanceof PlanAlreadySettledError && err.code === 'PLAN_ALREADY_SETTLED',
+    );
+  });
+
+  it('supports requiresRoot Plan Checks across pkexec, tty_sudo handoff, none awaiting_elevation, and real tool crash recovery', async () => {
+    const { root, paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({ defaultProvider: 'faux', defaultModel: 'faux-model' });
+    const auth = createAuthManager({ paths, config, env: {} });
+    const memory = createMemoryStore(paths.memoryPath);
+
+    const fakePkexec = path.join(root, 'fake-pkexec');
+    await fs.writeFile(fakePkexec, '#!/bin/sh\nexec "$@"\n', { mode: 0o755 });
+
+    const pkexecOut = path.join(root, 'pkexec-written.txt');
+
+    const models = buildFauxModels('faux', (ctx) => {
+      const toolResults = ctx.messages.filter((m) => m.role === 'toolResult');
+      const prompt = lastUserText(ctx);
+
+      if (toolResults.length === 0) {
+        if (prompt.includes('root-pkexec')) {
+          return fauxAssistantMessage(
+            fauxToolCall('propose_plan', {
+              summary: 'Root pkexec action',
+              requiresRoot: true,
+              steps: [{ kind: 'write_file', path: pkexecOut, content: 'via-pkexec\n' }],
+            }),
+            { stopReason: 'toolUse' },
+          );
+        }
+        if (prompt.includes('root-tty')) {
+          return fauxAssistantMessage(
+            fauxToolCall('propose_plan', {
+              summary: 'Root tty_sudo action',
+              requiresRoot: true,
+              steps: [{ kind: 'shell', command: 'echo tty-done' }],
+            }),
+            { stopReason: 'toolUse' },
+          );
+        }
+        if (prompt.includes('root-none')) {
+          return fauxAssistantMessage(
+            fauxToolCall('propose_plan', {
+              summary: 'Root paused action',
+              requiresRoot: true,
+              steps: [{ kind: 'shell', command: 'echo resumed-after-none' }],
+            }),
+            { stopReason: 'toolUse' },
+          );
+        }
+        if (prompt.includes('crash-during-running-plan')) {
+          return fauxAssistantMessage(
+            fauxToolCall('propose_plan', {
+              summary: 'Crash test plan',
+              requiresRoot: true,
+              steps: [{ kind: 'shell', command: 'echo should-not-rerun' }],
+            }),
+            { stopReason: 'toolUse' },
+          );
+        }
+      }
+
+      const resultText = toolResults[0]!.content
+        .filter((c): c is { type: 'text'; text: string } => c.type === 'text')
+        .map((c) => c.text)
+        .join('\n');
+      return fauxAssistantMessage(`Plan tool result: ${resultText}`);
+    });
+
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      pkexecBin: fakePkexec,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => models,
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    const events: DaemonEvent[] = [];
+    engine.subscribe((e) => events.push(e));
+
+    // 1. pkexec mode
+    const convPk = await engine.createConversation({ title: 'PKExec' });
+    const pPk = waitForEvent(events, engine, (e) => e.conversationId === convPk.id, 'plan_pending');
+    const dPk = waitForEvent(events, engine, (e) => e.conversationId === convPk.id, 'run_completed');
+    await engine.sendMessage(convPk.id, 'Run root-pkexec');
+    const pkEvt = await pPk;
+    const pkRes = await engine.decidePlan(pkEvt.plan.planId, 'proceed', { elevationMode: 'pkexec' });
+    assert.equal(pkRes.status, 'completed');
+    await dPk;
+    assert.equal(await fs.readFile(pkexecOut, 'utf8'), 'via-pkexec\n');
+
+    // 2. tty_sudo handoff + notifyClientElevationStarted + detached .log/.exit
+    const convTty = await engine.createConversation({ title: 'TTY Sudo' });
+    const pTty = waitForEvent(events, engine, (e) => e.conversationId === convTty.id, 'plan_pending');
+    const handoffPromise = waitForEvent(
+      events,
+      engine,
+      (e) => e.conversationId === convTty.id,
+      'elevation_handoff',
+    );
+    const dTty = waitForEvent(events, engine, (e) => e.conversationId === convTty.id, 'run_completed');
+    await engine.sendMessage(convTty.id, 'Run root-tty');
+    const ttyEvt = await pTty;
+
+    const decideTtyRes = await engine.decidePlan(ttyEvt.plan.planId, 'proceed', {
+      elevationMode: 'tty_sudo',
+    });
+    assert.equal(decideTtyRes.status, 'awaiting_elevation');
+    const handoffEvt = await handoffPromise;
+    assert.equal(handoffEvt.handoff.planId, ttyEvt.plan.planId);
+
+    await engine.notifyClientElevationStarted(ttyEvt.plan.planId, process.pid);
+    await fs.writeFile(handoffEvt.handoff.logPath, 'sudo stream output\n', { mode: 0o600 });
+    await fs.writeFile(handoffEvt.handoff.exitPath, '0\n', { mode: 0o600 });
+
+    const doneTty = await dTty;
+    assert.match(doneTty.message?.content ?? '', /completed/);
+    assert.ok(events.some((e) => e.type === 'activity_output' && e.conversationId === convTty.id && e.chunk.includes('sudo stream output')));
+
+    // 3. none -> awaiting_elevation -> resume via pkexec
+    const convNone = await engine.createConversation({ title: 'None Mode' });
+    const pNone = waitForEvent(events, engine, (e) => e.conversationId === convNone.id, 'plan_pending');
+    const dNone = waitForEvent(events, engine, (e) => e.conversationId === convNone.id, 'run_completed');
+    await engine.sendMessage(convNone.id, 'Run root-none');
+    const noneEvt = await pNone;
+
+    const paused = await engine.decidePlan(noneEvt.plan.planId, 'proceed', { elevationMode: 'none' });
+    assert.equal(paused.status, 'awaiting_elevation');
+    const pausedConv = await engine.getConversation(convNone.id);
+    assert.equal(pausedConv.summary.status, 'awaiting_elevation');
+    assert.equal(pausedConv.pendingPlans.length, 1);
+
+    const resumed = await engine.decidePlan(noneEvt.plan.planId, 'proceed', { elevationMode: 'pkexec' });
+    assert.equal(resumed.status, 'completed');
+    await dNone;
+
+    // 4. Real parked ToolTask whose plan was running at crash time reconciles to interrupted on restart
+    const convCrash = await engine.createConversation({ title: 'Crash Recovery' });
+    const pCrash = waitForEvent(events, engine, (e) => e.conversationId === convCrash.id, 'plan_pending');
+    await engine.sendMessage(convCrash.id, 'Run crash-during-running-plan');
+    const crashEvt = await pCrash;
+
+    const planStore = new PlanStore(paths.runsDir);
+    await planStore.transition(crashEvt.plan.planId, 'pending', {
+      status: 'running',
+      decision: 'proceed',
+      pid: 999_999_99,
+    });
+    await engine.close();
+
+    const engine2 = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      pkexecBin: fakePkexec,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => models,
+    });
+    enginesToClose.push(engine2);
+
+    const events2: DaemonEvent[] = [];
+    engine2.subscribe((e) => events2.push(e));
+    const recoveredDone = waitForEvent(
+      events2,
+      engine2,
+      (e) => e.conversationId === convCrash.id,
+      'run_completed',
+    );
+    await engine2.start();
+    const recoveredEvt = await recoveredDone;
+    assert.match(recoveredEvt.message?.content ?? '', /interrupted/);
+
+    const finalPlan = await planStore.get(crashEvt.plan.planId);
+    assert.equal(finalPlan?.status, 'interrupted');
+  });
+});

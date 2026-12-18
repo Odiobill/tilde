@@ -1,0 +1,1872 @@
+import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
+import type {
+  AnyModel,
+  Api,
+  AssistantMessage,
+  Models,
+  ModelType,
+  ModelTypeMap,
+  Provider,
+  ToolCall,
+  ToolResultMessage,
+  UserMessage,
+} from '@earendil-works/pi-ai';
+import { createModels } from '@earendil-works/pi-ai';
+import { CodemodeSandbox } from '@earendil-works/pi-codemode';
+import {
+  AgentDoc,
+  AssistantEntry,
+  createRegistry,
+  defineDoc,
+  defineExtension,
+  Harness,
+  InboxDoc,
+  LiveDoc,
+  ToolResultEntry,
+  UserEntry,
+  type Conversation,
+  type ConversationId,
+  type ConversationRecord,
+  type ConversationView,
+  type EntryId,
+  type EntryRecord,
+  type Observation,
+  type Storage,
+  type Submission,
+  type SubmissionId,
+  type TaskId,
+} from '@earendil-works/pi-durable';
+import { createCodemodeExtension } from '@earendil-works/pi-durable/codemode';
+import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node';
+import {
+  collectMachineProfile,
+  createLinuxCodemodeTools,
+  ElevationBroker,
+  PlanAlreadySettledError,
+  PlanNotFoundError,
+  PlanStore,
+  type MemoryStore,
+} from '@tilde/linux';
+import {
+  ensurePrivateDir,
+  type ActivityItem,
+  type ConversationMessage,
+  type ConversationStatus,
+  type ConversationSummary,
+  type DaemonEvent,
+  type ElevationMode,
+  type MachineProfile,
+  type PlanCheckPayload,
+  type PlanDecision,
+  type RuntimePaths,
+  type TaskSummary,
+} from '@tilde/protocol';
+import type { AuthManager } from './auth.js';
+import type { ConfigStore } from './config.js';
+import {
+  createTildeToolsExtension,
+  PLAN_DECISION_SIGNAL,
+  type PlanSignalPayload,
+} from './tools.js';
+
+const SCAN_PAGE_SIZE = 256;
+const MAX_PREVIEW_CHARS = 120;
+const CODEMODE_MEMORY_LIMIT_BYTES = 256 * 1024 * 1024;
+const CODEMODE_INLINE_BUDGET = 2000;
+
+type TildeMetaState = {
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+  lastMessagePreview?: string;
+};
+
+const TildeMetaDoc = defineDoc<TildeMetaState>({
+  kind: 'tilde.meta',
+  version: 1,
+  scope: 'conversation',
+  history: 'latest',
+  fork: 'initial',
+  initial: () => {
+    const now = new Date().toISOString();
+    return {
+      title: 'New conversation',
+      createdAt: now,
+      updatedAt: now,
+    };
+  },
+  checkpointWhen: (_value, _ops, { deltasSinceBase }) => deltasSinceBase >= 32,
+});
+
+export interface CreateTildeEngineOptions {
+  paths: RuntimePaths;
+  config: ConfigStore;
+  auth: AuthManager;
+  memory: MemoryStore;
+  storage?: Storage;
+  modelsFactory?: (providerId: string) => Promise<Models>;
+  profile?: MachineProfile;
+  pkexecBin?: string;
+}
+
+export interface TildeEngine {
+  start(): Promise<void>;
+  close(): Promise<void>;
+  getProfile(refresh?: boolean): Promise<MachineProfile>;
+  listConversations(): Promise<ConversationSummary[]>;
+  createConversation(options?: {
+    title?: string;
+    providerId?: string;
+    modelId?: string;
+  }): Promise<ConversationSummary>;
+  getConversation(conversationId: string): Promise<{
+    summary: ConversationSummary;
+    messages: ConversationMessage[];
+    pendingPlans: PlanCheckPayload[];
+  }>;
+  sendMessage(
+    conversationId: string,
+    content: string,
+    options?: { providerId?: string; modelId?: string },
+  ): Promise<{ submissionId: string }>;
+  cancelRun(conversationId: string): Promise<void>;
+  decidePlan(
+    planId: string,
+    decision: PlanDecision,
+    options?: { elevationMode?: ElevationMode },
+  ): Promise<PlanCheckPayload>;
+  notifyClientElevationStarted(planId: string, pid?: number): Promise<void>;
+  listActiveTasks(): Promise<TaskSummary[]>;
+  subscribe(listener: (event: DaemonEvent) => void): () => void;
+}
+
+export class ConversationNotFoundError extends Error {
+  readonly code = 'CONVERSATION_NOT_FOUND';
+
+  constructor(conversationId: string) {
+    super(`CONVERSATION_NOT_FOUND: conversation "${conversationId}" does not exist`);
+    this.name = 'ConversationNotFoundError';
+  }
+}
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function toIso(timestamp?: number): string {
+  return timestamp !== undefined && Number.isFinite(timestamp)
+    ? new Date(timestamp).toISOString()
+    : nowIso();
+}
+
+function truncatePreview(text: string, maxChars = MAX_PREVIEW_CHARS): string {
+  const singleLine = text.replace(/\s+/g, ' ').trim();
+  if (singleLine.length <= maxChars) {
+    return singleLine;
+  }
+  return `${singleLine.slice(0, maxChars - 3)}...`;
+}
+
+function parseConversationId(conversationId: string): ConversationId | undefined {
+  if (!/^[1-9][0-9]*$/.test(conversationId)) {
+    return undefined;
+  }
+  const num = Number(conversationId);
+  if (!Number.isSafeInteger(num) || num <= 0) {
+    return undefined;
+  }
+  return num as unknown as ConversationId;
+}
+
+function classifyToolKind(toolName: string): ActivityItem['kind'] {
+  if (toolName === 'shell_run') return 'shell';
+  if (
+    toolName === 'file_read' ||
+    toolName === 'file_write' ||
+    toolName === 'file_edit' ||
+    toolName === 'dir_list'
+  ) {
+    return 'file';
+  }
+  if (toolName === 'codemode') return 'codemode';
+  if (toolName === 'propose_plan') return 'plan';
+  return 'tool';
+}
+
+function formatActivityTitle(toolName: string, args: Record<string, unknown> | undefined): string {
+  if (!args) return toolName;
+  if (toolName === 'shell_run' && typeof args.command === 'string') {
+    return truncatePreview(args.command, 80);
+  }
+  if (
+    (toolName === 'file_read' ||
+      toolName === 'file_write' ||
+      toolName === 'file_edit' ||
+      toolName === 'dir_list') &&
+    typeof args.path === 'string'
+  ) {
+    return `${toolName}: ${args.path}`;
+  }
+  if (toolName === 'propose_plan' && typeof args.summary === 'string') {
+    return truncatePreview(args.summary, 80);
+  }
+  if (toolName === 'codemode') {
+    return 'CodeMode script';
+  }
+  return toolName;
+}
+
+function extractTextFromUserContent(content: UserMessage['content']): string {
+  if (typeof content === 'string') {
+    return content;
+  }
+  return content
+    .filter((block): block is { type: 'text'; text: string } => block.type === 'text')
+    .map((block) => block.text)
+    .join('\n');
+}
+
+function extractTextFromAssistantContent(content: AssistantMessage['content']): string {
+  return content
+    .filter((block): block is { type: 'text'; text: string } => block.type === 'text')
+    .map((block) => block.text)
+    .join('');
+}
+
+function extractTextFromToolResultContent(content: ToolResultMessage['content']): string {
+  return content
+    .filter((block): block is { type: 'text'; text: string } => block.type === 'text')
+    .map((block) => block.text)
+    .join('\n');
+}
+
+function stripHarnessFooter(text: string): string {
+  return text.replace(/\n?<harness>[\s\S]*?<\/harness>\s*$/, '').trimEnd();
+}
+
+function extractExitCode(details: unknown): number | null | undefined {
+  if (typeof details !== 'object' || details === null || !('exitCode' in details)) {
+    return undefined;
+  }
+  const value = (details as { exitCode?: unknown }).exitCode;
+  if (value === null || (typeof value === 'number' && Number.isInteger(value))) {
+    return value;
+  }
+  return undefined;
+}
+
+function extractPlanId(details: unknown): string | undefined {
+  if (typeof details !== 'object' || details === null || !('planId' in details)) {
+    return undefined;
+  }
+  const value = (details as { planId?: unknown }).planId;
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+function toSignalPayload(plan: PlanCheckPayload): PlanSignalPayload {
+  return {
+    planId: plan.planId,
+    status: plan.status,
+    ...(plan.decision !== undefined ? { decision: plan.decision } : {}),
+    ...(plan.exitCode !== undefined ? { exitCode: plan.exitCode } : {}),
+    ...(plan.outputTail !== undefined ? { outputTail: plan.outputTail } : {}),
+    ...(plan.error !== undefined ? { error: plan.error } : {}),
+  };
+}
+
+function createRoutingModels(cache: Map<string, Models>): Models {
+  const fallback = createModels();
+
+  const resolveForProvider = (providerId?: string): Models => {
+    if (providerId) {
+      const hit = cache.get(providerId);
+      if (hit) return hit;
+    }
+    return fallback;
+  };
+
+  const uniqueInstances = (): Models[] => {
+    const seen = new Set<Models>();
+    for (const m of cache.values()) {
+      seen.add(m);
+    }
+    return Array.from(seen);
+  };
+
+  return {
+    getProviders(): readonly Provider[] {
+      const map = new Map<string, Provider>();
+      for (const m of uniqueInstances()) {
+        for (const p of m.getProviders()) {
+          map.set(p.id, p);
+        }
+      }
+      return Array.from(map.values());
+    },
+    getProvider(id: string): Provider | undefined {
+      return cache.get(id)?.getProvider(id) ?? fallback.getProvider(id);
+    },
+    getModels(provider?: string): readonly ReturnType<Models['getModels']>[number][] {
+      if (provider !== undefined) {
+        return resolveForProvider(provider).getModels(provider);
+      }
+      return uniqueInstances().flatMap((m) => m.getModels());
+    },
+    getModel(provider: string, id: string) {
+      return resolveForProvider(provider).getModel(provider, id);
+    },
+    getModelsOfType<TType extends ModelType>(
+      type: TType,
+      provider?: string,
+    ): readonly ModelTypeMap[TType][] {
+      if (provider !== undefined) {
+        return resolveForProvider(provider).getModelsOfType(type, provider);
+      }
+      return uniqueInstances().flatMap((m) => m.getModelsOfType(type));
+    },
+    getModelOfType<TType extends ModelType>(
+      type: TType,
+      provider: string,
+      id: string,
+    ): ModelTypeMap[TType] | undefined {
+      return resolveForProvider(provider).getModelOfType(type, provider, id);
+    },
+    getAllModels(provider?: string): readonly AnyModel[] {
+      if (provider !== undefined) {
+        return resolveForProvider(provider).getAllModels(provider);
+      }
+      return uniqueInstances().flatMap((m) => m.getAllModels());
+    },
+    async refresh(options) {
+      const results = await Promise.all(uniqueInstances().map((m) => m.refresh(options)));
+      const mergedErrors = new Map<string, Error>();
+      let aborted = false;
+      for (const res of results) {
+        if (res.aborted) aborted = true;
+        for (const [k, v] of res.errors) mergedErrors.set(k, v);
+      }
+      return { aborted, errors: mergedErrors };
+    },
+    checkAuth(providerId, options) {
+      return resolveForProvider(providerId).checkAuth(providerId, options);
+    },
+    async getAvailable(providerId, options) {
+      if (providerId !== undefined) {
+        return resolveForProvider(providerId).getAvailable(providerId, options);
+      }
+      const lists = await Promise.all(uniqueInstances().map((m) => m.getAvailable(undefined, options)));
+      return lists.flat();
+    },
+    async getAvailableOfType<TType extends ModelType>(
+      type: TType,
+      providerId?: string,
+      options?: Parameters<Models['getAvailableOfType']>[2],
+    ): Promise<readonly ModelTypeMap[TType][]> {
+      if (providerId !== undefined) {
+        return resolveForProvider(providerId).getAvailableOfType(type, providerId, options);
+      }
+      const lists = await Promise.all(
+        uniqueInstances().map((m) => m.getAvailableOfType(type, undefined, options)),
+      );
+      return lists.flat();
+    },
+    async getAllAvailable(providerId, options) {
+      if (providerId !== undefined) {
+        return resolveForProvider(providerId).getAllAvailable(providerId, options);
+      }
+      const lists = await Promise.all(
+        uniqueInstances().map((m) => m.getAllAvailable(undefined, options)),
+      );
+      return lists.flat();
+    },
+    getAuth(target: string | AnyModel, overrides?: Parameters<Models['getAuth']>[1]) {
+      const providerId = typeof target === 'string' ? target : target.provider;
+      const targetModels = resolveForProvider(providerId);
+      return typeof target === 'string'
+        ? targetModels.getAuth(target, overrides)
+        : targetModels.getAuth(target, overrides);
+    },
+    login(providerId, type, interaction, options) {
+      return resolveForProvider(providerId).login(providerId, type, interaction, options);
+    },
+    logout(providerId, options) {
+      return resolveForProvider(providerId).logout(providerId, options);
+    },
+    stream: ((model, context, options) => {
+      return resolveForProvider(model.provider).stream(model, context, options);
+    }) as Models['stream'],
+    complete: ((model, context, options) => {
+      return resolveForProvider(model.provider).complete(model, context, options);
+    }) as Models['complete'],
+    streamSimple(model, context, options) {
+      return resolveForProvider(model.provider).streamSimple(model, context, options);
+    },
+    completeSimple(model, context, options) {
+      return resolveForProvider(model.provider).completeSimple(model, context, options);
+    },
+    streamDeferred(model, handle, options) {
+      return resolveForProvider(model.provider).streamDeferred(model, handle, options);
+    },
+    fetchDeferred(model, handle, options) {
+      return resolveForProvider(model.provider).fetchDeferred(model, handle, options);
+    },
+    cancelDeferred(model, handle, options) {
+      return resolveForProvider(model.provider).cancelDeferred(model, handle, options);
+    },
+    generateImages(model, context, options) {
+      return resolveForProvider(model.provider).generateImages(model, context, options);
+    },
+    classify(model, context, options) {
+      return resolveForProvider(model.provider).classify(model, context, options);
+    },
+  };
+}
+
+interface ObservedConversation {
+  piId: ConversationId;
+  id: string;
+  observation?: Observation<ConversationView>;
+  emittedRunStartedForSubIds: Set<string>;
+  activeSubmissionId?: string;
+  lastGenerationAttempt?: number;
+  streamedTextByBlock: Map<number, string>;
+  seenEntryIds: Set<EntryId>;
+  startedCallIds: Set<string>;
+  completedCallIds: Set<string>;
+  slotOutputs: Map<string, number>;
+  callMeta: Map<string, { name: string; title: string; kind: ActivityItem['kind']; startedAt: string }>;
+}
+
+interface ActiveElevationRun {
+  planId: string;
+  conversationId: string;
+  controller: AbortController;
+  promise: Promise<PlanCheckPayload>;
+  mode: ElevationMode;
+}
+
+const DIRECT_OUTPUT_TOOLS = new Set(['shell_run', 'propose_plan']);
+
+/**
+ * Creates a `TildeEngine` powered by Pi Durable, CodeMode, and `@tilde/linux`.
+ */
+export async function createTildeEngine(
+  options: CreateTildeEngineOptions,
+): Promise<TildeEngine> {
+  const planStore = new PlanStore(options.paths.runsDir);
+  const broker = new ElevationBroker(planStore);
+
+  let started = false;
+  let closing = false;
+  let closed = false;
+  let cachedProfile: MachineProfile | undefined = options.profile;
+  let storage: Storage | undefined = options.storage;
+  let harness: Harness | undefined;
+  let sandbox: CodemodeSandbox | undefined;
+
+  const modelsByProvider = new Map<string, Models>();
+  const inflightModelLoads = new Map<string, Promise<Models>>();
+  const routingModels = createRoutingModels(modelsByProvider);
+
+  const listeners = new Set<(event: DaemonEvent) => void>();
+  const observedConversations = new Map<number, ObservedConversation>();
+  const observedAttaching = new Map<number, Promise<ObservedConversation>>();
+  const trackedSubmissions = new Set<SubmissionId>();
+
+  const planToTaskId = new Map<string, TaskId>();
+  const planToCallId = new Map<string, string>();
+  const activeElevations = new Map<string, ActiveElevationRun>();
+
+  function emit(event: DaemonEvent): void {
+    for (const listener of [...listeners]) {
+      try {
+        listener(event);
+      } catch {
+        // Listener errors must never destabilize the engine.
+      }
+    }
+  }
+
+  function assertStarted(): Harness {
+    if (!started || closed || !harness) {
+      throw new Error('TildeEngine is not started or has been closed');
+    }
+    return harness;
+  }
+
+  async function resolveProfile(refresh = false): Promise<MachineProfile> {
+    if (refresh || !cachedProfile) {
+      if (refresh || !options.profile) {
+        cachedProfile = await collectMachineProfile();
+      } else {
+        cachedProfile = options.profile;
+      }
+    }
+    return cachedProfile;
+  }
+
+  async function ensureModelsForProvider(providerId: string): Promise<Models> {
+    if (options.modelsFactory && modelsByProvider.has(providerId)) {
+      return modelsByProvider.get(providerId)!;
+    }
+
+    const existingInflight = inflightModelLoads.get(providerId);
+    if (existingInflight) {
+      return await existingInflight;
+    }
+
+    const loadPromise = (async () => {
+      const loaded = options.modelsFactory
+        ? await options.modelsFactory(providerId)
+        : await options.auth.createModelsForProvider(providerId);
+      modelsByProvider.set(providerId, loaded);
+      for (const provider of loaded.getProviders()) {
+        if (!modelsByProvider.has(provider.id)) {
+          modelsByProvider.set(provider.id, loaded);
+        }
+      }
+      return loaded;
+    })();
+
+    inflightModelLoads.set(providerId, loadPromise);
+    try {
+      return await loadPromise;
+    } finally {
+      inflightModelLoads.delete(providerId);
+    }
+  }
+
+  async function scanAllConversations(activeHarness: Harness): Promise<ConversationRecord[]> {
+    if (storage) {
+      const items: ConversationRecord[] = [];
+      let cursor: Record<string, never> | undefined;
+      do {
+        const page = await storage.scanConversations(
+          { order: 'ascending' },
+          SCAN_PAGE_SIZE,
+          cursor,
+          BACKGROUND_CONTEXT,
+        );
+        items.push(...page.items);
+        cursor = page.next as Record<string, never> | undefined;
+      } while (cursor !== undefined);
+      return items;
+    }
+
+    return await activeHarness.commit(async (tx) => {
+      const items: ConversationRecord[] = [];
+      let cursor: Parameters<typeof tx.scanConversations>[2];
+      do {
+        const page = await tx.scanConversations({ order: 'ascending' }, SCAN_PAGE_SIZE, cursor);
+        items.push(...page.items);
+        cursor = page.next;
+      } while (cursor !== undefined);
+      return items;
+    }, BACKGROUND_CONTEXT);
+  }
+
+  async function scanAllEntries(conversation: Conversation): Promise<EntryRecord[]> {
+    const entries: EntryRecord[] = [];
+    let cursor: Parameters<Conversation['entries']>[2];
+    do {
+      const page = await conversation.entries(
+        { order: 'ascending' },
+        SCAN_PAGE_SIZE,
+        cursor,
+        BACKGROUND_CONTEXT,
+      );
+      entries.push(...page.items);
+      cursor = page.next;
+    } while (cursor !== undefined);
+    return entries;
+  }
+
+  function deriveStatus(
+    conversationPlans: readonly PlanCheckPayload[],
+    live: { run?: unknown; runFailure?: { reason: string } } | undefined,
+    inboxCount: number,
+  ): ConversationStatus {
+    if (conversationPlans.some((p) => p.status === 'awaiting_elevation')) {
+      return 'awaiting_elevation';
+    }
+    if (conversationPlans.some((p) => p.status === 'pending')) {
+      return 'awaiting_plan';
+    }
+    if (live?.run !== undefined || inboxCount > 0) {
+      return 'running';
+    }
+    if (
+      live?.runFailure !== undefined &&
+      live.runFailure.reason !== 'aborted' &&
+      live.runFailure.reason !== 'reset'
+    ) {
+      return 'error';
+    }
+    return 'idle';
+  }
+
+  async function buildSummary(
+    activeHarness: Harness,
+    piId: ConversationId,
+  ): Promise<ConversationSummary> {
+    const convId = String(piId);
+    const [meta, agent, live, inbox, plans] = await Promise.all([
+      activeHarness.snapshot(TildeMetaDoc, piId, BACKGROUND_CONTEXT),
+      activeHarness.snapshot(AgentDoc, piId, BACKGROUND_CONTEXT),
+      activeHarness.snapshot(LiveDoc, piId, BACKGROUND_CONTEXT),
+      activeHarness.snapshot(InboxDoc, piId, BACKGROUND_CONTEXT),
+      planStore.list(convId),
+    ]);
+
+    const status = deriveStatus(plans, live, inbox?.items.length ?? 0);
+    const fallbackNow = nowIso();
+
+    return {
+      id: convId,
+      title: meta?.title ?? 'New conversation',
+      status,
+      ...(agent?.model?.provider ? { providerId: agent.model.provider } : {}),
+      ...(agent?.model?.modelId ? { modelId: agent.model.modelId } : {}),
+      createdAt: meta?.createdAt ?? fallbackNow,
+      updatedAt: meta?.updatedAt ?? fallbackNow,
+      ...(meta?.lastMessagePreview !== undefined
+        ? { lastMessagePreview: meta.lastMessagePreview }
+        : {}),
+    };
+  }
+
+  async function emitConversationUpdated(piId: ConversationId): Promise<void> {
+    if (!harness || closing || closed) return;
+    try {
+      const summary = await buildSummary(harness, piId);
+      emit({
+        type: 'conversation_updated',
+        conversation: summary,
+        timestamp: nowIso(),
+      });
+    } catch {
+      // Ignore during shutdown or missing conversation.
+    }
+  }
+
+  function buildMessagesFromEntries(
+    conversationId: string,
+    entries: readonly EntryRecord[],
+    liveTools: readonly { callId: string; name: string; status: string; output?: string; details?: unknown }[] | undefined,
+    plans: readonly PlanCheckPayload[],
+  ): ConversationMessage[] {
+    const messages: ConversationMessage[] = [];
+    const activitiesByCallId = new Map<string, ActivityItem>();
+    let pendingActivities: ActivityItem[] = [];
+    let pendingPlanId: string | undefined;
+    let pendingTimestamp: string | undefined;
+    let pendingAssistantId: string | undefined;
+    let pendingCommentary = '';
+
+    const liveSlotByCallId = new Map(
+      (liveTools ?? []).map((slot) => [slot.callId, slot]),
+    );
+
+    const flushPendingAsAssistant = (): void => {
+      if (pendingActivities.length === 0 && !pendingCommentary) {
+        return;
+      }
+      messages.push({
+        id: pendingAssistantId ?? `pending_${messages.length + 1}`,
+        conversationId,
+        role: 'assistant',
+        content: pendingCommentary,
+        createdAt: pendingTimestamp ?? nowIso(),
+        ...(pendingActivities.length > 0 ? { activities: pendingActivities } : {}),
+        ...(pendingPlanId !== undefined ? { planId: pendingPlanId } : {}),
+      });
+      pendingActivities = [];
+      pendingPlanId = undefined;
+      pendingTimestamp = undefined;
+      pendingAssistantId = undefined;
+      pendingCommentary = '';
+    };
+
+    for (const entry of entries) {
+      if (UserEntry.is(entry)) {
+        flushPendingAsAssistant();
+        const msg = entry.model?.[0] as UserMessage | undefined;
+        if (!msg) continue;
+        messages.push({
+          id: String(entry.id),
+          conversationId,
+          role: 'user',
+          content: extractTextFromUserContent(msg.content),
+          createdAt: toIso(msg.timestamp),
+        });
+        continue;
+      }
+
+      if (AssistantEntry.is(entry)) {
+        const msg = entry.model?.[0] as AssistantMessage | undefined;
+        if (!msg || msg.role !== 'assistant') continue;
+
+        const toolCalls = msg.content.filter(
+          (block): block is ToolCall => block.type === 'toolCall',
+        );
+        const text = extractTextFromAssistantContent(msg.content);
+        const createdAt = toIso(msg.timestamp);
+
+        if (toolCalls.length > 0) {
+          pendingAssistantId = String(entry.id);
+          pendingTimestamp = createdAt;
+          if (text.length > 0) {
+            pendingCommentary = pendingCommentary ? `${pendingCommentary}\n${text}` : text;
+          }
+          for (const call of toolCalls) {
+            const liveSlot = liveSlotByCallId.get(call.id);
+            const activity: ActivityItem = {
+              id: call.id,
+              conversationId,
+              kind: classifyToolKind(call.name),
+              name: call.name,
+              title: formatActivityTitle(call.name, call.arguments),
+              status: 'running',
+              ...(liveSlot?.output ? { output: liveSlot.output } : {}),
+              startedAt: createdAt,
+            };
+            if (call.name === 'propose_plan') {
+              const slotPlanId = extractPlanId(liveSlot?.details);
+              if (slotPlanId) {
+                pendingPlanId = slotPlanId;
+              }
+            }
+            activitiesByCallId.set(call.id, activity);
+            pendingActivities.push(activity);
+          }
+          continue;
+        }
+
+        const content =
+          text ||
+          (msg.stopReason === 'error' && msg.errorMessage
+            ? `Error: ${msg.errorMessage}`
+            : '');
+
+        if (msg.stopReason === 'aborted' && content.length === 0 && pendingActivities.length === 0) {
+          continue;
+        }
+
+        messages.push({
+          id: String(entry.id),
+          conversationId,
+          role: 'assistant',
+          content: pendingCommentary && content ? `${pendingCommentary}\n${content}` : content || pendingCommentary,
+          createdAt,
+          ...(pendingActivities.length > 0 ? { activities: pendingActivities } : {}),
+          ...(pendingPlanId !== undefined ? { planId: pendingPlanId } : {}),
+        });
+        pendingActivities = [];
+        pendingPlanId = undefined;
+        pendingTimestamp = undefined;
+        pendingAssistantId = undefined;
+        pendingCommentary = '';
+        continue;
+      }
+
+      if (ToolResultEntry.is(entry)) {
+        const msg = entry.model?.[0] as ToolResultMessage | undefined;
+        if (!msg) continue;
+        const diagnostics = entry.data?.diagnostics ?? [];
+        const interrupted = diagnostics.some(
+          (d) => d.code === 'interrupted' || d.code === 'aborted' || d.code === 'abandoned',
+        );
+        const rawText = stripHarnessFooter(extractTextFromToolResultContent(msg.content));
+        const exitCode = extractExitCode(msg.details);
+        const planIdFromDetails = extractPlanId(msg.details);
+        if (planIdFromDetails) {
+          pendingPlanId = planIdFromDetails;
+        }
+
+        const existing = activitiesByCallId.get(msg.toolCallId);
+        if (existing) {
+          existing.status = interrupted
+            ? 'interrupted'
+            : msg.isError
+              ? 'failed'
+              : 'completed';
+          if (rawText.length > 0) {
+            existing.output = rawText;
+          }
+          existing.completedAt = toIso(msg.timestamp);
+          if (exitCode !== undefined) {
+            existing.exitCode = exitCode;
+          }
+        }
+      }
+    }
+
+    if (pendingActivities.length > 0 && pendingPlanId === undefined) {
+      const latestActivePlan = plans.findLast(
+        (p) => p.status === 'pending' || p.status === 'awaiting_elevation' || p.status === 'running',
+      );
+      if (latestActivePlan) {
+        pendingPlanId = latestActivePlan.planId;
+      }
+    }
+    flushPendingAsAssistant();
+
+    return messages;
+  }
+
+  function emitUnstreamedTextDeltas(
+    state: ObservedConversation,
+    content: readonly AssistantMessage['content'][number][],
+  ): void {
+    for (let i = 0; i < content.length; i++) {
+      const block = content[i];
+      if (block?.type !== 'text' || block.text.length === 0) continue;
+      const already = state.streamedTextByBlock.get(i) ?? '';
+      if (block.text.startsWith(already) && block.text.length > already.length) {
+        const delta = block.text.slice(already.length);
+        state.streamedTextByBlock.set(i, block.text);
+        emit({
+          type: 'text_delta',
+          conversationId: state.id,
+          ...(state.activeSubmissionId !== undefined
+            ? { submissionId: state.activeSubmissionId }
+            : {}),
+          delta,
+          timestamp: nowIso(),
+        });
+      }
+    }
+  }
+
+  function handleConversationAdvance(state: ObservedConversation, view: ConversationView): void {
+    const live = view.docs[LiveDoc.definition.kind] as
+      | {
+          run?: { taskId: TaskId; inputs: SubmissionId[] };
+          generation?: { attempt: number; message?: AssistantMessage };
+          tools?: {
+            callId: string;
+            name: string;
+            status: string;
+            output?: string;
+            details?: unknown;
+            entry?: EntryId;
+          }[];
+        }
+      | undefined;
+
+    if (live?.run) {
+      const subId =
+        live.run.inputs[0] !== undefined ? String(live.run.inputs[0]) : state.activeSubmissionId;
+      if (subId !== undefined) {
+        state.activeSubmissionId = subId;
+        if (!state.emittedRunStartedForSubIds.has(subId)) {
+          state.emittedRunStartedForSubIds.add(subId);
+          emit({
+            type: 'run_started',
+            conversationId: state.id,
+            submissionId: subId,
+            timestamp: nowIso(),
+          });
+          void emitConversationUpdated(state.piId);
+        }
+      }
+    }
+
+    if (live?.generation?.message) {
+      if (state.lastGenerationAttempt !== live.generation.attempt) {
+        state.streamedTextByBlock.clear();
+        state.lastGenerationAttempt = live.generation.attempt;
+      }
+      emitUnstreamedTextDeltas(state, live.generation.message.content ?? []);
+    }
+
+    for (const entry of view.entries) {
+      if (state.seenEntryIds.has(entry.id)) {
+        continue;
+      }
+      state.seenEntryIds.add(entry.id);
+
+      if (AssistantEntry.is(entry)) {
+        const msg = entry.model?.[0] as AssistantMessage | undefined;
+        if (!msg || msg.role !== 'assistant') continue;
+
+        if (msg.stopReason !== 'aborted' && msg.stopReason !== 'error') {
+          emitUnstreamedTextDeltas(state, msg.content);
+        }
+
+        for (const block of msg.content) {
+          if (block.type === 'toolCall') {
+            state.callMeta.set(block.id, {
+              name: block.name,
+              title: formatActivityTitle(block.name, block.arguments),
+              kind: classifyToolKind(block.name),
+              startedAt: toIso(msg.timestamp),
+            });
+          }
+        }
+
+        state.streamedTextByBlock.clear();
+        state.lastGenerationAttempt = undefined;
+        continue;
+      }
+
+      if (ToolResultEntry.is(entry)) {
+        const msg = entry.model?.[0] as ToolResultMessage | undefined;
+        if (!msg) continue;
+        if (state.completedCallIds.has(msg.toolCallId)) continue;
+        state.completedCallIds.add(msg.toolCallId);
+
+        const meta = state.callMeta.get(msg.toolCallId);
+        const diagnostics = entry.data?.diagnostics ?? [];
+        const interrupted = diagnostics.some(
+          (d) => d.code === 'interrupted' || d.code === 'aborted' || d.code === 'abandoned',
+        );
+        const rawText = stripHarnessFooter(extractTextFromToolResultContent(msg.content));
+        const exitCode = extractExitCode(msg.details);
+
+        const startedAt = meta?.startedAt ?? toIso(msg.timestamp);
+        if (!state.startedCallIds.has(msg.toolCallId)) {
+          state.startedCallIds.add(msg.toolCallId);
+          emit({
+            type: 'activity_started',
+            conversationId: state.id,
+            activity: {
+              id: msg.toolCallId,
+              conversationId: state.id,
+              kind: meta?.kind ?? classifyToolKind(msg.toolName),
+              name: msg.toolName,
+              title: meta?.title ?? msg.toolName,
+              status: 'running',
+              startedAt,
+            },
+            timestamp: startedAt,
+          });
+        }
+
+        emit({
+          type: 'activity_completed',
+          conversationId: state.id,
+          activity: {
+            id: msg.toolCallId,
+            conversationId: state.id,
+            kind: meta?.kind ?? classifyToolKind(msg.toolName),
+            name: msg.toolName,
+            title: meta?.title ?? msg.toolName,
+            status: interrupted ? 'interrupted' : msg.isError ? 'failed' : 'completed',
+            ...(rawText.length > 0 ? { output: rawText } : {}),
+            startedAt,
+            completedAt: toIso(msg.timestamp),
+            ...(exitCode !== undefined ? { exitCode } : {}),
+          },
+          timestamp: toIso(msg.timestamp),
+        });
+      }
+    }
+
+    const slots = live?.tools ?? [];
+    for (const slot of slots) {
+      const meta = state.callMeta.get(slot.callId);
+      if (
+        !state.startedCallIds.has(slot.callId) &&
+        slot.status !== 'pending' &&
+        !state.completedCallIds.has(slot.callId)
+      ) {
+        state.startedCallIds.add(slot.callId);
+        const startedAt = meta?.startedAt ?? nowIso();
+        emit({
+          type: 'activity_started',
+          conversationId: state.id,
+          activity: {
+            id: slot.callId,
+            conversationId: state.id,
+            kind: meta?.kind ?? classifyToolKind(slot.name),
+            name: slot.name,
+            title: meta?.title ?? slot.name,
+            status: 'running',
+            startedAt,
+          },
+          timestamp: startedAt,
+        });
+      }
+
+      if (slot.output && !DIRECT_OUTPUT_TOOLS.has(slot.name)) {
+        const prevLen = state.slotOutputs.get(slot.callId) ?? 0;
+        if (slot.output.length > prevLen) {
+          const chunk = slot.output.slice(prevLen);
+          state.slotOutputs.set(slot.callId, slot.output.length);
+          emit({
+            type: 'activity_output',
+            conversationId: state.id,
+            activityId: slot.callId,
+            chunk,
+            timestamp: nowIso(),
+          });
+        }
+      }
+    }
+    if (slots.length === 0) {
+      state.slotOutputs.clear();
+    }
+  }
+
+  async function ensureObserved(piId: ConversationId): Promise<ObservedConversation> {
+    const activeHarness = assertStarted();
+    const key = Number(piId);
+    const existing = observedConversations.get(key);
+    if (existing?.observation) {
+      return existing;
+    }
+
+    const inflight = observedAttaching.get(key);
+    if (inflight) {
+      return await inflight;
+    }
+
+    const attachPromise = (async (): Promise<ObservedConversation> => {
+      const state: ObservedConversation = {
+        piId,
+        id: String(piId),
+        emittedRunStartedForSubIds: new Set(),
+        streamedTextByBlock: new Map(),
+        seenEntryIds: new Set(),
+        startedCallIds: new Set(),
+        completedCallIds: new Set(),
+        slotOutputs: new Map(),
+        callMeta: new Map(),
+      };
+
+      const obs = await activeHarness.observeConversation(
+        piId,
+        {
+          advance: (call) => {
+            if (call.kind !== 'value') return;
+            handleConversationAdvance(state, call.value);
+          },
+          end: () => {
+            observedConversations.delete(key);
+          },
+        },
+        BACKGROUND_CONTEXT,
+      );
+
+      for (const entry of obs.value.entries) {
+        state.seenEntryIds.add(entry.id);
+        if (AssistantEntry.is(entry)) {
+          const msg = entry.model?.[0] as AssistantMessage | undefined;
+          if (msg?.role === 'assistant') {
+            for (const block of msg.content) {
+              if (block.type === 'toolCall') {
+                state.callMeta.set(block.id, {
+                  name: block.name,
+                  title: formatActivityTitle(block.name, block.arguments),
+                  kind: classifyToolKind(block.name),
+                  startedAt: toIso(msg.timestamp),
+                });
+              }
+            }
+          }
+        }
+      }
+
+      state.observation = obs;
+      observedConversations.set(key, state);
+      return state;
+    })();
+
+    observedAttaching.set(key, attachPromise);
+    try {
+      return await attachPromise;
+    } finally {
+      observedAttaching.delete(key);
+    }
+  }
+
+  function trackSubmission(
+    activeHarness: Harness,
+    conversation: Conversation,
+    submission: Submission,
+  ): void {
+    if (trackedSubmissions.has(submission.id)) {
+      return;
+    }
+    trackedSubmissions.add(submission.id);
+    const convId = String(conversation.id);
+    const submissionId = String(submission.id);
+
+    void submission
+      .wait(BACKGROUND_CONTEXT)
+      .then(async (settled) => {
+        trackedSubmissions.delete(submission.id);
+        if (closing || closed) return;
+
+        if (settled.status === 'done' && settled.type !== 'write') {
+          const allEntries = await scanAllEntries(conversation);
+          const minId = settled.type === 'input' ? settled.entry : undefined;
+          const runEntries = allEntries.filter(
+            (e) =>
+              e.id <= settled.answer && (minId === undefined || e.id >= minId),
+          );
+          const built = buildMessagesFromEntries(convId, runEntries, undefined, []);
+          const assistantMessages = built.filter((m) => m.role === 'assistant');
+          const finalMsg = assistantMessages.at(-1);
+
+          if (finalMsg) {
+            await activeHarness
+              .commit(async (tx) => {
+                const meta = await tx.doc(TildeMetaDoc, conversation.id);
+                meta.updatedAt = nowIso();
+                if (finalMsg.content.length > 0) {
+                  meta.lastMessagePreview = truncatePreview(finalMsg.content);
+                }
+              }, BACKGROUND_CONTEXT)
+              .catch(() => undefined);
+          }
+
+          emit({
+            type: 'run_completed',
+            conversationId: convId,
+            submissionId,
+            ...(finalMsg ? { message: finalMsg } : {}),
+            timestamp: nowIso(),
+          });
+          await emitConversationUpdated(conversation.id);
+          return;
+        }
+
+        if (settled.status === 'unanswered') {
+          if (settled.reason === 'aborted') {
+            emit({
+              type: 'run_cancelled',
+              conversationId: convId,
+              submissionId,
+              timestamp: nowIso(),
+            });
+            await emitConversationUpdated(conversation.id);
+            return;
+          }
+
+          const live = await activeHarness
+            .snapshot(LiveDoc, conversation.id, BACKGROUND_CONTEXT)
+            .catch(() => undefined);
+          const errorText =
+            typeof settled.detail === 'string' && settled.detail.length > 0
+              ? settled.detail
+              : live?.runFailure?.detail || settled.reason;
+
+          emit({
+            type: 'run_failed',
+            conversationId: convId,
+            submissionId,
+            error: errorText,
+            timestamp: nowIso(),
+          });
+          await emitConversationUpdated(conversation.id);
+        }
+      })
+      .catch(() => {
+        trackedSubmissions.delete(submission.id);
+      });
+  }
+
+  async function findPlanTaskId(planId: string): Promise<TaskId | undefined> {
+    const cached = planToTaskId.get(planId);
+    if (cached !== undefined) {
+      return cached;
+    }
+    if (!harness) {
+      return undefined;
+    }
+    const inspection = await harness.inspect(BACKGROUND_CONTEXT);
+    for (const item of inspection.tasks) {
+      const state = item.record.state;
+      if (state.status === 'sleeping' && state.signals) {
+        if (
+          state.signals.some(
+            (sig) => sig.signal === PLAN_DECISION_SIGNAL.name && sig.key === planId,
+          )
+        ) {
+          planToTaskId.set(planId, item.record.id);
+          return item.record.id;
+        }
+      }
+    }
+    return undefined;
+  }
+
+  async function signalPlanOutcome(plan: PlanCheckPayload): Promise<void> {
+    if (!harness || closing || closed) {
+      return;
+    }
+    const taskId = await findPlanTaskId(plan.planId);
+    if (taskId === undefined) {
+      return;
+    }
+    await harness
+      .signal(
+        taskId,
+        PLAN_DECISION_SIGNAL,
+        plan.planId,
+        toSignalPayload(plan),
+        BACKGROUND_CONTEXT,
+      )
+      .catch(() => undefined);
+  }
+
+  async function resolveDefaultElevationMode(): Promise<ElevationMode> {
+    const cfg = await options.config.load();
+    if (cfg.elevationMode) {
+      return cfg.elevationMode;
+    }
+    if (options.pkexecBin) {
+      return 'pkexec';
+    }
+    return process.env.DISPLAY || process.env.WAYLAND_DISPLAY ? 'pkexec' : 'none';
+  }
+
+  const engine: TildeEngine = {
+    async start(): Promise<void> {
+      if (started) {
+        return;
+      }
+      if (closed) {
+        throw new Error('Cannot restart a closed TildeEngine');
+      }
+
+      await resolveProfile(false);
+      await ensurePrivateDir(options.paths.dataDir);
+      await ensurePrivateDir(options.paths.runsDir);
+
+      const reconciledPlans = await planStore.reconcileInterrupted();
+
+      const openedStorage =
+        options.storage ?? (await openNodeSqliteStorage(options.paths.stateDbPath));
+      storage = openedStorage;
+
+      const codemodeSandbox = new CodemodeSandbox({
+        memoryLimitBytes: CODEMODE_MEMORY_LIMIT_BYTES,
+      });
+      sandbox = codemodeSandbox;
+
+      const appRegistry = createRegistry();
+
+      const toolsExtension = createTildeToolsExtension({
+        memory: options.memory,
+        planStore,
+        getProfile: () => resolveProfile(false),
+        onActivityOutput: (conversationId, callId, stream, chunk) => {
+          emit({
+            type: 'activity_output',
+            conversationId,
+            activityId: callId,
+            ...(stream !== undefined ? { stream } : {}),
+            chunk,
+            timestamp: nowIso(),
+          });
+        },
+        onPlanPending: (plan, taskId, callId) => {
+          planToTaskId.set(plan.planId, taskId);
+          planToCallId.set(plan.planId, callId);
+          emit({
+            type: 'plan_pending',
+            conversationId: plan.conversationId,
+            plan,
+            timestamp: nowIso(),
+          });
+          const piId = parseConversationId(plan.conversationId);
+          if (piId !== undefined) {
+            void emitConversationUpdated(piId);
+          }
+        },
+        onPlanCancelled: (plan) => {
+          emit({
+            type: 'plan_updated',
+            conversationId: plan.conversationId,
+            plan,
+            timestamp: nowIso(),
+          });
+          const piId = parseConversationId(plan.conversationId);
+          if (piId !== undefined) {
+            void emitConversationUpdated(piId);
+          }
+        },
+      });
+
+      const linuxExtension = defineExtension({
+        name: 'tilde-linux',
+        tools: createLinuxCodemodeTools({
+          profile: () => resolveProfile(false),
+        }),
+      });
+
+      const codemodeExtension = createCodemodeExtension({
+        sandbox: codemodeSandbox,
+        inlineBudget: CODEMODE_INLINE_BUDGET,
+        models: false,
+      });
+
+      appRegistry.install(toolsExtension);
+      appRegistry.install(linuxExtension);
+      appRegistry.install(codemodeExtension);
+
+      let openedHarness: Harness;
+      try {
+        openedHarness = await Harness.open(
+          openedStorage,
+          {
+            registry: appRegistry,
+            models: () => routingModels,
+            settings: {
+              progress: {
+                partialIntervalMs: 25,
+                outputIntervalMs: 50,
+                persistWithinMs: 250,
+              },
+            },
+          },
+          BACKGROUND_CONTEXT,
+        );
+      } catch (err) {
+        await codemodeSandbox.close().catch(() => undefined);
+        if (!options.storage) {
+          await openedStorage.close(BACKGROUND_CONTEXT).catch(() => undefined);
+        }
+        throw err;
+      }
+
+      harness = openedHarness;
+      started = true;
+
+      try {
+        const cfg = await options.config.load();
+        if (cfg.defaultProvider) {
+          await ensureModelsForProvider(cfg.defaultProvider).catch(() => undefined);
+        }
+
+        const existingConvs = await scanAllConversations(openedHarness);
+        for (const rec of existingConvs) {
+          const agent = await openedHarness.snapshot(
+            AgentDoc,
+            rec.id,
+            BACKGROUND_CONTEXT,
+          );
+          if (agent?.model?.provider) {
+            await ensureModelsForProvider(agent.model.provider).catch(() => undefined);
+          }
+        }
+
+        const inspection = await openedHarness.inspect(BACKGROUND_CONTEXT);
+        const reconciledById = new Map(reconciledPlans.map((p) => [p.planId, p]));
+
+        for (const item of inspection.tasks) {
+          const state = item.record.state;
+          if (state.status !== 'sleeping' || !state.signals) {
+            continue;
+          }
+          for (const sig of state.signals) {
+            if (sig.signal !== PLAN_DECISION_SIGNAL.name) {
+              continue;
+            }
+            const planId = sig.key;
+            planToTaskId.set(planId, item.record.id);
+            const taskInput = item.record.input as { callId?: unknown } | undefined;
+            if (typeof taskInput?.callId === 'string') {
+              planToCallId.set(planId, taskInput.callId);
+            }
+            const plan = reconciledById.get(planId) ?? (await planStore.get(planId));
+            if (
+              !plan ||
+              plan.status === 'completed' ||
+              plan.status === 'failed' ||
+              plan.status === 'skipped' ||
+              plan.status === 'interrupted'
+            ) {
+              const signalPayload: PlanSignalPayload = plan
+                ? toSignalPayload(plan)
+                : {
+                    planId,
+                    status: 'interrupted',
+                    error: 'Plan record missing on restart',
+                  };
+              await openedHarness.signal(
+                item.record.id,
+                PLAN_DECISION_SIGNAL,
+                planId,
+                signalPayload,
+                BACKGROUND_CONTEXT,
+              );
+            }
+          }
+        }
+
+        for (const subRec of inspection.submissions) {
+          const conv = await openedHarness.conversation(
+            subRec.conversationId,
+            BACKGROUND_CONTEXT,
+          );
+          const sub = await openedHarness.submission(subRec.id, BACKGROUND_CONTEXT);
+          if (conv && sub) {
+            await ensureObserved(conv.id);
+            trackSubmission(openedHarness, conv, sub);
+          }
+        }
+
+        openedHarness.resume();
+      } catch (err) {
+        await engine.close().catch(() => undefined);
+        throw err;
+      }
+    },
+
+    async close(): Promise<void> {
+      if (closed || closing) {
+        return;
+      }
+      closing = true;
+
+      for (const active of activeElevations.values()) {
+        active.controller.abort(new Error('TildeEngine closing'));
+      }
+
+      for (const state of observedConversations.values()) {
+        state.observation?.detach();
+      }
+      observedConversations.clear();
+
+      if (harness) {
+        await harness.close(BACKGROUND_CONTEXT).catch(() => undefined);
+        harness = undefined;
+      }
+
+      if (activeElevations.size > 0) {
+        await Promise.allSettled(
+          Array.from(activeElevations.values(), (entry) => entry.promise),
+        );
+        activeElevations.clear();
+      }
+
+      if (sandbox) {
+        await sandbox.close().catch(() => undefined);
+        sandbox = undefined;
+      }
+
+      closed = true;
+      closing = false;
+    },
+
+    async getProfile(refresh = false): Promise<MachineProfile> {
+      return await resolveProfile(refresh);
+    },
+
+    async listConversations(): Promise<ConversationSummary[]> {
+      const activeHarness = assertStarted();
+      const records = await scanAllConversations(activeHarness);
+      const summaries = await Promise.all(
+        records.map((rec) => buildSummary(activeHarness, rec.id)),
+      );
+      summaries.sort((a, b) => {
+        if (a.updatedAt > b.updatedAt) return -1;
+        if (a.updatedAt < b.updatedAt) return 1;
+        return Number(b.id) - Number(a.id);
+      });
+      return summaries;
+    },
+
+    async createConversation(convOptions): Promise<ConversationSummary> {
+      const activeHarness = assertStarted();
+      const cfg = await options.config.load();
+      const providerId = convOptions?.providerId ?? cfg.defaultProvider;
+      let modelId =
+        convOptions?.modelId ??
+        (convOptions?.providerId && convOptions.providerId !== cfg.defaultProvider
+          ? undefined
+          : cfg.defaultModel);
+
+      if (providerId) {
+        const models = await ensureModelsForProvider(providerId);
+        if (!modelId) {
+          modelId = models.getModels(providerId)[0]?.id;
+        }
+      }
+
+      const now = nowIso();
+      const title = convOptions?.title?.trim() || 'New conversation';
+
+      const conversation = await activeHarness.createConversation(
+        {
+          ownership: { kind: 'ownerless' },
+          ...(providerId && modelId
+            ? { agent: { model: { provider: providerId, modelId } } }
+            : {}),
+          init: async (tx, id) => {
+            const meta = await tx.doc(TildeMetaDoc, id);
+            meta.title = title;
+            meta.createdAt = now;
+            meta.updatedAt = now;
+          },
+        },
+        BACKGROUND_CONTEXT,
+      );
+
+      await ensureObserved(conversation.id);
+      const summary = await buildSummary(activeHarness, conversation.id);
+      emit({
+        type: 'conversation_updated',
+        conversation: summary,
+        timestamp: nowIso(),
+      });
+      return summary;
+    },
+
+    async getConversation(conversationId: string): Promise<{
+      summary: ConversationSummary;
+      messages: ConversationMessage[];
+      pendingPlans: PlanCheckPayload[];
+    }> {
+      const activeHarness = assertStarted();
+      const piId = parseConversationId(conversationId);
+      if (piId === undefined) {
+        throw new ConversationNotFoundError(conversationId);
+      }
+
+      const conversation = await activeHarness.conversation(piId, BACKGROUND_CONTEXT);
+      if (!conversation) {
+        throw new ConversationNotFoundError(conversationId);
+      }
+
+      const [summary, entries, live, plans] = await Promise.all([
+        buildSummary(activeHarness, piId),
+        scanAllEntries(conversation),
+        activeHarness.snapshot(LiveDoc, piId, BACKGROUND_CONTEXT),
+        planStore.list(conversationId),
+      ]);
+
+      const messages = buildMessagesFromEntries(conversationId, entries, live?.tools, plans);
+      const pendingPlans = plans.filter(
+        (p) => p.status === 'pending' || p.status === 'awaiting_elevation',
+      );
+
+      return { summary, messages, pendingPlans };
+    },
+
+    async sendMessage(
+      conversationId: string,
+      content: string,
+      sendOptions?: { providerId?: string; modelId?: string },
+    ): Promise<{ submissionId: string }> {
+      const activeHarness = assertStarted();
+      const piId = parseConversationId(conversationId);
+      if (piId === undefined) {
+        throw new ConversationNotFoundError(conversationId);
+      }
+
+      const conversation = await activeHarness.conversation(piId, BACKGROUND_CONTEXT);
+      if (!conversation) {
+        throw new ConversationNotFoundError(conversationId);
+      }
+
+      const [currentAgent, cfg] = await Promise.all([
+        activeHarness.snapshot(AgentDoc, piId, BACKGROUND_CONTEXT),
+        options.config.load(),
+      ]);
+
+      const providerId =
+        sendOptions?.providerId ?? currentAgent?.model?.provider ?? cfg.defaultProvider;
+      let modelId =
+        sendOptions?.modelId ??
+        (sendOptions?.providerId && sendOptions.providerId !== currentAgent?.model?.provider
+          ? undefined
+          : currentAgent?.model?.modelId ?? cfg.defaultModel);
+
+      if (providerId) {
+        const models = await ensureModelsForProvider(providerId);
+        if (!modelId) {
+          modelId = models.getModels(providerId)[0]?.id;
+        }
+        if (
+          modelId &&
+          (currentAgent?.model?.provider !== providerId ||
+            currentAgent?.model?.modelId !== modelId)
+        ) {
+          await conversation.configure(
+            { model: { provider: providerId, modelId } },
+            BACKGROUND_CONTEXT,
+          );
+        }
+      }
+
+      await ensureObserved(piId);
+
+      await activeHarness.commit(async (tx) => {
+        const meta = await tx.doc(TildeMetaDoc, piId);
+        meta.updatedAt = nowIso();
+        meta.lastMessagePreview = truncatePreview(content);
+      }, BACKGROUND_CONTEXT);
+
+      const submission = await conversation.submit(
+        {
+          type: 'input',
+          content,
+          whenBusy: 'followUp',
+        },
+        BACKGROUND_CONTEXT,
+      );
+
+      trackSubmission(activeHarness, conversation, submission);
+      return { submissionId: String(submission.id) };
+    },
+
+    async cancelRun(conversationId: string): Promise<void> {
+      const activeHarness = assertStarted();
+      const piId = parseConversationId(conversationId);
+      if (piId === undefined) {
+        throw new ConversationNotFoundError(conversationId);
+      }
+
+      const conversation = await activeHarness.conversation(piId, BACKGROUND_CONTEXT);
+      if (!conversation) {
+        throw new ConversationNotFoundError(conversationId);
+      }
+
+      const activeForConv: ActiveElevationRun[] = [];
+      for (const active of activeElevations.values()) {
+        if (active.conversationId === conversationId) {
+          active.controller.abort(new Error('Run cancelled'));
+          activeForConv.push(active);
+        }
+      }
+
+      await conversation.abort(BACKGROUND_CONTEXT);
+
+      if (activeForConv.length > 0) {
+        await Promise.allSettled(activeForConv.map((a) => a.promise));
+      }
+      await emitConversationUpdated(piId);
+    },
+
+    async decidePlan(
+      planId: string,
+      decision: PlanDecision,
+      decideOptions?: { elevationMode?: ElevationMode },
+    ): Promise<PlanCheckPayload> {
+      assertStarted();
+      const current = await planStore.get(planId);
+      if (!current) {
+        throw new PlanNotFoundError(planId);
+      }
+
+      if (decision === 'skip') {
+        if (activeElevations.has(planId)) {
+          throw new PlanAlreadySettledError(planId, current.status, ['pending', 'awaiting_elevation']);
+        }
+        const skipped = await planStore.transition(
+          planId,
+          ['pending', 'awaiting_elevation'],
+          { status: 'skipped', decision: 'skip' },
+        );
+        emit({
+          type: 'plan_updated',
+          conversationId: skipped.conversationId,
+          plan: skipped,
+          timestamp: nowIso(),
+        });
+        const piId = parseConversationId(skipped.conversationId);
+        if (piId !== undefined) {
+          await emitConversationUpdated(piId);
+        }
+        await signalPlanOutcome(skipped);
+        return skipped;
+      }
+
+      if (current.status !== 'pending' && current.status !== 'awaiting_elevation') {
+        throw new PlanAlreadySettledError(planId, current.status, ['pending', 'awaiting_elevation']);
+      }
+
+      if (activeElevations.has(planId)) {
+        throw new PlanAlreadySettledError(planId, 'running', ['pending', 'awaiting_elevation']);
+      }
+
+      const mode = decideOptions?.elevationMode ?? (await resolveDefaultElevationMode());
+      const controller = new AbortController();
+      const piId = parseConversationId(current.conversationId);
+      const activityId = planToCallId.get(planId) ?? planId;
+
+      if ((!current.requiresRoot || mode === 'pkexec') && piId !== undefined && harness) {
+        try {
+          const summary = await buildSummary(harness, piId);
+          emit({
+            type: 'conversation_updated',
+            conversation: { ...summary, status: 'running' },
+            timestamp: nowIso(),
+          });
+        } catch {
+          // Ignore transient summary read error.
+        }
+      }
+
+      let resolveTtyHandoff: ((payload: PlanCheckPayload) => void) | undefined;
+      let rejectTtyHandoff: ((err: unknown) => void) | undefined;
+      let handoffResolved = false;
+
+      const isAsyncTtySudo = current.requiresRoot && mode === 'tty_sudo';
+      const ttyHandoffPromise = isAsyncTtySudo
+        ? new Promise<PlanCheckPayload>((resolve, reject) => {
+            resolveTtyHandoff = resolve;
+            rejectTtyHandoff = reject;
+          })
+        : undefined;
+
+      const execPromise = broker
+        .executePlan(planId, {
+          mode,
+          pkexecBin: options.pkexecBin,
+          signal: controller.signal,
+          onOutput: (chunk) => {
+            emit({
+              type: 'activity_output',
+              conversationId: current.conversationId,
+              activityId,
+              chunk,
+              timestamp: nowIso(),
+            });
+          },
+          onElevationHandoff: (handoff) => {
+            const awaitingPayload: PlanCheckPayload = {
+              ...current,
+              status: 'awaiting_elevation',
+              decision: 'proceed',
+              elevationMode: 'tty_sudo',
+              scriptPath: handoff.scriptPath,
+              logPath: handoff.logPath,
+              exitPath: handoff.exitPath,
+              updatedAt: nowIso(),
+            };
+            emit({
+              type: 'plan_updated',
+              conversationId: handoff.conversationId,
+              plan: awaitingPayload,
+              timestamp: nowIso(),
+            });
+            emit({
+              type: 'elevation_handoff',
+              conversationId: handoff.conversationId,
+              handoff,
+              timestamp: nowIso(),
+            });
+            if (piId !== undefined) {
+              void emitConversationUpdated(piId);
+            }
+            if (!handoffResolved) {
+              handoffResolved = true;
+              resolveTtyHandoff?.(awaitingPayload);
+            }
+          },
+        })
+        .then(
+          async (settled) => {
+            activeElevations.delete(planId);
+            emit({
+              type: 'plan_updated',
+              conversationId: settled.conversationId,
+              plan: settled,
+              timestamp: nowIso(),
+            });
+            if (piId !== undefined) {
+              await emitConversationUpdated(piId);
+            }
+            if (settled.status !== 'awaiting_elevation') {
+              await signalPlanOutcome(settled);
+            }
+            if (isAsyncTtySudo && !handoffResolved) {
+              handoffResolved = true;
+              resolveTtyHandoff?.(settled);
+            }
+            return settled;
+          },
+          (err) => {
+            activeElevations.delete(planId);
+            if (isAsyncTtySudo && !handoffResolved) {
+              handoffResolved = true;
+              rejectTtyHandoff?.(err);
+            }
+            throw err;
+          },
+        );
+
+      activeElevations.set(planId, {
+        planId,
+        conversationId: current.conversationId,
+        controller,
+        promise: execPromise,
+        mode,
+      });
+
+      if (ttyHandoffPromise) {
+        // Keep background promise rejection observed if caller only awaits handoff.
+        execPromise.catch(() => undefined);
+        return await ttyHandoffPromise;
+      }
+
+      return await execPromise;
+    },
+
+    async notifyClientElevationStarted(planId: string, pid?: number): Promise<void> {
+      assertStarted();
+      await broker.notifyClientElevationStarted(planId, pid);
+      const updated = await planStore.get(planId);
+      if (updated) {
+        emit({
+          type: 'plan_updated',
+          conversationId: updated.conversationId,
+          plan: updated,
+          timestamp: nowIso(),
+        });
+        const piId = parseConversationId(updated.conversationId);
+        if (piId !== undefined) {
+          await emitConversationUpdated(piId);
+        }
+      }
+    },
+
+    async listActiveTasks(): Promise<TaskSummary[]> {
+      const activeHarness = assertStarted();
+      const records = await scanAllConversations(activeHarness);
+      const tasks: TaskSummary[] = [];
+
+      for (const rec of records) {
+        const convId = String(rec.id);
+        const [summary, plans] = await Promise.all([
+          buildSummary(activeHarness, rec.id),
+          planStore.list(convId),
+        ]);
+        if (summary.status === 'idle' || summary.status === 'error') {
+          continue;
+        }
+        const activePlan = plans.findLast(
+          (p) =>
+            p.status === 'pending' ||
+            p.status === 'awaiting_elevation' ||
+            p.status === 'running',
+        );
+        tasks.push({
+          conversationId: summary.id,
+          title: summary.title,
+          status: summary.status,
+          ...(activePlan ? { activePlanId: activePlan.planId } : {}),
+          updatedAt: summary.updatedAt,
+        });
+      }
+
+      tasks.sort((a, b) => (a.updatedAt > b.updatedAt ? -1 : a.updatedAt < b.updatedAt ? 1 : 0));
+      return tasks;
+    },
+
+    subscribe(listener: (event: DaemonEvent) => void): () => void {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+
+  return engine;
+}
