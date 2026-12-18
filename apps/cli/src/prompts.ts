@@ -43,6 +43,18 @@ function isTtyInput(stream: NodeJS.ReadableStream): stream is MaybeTtyInput {
   return Boolean((stream as MaybeTtyInput).isTTY);
 }
 
+function safeWrite(output: NodeJS.WritableStream, text: string): void {
+  const writable = output as NodeJS.WritableStream & {
+    destroyed?: boolean;
+    writableEnded?: boolean;
+    writable?: boolean;
+  };
+  if (writable.destroyed || writable.writableEnded || writable.writable === false) {
+    return;
+  }
+  output.write(text);
+}
+
 function formatPromptLabel(question: string): string {
   if (question.length === 0) {
     return '';
@@ -87,7 +99,7 @@ function readLineNonTty(
   }
 
   if (promptText.length > 0) {
-    io.output.write(promptText);
+    safeWrite(io.output, promptText);
   }
 
   const existing = streamRemainders.get(io.input);
@@ -287,7 +299,7 @@ function readSecretTty(
   }
 
   if (promptText.length > 0) {
-    io.output.write(promptText);
+    safeWrite(io.output, promptText);
   }
 
   const wasRaw = Boolean(stream.isRaw);
@@ -311,7 +323,7 @@ function readSecretTty(
       }
       stream.pause?.();
       if (writeNewline) {
-        io.output.write('\n');
+        safeWrite(io.output, '\n');
       }
     };
 
@@ -432,12 +444,15 @@ export async function select<T extends string>(
       ? choices.findIndex((choice) => choice.value === options.defaultValue)
       : -1;
 
-  io.output.write(`${io.style.bold(question)}\n`);
+  safeWrite(io.output, `${io.style.bold(question)}\n`);
   for (let i = 0; i < choices.length; i++) {
     const choice = choices[i]!;
     const defaultMark = i === defaultIndex ? ` ${io.style.muted('(default)')}` : '';
     const hint = choice.hint ? ` ${io.style.muted(`— ${choice.hint}`)}` : '';
-    io.output.write(`  ${io.style.muted(`${i + 1}.`)} ${io.style.ink(choice.label)}${defaultMark}${hint}\n`);
+    safeWrite(
+      io.output,
+      `  ${io.style.muted(`${i + 1}.`)} ${io.style.ink(choice.label)}${defaultMark}${hint}\n`,
+    );
   }
 
   const defaultHint = defaultIndex >= 0 ? ` (default ${defaultIndex + 1})` : '';
@@ -450,7 +465,8 @@ export async function select<T extends string>(
       if (defaultIndex >= 0) {
         return choices[defaultIndex]!.value;
       }
-      io.output.write(
+      safeWrite(
+        io.output,
         `${io.style.accent(`Please enter a number between 1 and ${choices.length}.`)}\n`,
       );
       continue;
@@ -463,7 +479,8 @@ export async function select<T extends string>(
       }
     }
 
-    io.output.write(
+    safeWrite(
+      io.output,
       `${io.style.accent(`Invalid choice "${trimmed}". Please enter a number between 1 and ${choices.length}.`)}\n`,
     );
   }
@@ -493,7 +510,7 @@ export async function confirm(
     if (trimmed === 'n' || trimmed === 'no') {
       return false;
     }
-    io.output.write(`${io.style.accent('Please answer y or n.')}\n`);
+    safeWrite(io.output, `${io.style.accent('Please answer y or n.')}\n`);
   }
 }
 

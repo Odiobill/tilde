@@ -295,6 +295,7 @@ export async function runAsk(
     let answerText = '';
     let eventChain: Promise<void> = Promise.resolve();
     let activeOpenedTty: ReturnType<typeof openTty>;
+    let activePlanAbort: AbortController | undefined;
     const bufferedEvents: DaemonEvent[] = [];
 
     let resolveDone!: (code: number) => void;
@@ -307,6 +308,7 @@ export async function runAsk(
         return;
       }
       settled = true;
+      activePlanAbort?.abort();
       resolveDone(code);
     };
 
@@ -425,14 +427,21 @@ export async function runAsk(
             return;
           }
 
+          const planAbort = new AbortController();
+          activePlanAbort = planAbort;
           inPlanPrompt = true;
           try {
-            const outcome = await runLinePlanCheck(client, event.plan, planIo, handoffFn);
-            if (outcome === 'deferred') {
+            const outcome = await runLinePlanCheck(client, event.plan, planIo, handoffFn, {
+              signal: planAbort.signal,
+            });
+            if (outcome === 'deferred' && !settled) {
               finish(ExitCode.AwaitingUser);
             }
           } finally {
             inPlanPrompt = false;
+            if (activePlanAbort === planAbort) {
+              activePlanAbort = undefined;
+            }
             const handle = activeOpenedTty;
             activeOpenedTty = undefined;
             handle?.close();
@@ -541,6 +550,8 @@ export async function runAsk(
     try {
       return await done;
     } finally {
+      activePlanAbort?.abort();
+      activePlanAbort = undefined;
       activeOpenedTty?.close();
       activeOpenedTty = undefined;
     }

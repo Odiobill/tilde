@@ -205,4 +205,64 @@ describe('runLinePlanCheck', () => {
       assert.ok(getOutput().includes(result.reason));
     }
   });
+
+  it('does not throw or emit ERR_STREAM_DESTROYED when output is destroyed before EOF cancellation', async () => {
+    const plan = makePlan({ requiresRoot: true });
+    const fake = new FakeDaemonClient();
+    const inputStream = new PassThrough();
+    const outputStream = new PassThrough();
+    const streamErrors: Error[] = [];
+    outputStream.on('error', (err) => streamErrors.push(err));
+
+    const io: PromptIO = {
+      input: inputStream,
+      output: outputStream,
+      style: createStyle({ enabled: false, theme: 'dark' }),
+    };
+
+    const promise = runLinePlanCheck(fake, plan, io, async () => ({ status: 'started' }));
+    let writesAfterDestroy = 0;
+    const origWrite = outputStream.write.bind(outputStream);
+    outputStream.write = ((chunk: unknown, ...rest: unknown[]) => {
+      if (outputStream.destroyed) {
+        writesAfterDestroy += 1;
+      }
+      return origWrite(chunk as string, ...(rest as []));
+    }) as typeof outputStream.write;
+    outputStream.destroy();
+    inputStream.destroy();
+
+    const outcome = await promise;
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(outcome, 'deferred');
+    assert.equal(writesAfterDestroy, 0);
+    assert.deepEqual(streamErrors, []);
+  });
+
+  it('aborts silently via options.signal and returns deferred', async () => {
+    const plan = makePlan({ requiresRoot: true });
+    const fake = new FakeDaemonClient();
+    const inputStream = new PassThrough();
+    const outputStream = new PassThrough();
+    const chunks: Buffer[] = [];
+    outputStream.on('data', (chunk: Buffer) => chunks.push(chunk));
+
+    const controller = new AbortController();
+    const promise = runLinePlanCheck(
+      fake,
+      plan,
+      {
+        input: inputStream,
+        output: outputStream,
+        style: createStyle({ enabled: false, theme: 'dark' }),
+      },
+      async () => ({ status: 'started' }),
+      { signal: controller.signal },
+    );
+
+    controller.abort();
+    const outcome = await promise;
+    assert.equal(outcome, 'deferred');
+    assert.equal(Buffer.concat(chunks).toString('utf8').includes('Leaving plan paused.'), false);
+  });
 });

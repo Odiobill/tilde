@@ -9,6 +9,18 @@ export type LinePlanOutcome = 'proceeded' | 'skipped' | 'deferred';
 const SUDO_NOTICE =
   'Tilde needs administrator rights for this plan. sudo will ask for your password directly — Tilde never sees it.';
 
+function safeWrite(output: NodeJS.WritableStream, text: string): void {
+  const writable = output as NodeJS.WritableStream & {
+    destroyed?: boolean;
+    writableEnded?: boolean;
+    writable?: boolean;
+  };
+  if (writable.destroyed || writable.writableEnded || writable.writable === false) {
+    return;
+  }
+  output.write(text);
+}
+
 /**
  * Interactively resolves a pending plan check in line mode (used by `tilde ask` and `tilde attach`).
  */
@@ -17,10 +29,19 @@ export async function runLinePlanCheck(
   plan: PlanCheckPayload,
   io: PromptIO,
   handoff: (request: HandoffRequest) => Promise<HandoffResult>,
+  options?: { signal?: AbortSignal },
 ): Promise<LinePlanOutcome> {
-  io.output.write(`${formatPlanText(plan, io.style, { inspect: false })}\n`);
+  if (options?.signal?.aborted) {
+    return 'deferred';
+  }
+
+  safeWrite(io.output, `${formatPlanText(plan, io.style, { inspect: false })}\n`);
 
   while (true) {
+    if (options?.signal?.aborted) {
+      return 'deferred';
+    }
+
     let action: 'proceed' | 'inspect' | 'skip' | 'defer';
     try {
       action = await select(
@@ -32,18 +53,20 @@ export async function runLinePlanCheck(
           { value: 'skip', label: 'Skip' },
           { value: 'defer', label: 'Decide later' },
         ],
-        { defaultValue: 'defer' },
+        { defaultValue: 'defer', signal: options?.signal },
       );
     } catch (err) {
       if (err instanceof PromptCancelledError) {
-        io.output.write(`${io.style.muted('Leaving plan paused.')}\n`);
+        if (!options?.signal?.aborted) {
+          safeWrite(io.output, `${io.style.muted('Leaving plan paused.')}\n`);
+        }
         return 'deferred';
       }
       throw err;
     }
 
     if (action === 'inspect') {
-      io.output.write(`${formatPlanText(plan, io.style, { inspect: true })}\n`);
+      safeWrite(io.output, `${formatPlanText(plan, io.style, { inspect: true })}\n`);
       continue;
     }
 
@@ -68,10 +91,22 @@ export async function runLinePlanCheck(
       return 'proceeded';
     }
 
-    io.output.write(`${SUDO_NOTICE}\n`);
+    if (options?.signal?.aborted) {
+      return 'deferred';
+    }
+
+    safeWrite(io.output, `${SUDO_NOTICE}\n`);
 
     while (true) {
+      if (options?.signal?.aborted) {
+        return 'deferred';
+      }
+
       const result = await handoff(request);
+      if (options?.signal?.aborted) {
+        return 'deferred';
+      }
+
       if (result.status === 'started') {
         await client.call(
           'plans.notifyElevationStarted',
@@ -81,7 +116,8 @@ export async function runLinePlanCheck(
       }
 
       if (result.status === 'auth_failed') {
-        io.output.write(
+        safeWrite(
+          io.output,
           `${io.style.accent(`sudo did not succeed (exit ${result.exitCode ?? 'unknown'}).`)} ${io.style.muted('The plan is still paused.')}\n`,
         );
 
@@ -95,11 +131,13 @@ export async function runLinePlanCheck(
               { value: 'defer', label: 'Leave paused' },
               { value: 'skip', label: 'Skip' },
             ],
-            { defaultValue: 'defer' },
+            { defaultValue: 'defer', signal: options?.signal },
           );
         } catch (err) {
           if (err instanceof PromptCancelledError) {
-            io.output.write(`${io.style.muted('Leaving plan paused.')}\n`);
+            if (!options?.signal?.aborted) {
+              safeWrite(io.output, `${io.style.muted('Leaving plan paused.')}\n`);
+            }
             return 'deferred';
           }
           throw err;
@@ -115,7 +153,7 @@ export async function runLinePlanCheck(
         return 'skipped';
       }
 
-      io.output.write(`${io.style.accent('Cannot run sudo handoff:')} ${result.reason}\n`);
+      safeWrite(io.output, `${io.style.accent('Cannot run sudo handoff:')} ${result.reason}\n`);
       return 'deferred';
     }
   }

@@ -861,4 +861,135 @@ describe('tilde ask', () => {
       await cleanup();
     }
   });
+
+  it('exits 4 cleanly without ERR_STREAM_DESTROYED when daemon disconnects mid-prompt on openTty()', async () => {
+    const fake = new FakeDaemonClient();
+    const plan = makePlan({ conversationId: '80', requiresRoot: true });
+    setupBasicFake(fake, undefined, '80');
+    fake.respond('conversations.send', () => {
+      queueMicrotask(() => {
+        fake.emit({
+          type: 'plan_pending',
+          conversationId: '80',
+          plan,
+          timestamp: '2026-12-18T12:00:00.000Z',
+        });
+      });
+      return { submissionId: 'sub-disc-1' };
+    });
+
+    const ttyInput = new PassThrough();
+    const ttyOutput = new PassThrough();
+    const outputErrors: Error[] = [];
+    ttyOutput.on('error', (err) => outputErrors.push(err));
+    let writesAfterDestroy = 0;
+    const origWrite = ttyOutput.write.bind(ttyOutput);
+    ttyOutput.write = ((chunk: unknown, ...rest: unknown[]) => {
+      if (ttyOutput.destroyed) {
+        writesAfterDestroy += 1;
+      }
+      return origWrite(chunk as string, ...(rest as []));
+    }) as typeof ttyOutput.write;
+
+    const promptShown = new Promise<void>((resolve) => {
+      ttyOutput.once('data', () => resolve());
+    });
+
+    let closedCount = 0;
+    const { ctx, cleanup } = await makeCtx(fake);
+    try {
+      const runPromise = runAsk(
+        ctx,
+        {
+          kind: 'ask',
+          prompt: 'Restart nginx',
+          background: false,
+          newConversation: false,
+          json: false,
+        },
+        {
+          openTty: () => ({
+            input: ttyInput,
+            output: ttyOutput,
+            close: () => {
+              closedCount += 1;
+              ttyInput.destroy();
+              ttyOutput.destroy();
+            },
+          }),
+        },
+      );
+
+      await promptShown;
+      fake.disconnect();
+
+      const code = await runPromise;
+      await new Promise((resolve) => setImmediate(resolve));
+
+      assert.equal(code, ExitCode.DaemonUnavailable);
+      assert.equal(closedCount >= 1, true);
+      assert.equal(writesAfterDestroy, 0);
+      assert.deepEqual(outputErrors, []);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('aborts active readline prompt cleanly when daemon disconnects on TTY ctx.stdin', async () => {
+    const fake = new FakeDaemonClient();
+    const plan = makePlan({ conversationId: '81', requiresRoot: true });
+    setupBasicFake(fake, undefined, '81');
+    fake.respond('conversations.send', () => {
+      queueMicrotask(() => {
+        fake.emit({
+          type: 'plan_pending',
+          conversationId: '81',
+          plan,
+          timestamp: '2026-12-18T12:00:00.000Z',
+        });
+      });
+      return { submissionId: 'sub-disc-2' };
+    });
+
+    const ttyStdin = Object.assign(new PassThrough(), { isTTY: true });
+    const baseEndListeners = ttyStdin.listenerCount('end');
+    const baseKeypressListeners = ttyStdin.listenerCount('keypress');
+
+    const { ctx, getStderr, cleanup } = await makeCtx(fake, {
+      stdin: ttyStdin,
+      stderrTty: true,
+    });
+    try {
+      const promptShown = new Promise<void>((resolve) => {
+        ctx.stderr.once('data', () => resolve());
+      });
+
+      const runPromise = runAsk(ctx, {
+        kind: 'ask',
+        prompt: 'Restart nginx',
+        background: false,
+        newConversation: false,
+        json: false,
+      });
+
+      await promptShown;
+      await new Promise((resolve) => setImmediate(resolve));
+      // Confirm readline was actively listening before daemon disconnect.
+      assert.equal(ttyStdin.listenerCount('keypress'), baseKeypressListeners + 1);
+      fake.disconnect();
+
+      const code = await runPromise;
+      await new Promise((resolve) => setImmediate(resolve));
+
+      assert.equal(code, ExitCode.DaemonUnavailable);
+      assert.equal(ttyStdin.destroyed, false);
+      assert.equal(ttyStdin.isPaused(), true);
+      assert.equal(ttyStdin.listenerCount('end'), baseEndListeners);
+      assert.equal(ttyStdin.listenerCount('keypress'), baseKeypressListeners);
+      assert.equal(getStderr().includes('Leaving plan paused.'), false);
+    } finally {
+      ttyStdin.destroy();
+      await cleanup();
+    }
+  });
 });
