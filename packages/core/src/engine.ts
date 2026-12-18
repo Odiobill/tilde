@@ -136,6 +136,7 @@ export interface TildeEngine {
     options?: { elevationMode?: ElevationMode },
   ): Promise<PlanCheckPayload>;
   notifyClientElevationStarted(planId: string, pid?: number): Promise<void>;
+  listPlans(conversationId?: string): Promise<PlanCheckPayload[]>;
   listActiveTasks(): Promise<TaskSummary[]>;
   subscribe(listener: (event: DaemonEvent) => void): () => void;
 }
@@ -1942,6 +1943,11 @@ export async function createTildeEngine(
           await emitConversationUpdated(piId);
         }
       }
+    },
+
+    async listPlans(conversationId?: string): Promise<PlanCheckPayload[]> {
+      assertStarted();
+      return await planStore.list(conversationId);
     },
 
     async listActiveTasks(): Promise<TaskSummary[]> {

@@ -3,6 +3,7 @@
   "references": [
     { "path": "./packages/protocol" },
     { "path": "./packages/linux" },
-    { "path": "./packages/core" }
+    { "path": "./packages/core" },
+    { "path": "./apps/daemon" }
   ]
 }

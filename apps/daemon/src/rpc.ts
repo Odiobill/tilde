@@ -1,0 +1,746 @@
+import { readFileSync } from 'node:fs';
+import {
+  probeLocalEndpoints,
+  redactSecrets,
+  type AuthManager,
+  type ConfigStore,
+  type LocalProbeEndpoint,
+  type TildeEngine,
+} from '@tilde/core';
+import type { MemoryStore } from '@tilde/linux';
+import {
+  FrameTooLargeError,
+  type CustomProviderConfig,
+  type DaemonEvent,
+  type ElevationMode,
+  type JsonRpcNotification,
+  type JsonRpcRequest,
+  type JsonRpcResponse,
+  type PlanDecision,
+  type TildeConfig,
+} from '@tilde/protocol';
+
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const ALLOWED_ELEVATION_MODES = new Set<ElevationMode>(['pkexec', 'tty_sudo', 'none']);
+const ALLOWED_PLAN_DECISIONS = new Set<PlanDecision>(['proceed', 'skip']);
+const ALLOWED_CUSTOM_PROVIDER_APIS = new Set<'openai-completions' | 'openai-responses'>([
+  'openai-completions',
+  'openai-responses',
+]);
+const ALLOWED_CONFIG_KEYS = new Set([
+  'defaultProvider',
+  'defaultModel',
+  'authFile',
+  'customProviders',
+  'elevationMode',
+]);
+
+function readPackageVersion(): string {
+  try {
+    const raw = readFileSync(new URL('../package.json', import.meta.url), 'utf8');
+    const parsed = JSON.parse(raw) as { version?: unknown };
+    if (typeof parsed.version === 'string' && parsed.version.length > 0) {
+      return parsed.version;
+    }
+  } catch {
+    // Fall back to static package version if package.json cannot be resolved.
+  }
+  return '2.0.0-alpha.1';
+}
+
+export const DAEMON_VERSION = readPackageVersion();
+
+export const JSON_RPC_PARSE_ERROR = -32700;
+export const JSON_RPC_INVALID_REQUEST = -32600;
+export const JSON_RPC_METHOD_NOT_FOUND = -32601;
+export const JSON_RPC_INVALID_PARAMS = -32602;
+export const JSON_RPC_SERVER_ERROR = -32000;
+
+export class InvalidRpcParamsError extends Error {
+  readonly code = 'INVALID_PARAMS';
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'InvalidRpcParamsError';
+  }
+}
+
+export interface DaemonRpcDeps {
+  engine: TildeEngine;
+  config: ConfigStore;
+  auth: AuthManager;
+  memory: MemoryStore;
+  version?: string;
+}
+
+export interface RpcClientConnection {
+  send(message: JsonRpcResponse | JsonRpcNotification): void;
+}
+
+export interface RpcConnectionHandler {
+  handleMessage(rawMessage: unknown): void;
+  handleDecodeError(err: Error): void;
+  dispose(): void;
+}
+
+export interface RpcDispatcher {
+  attachConnection(conn: RpcClientConnection): RpcConnectionHandler;
+}
+
+type RpcMethodHandler = (
+  params: unknown,
+  sensitiveInputs: string[],
+) => Promise<unknown>;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isValidRequestId(value: unknown): value is string | number {
+  return typeof value === 'string' || (typeof value === 'number' && Number.isFinite(value));
+}
+
+function optionalParamsObject(params: unknown, method: string): Record<string, unknown> {
+  if (params === undefined) {
+    return {};
+  }
+  if (!isPlainObject(params)) {
+    throw new InvalidRpcParamsError(`${method} params must be an object`);
+  }
+  return params;
+}
+
+function requiredParamsObject(params: unknown, method: string): Record<string, unknown> {
+  if (!isPlainObject(params)) {
+    throw new InvalidRpcParamsError(`${method} params must be an object`);
+  }
+  return params;
+}
+
+function requireString(obj: Record<string, unknown>, key: string, method: string): string {
+  const value = obj[key];
+  if (typeof value !== 'string') {
+    throw new InvalidRpcParamsError(`${method} requires string "${key}"`);
+  }
+  return value;
+}
+
+function requireNonEmptyString(obj: Record<string, unknown>, key: string, method: string): string {
+  const value = requireString(obj, key, method);
+  if (value.trim().length === 0) {
+    throw new InvalidRpcParamsError(`${method} requires non-empty string "${key}"`);
+  }
+  return value;
+}
+
+function optionalString(
+  obj: Record<string, unknown>,
+  key: string,
+  method: string,
+): string | undefined {
+  const value = obj[key];
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== 'string') {
+    throw new InvalidRpcParamsError(`${method} "${key}" must be a string`);
+  }
+  return value;
+}
+
+function optionalNonEmptyString(
+  obj: Record<string, unknown>,
+  key: string,
+  method: string,
+): string | undefined {
+  const value = optionalString(obj, key, method);
+  if (value !== undefined && value.trim().length === 0) {
+    throw new InvalidRpcParamsError(`${method} "${key}" must be a non-empty string`);
+  }
+  return value;
+}
+
+function optionalBoolean(
+  obj: Record<string, unknown>,
+  key: string,
+  method: string,
+): boolean | undefined {
+  const value = obj[key];
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== 'boolean') {
+    throw new InvalidRpcParamsError(`${method} "${key}" must be a boolean`);
+  }
+  return value;
+}
+
+function optionalPositiveInteger(
+  obj: Record<string, unknown>,
+  key: string,
+  method: string,
+): number | undefined {
+  const value = obj[key];
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== 'number' || !Number.isInteger(value) || value <= 0) {
+    throw new InvalidRpcParamsError(`${method} "${key}" must be a positive integer`);
+  }
+  return value;
+}
+
+function optionalPositiveFiniteNumber(
+  obj: Record<string, unknown>,
+  key: string,
+  method: string,
+): number | undefined {
+  const value = obj[key];
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    throw new InvalidRpcParamsError(`${method} "${key}" must be a positive number`);
+  }
+  return value;
+}
+
+function parseCustomProviders(raw: unknown): CustomProviderConfig[] {
+  if (!Array.isArray(raw)) {
+    throw new InvalidRpcParamsError('config.update "customProviders" must be an array');
+  }
+  return raw.map((item, idx) => {
+    if (!isPlainObject(item)) {
+      throw new InvalidRpcParamsError(`config.update customProviders[${idx}] must be an object`);
+    }
+    const id = requireNonEmptyString(item, 'id', 'config.update');
+    const name = requireNonEmptyString(item, 'name', 'config.update');
+    const baseUrl = requireNonEmptyString(item, 'baseUrl', 'config.update');
+    const modelsRaw = item.models;
+    if (
+      !Array.isArray(modelsRaw) ||
+      modelsRaw.some((m) => typeof m !== 'string' || m.trim().length === 0)
+    ) {
+      throw new InvalidRpcParamsError(
+        `config.update customProviders[${idx}].models must be an array of non-empty strings`,
+      );
+    }
+    const apiRaw = item.api;
+    if (
+      apiRaw !== undefined &&
+      (typeof apiRaw !== 'string' ||
+        !ALLOWED_CUSTOM_PROVIDER_APIS.has(apiRaw as 'openai-completions' | 'openai-responses'))
+    ) {
+      throw new InvalidRpcParamsError(
+        `config.update customProviders[${idx}].api must be "openai-completions" or "openai-responses"`,
+      );
+    }
+    const keyless = optionalBoolean(item, 'keyless', 'config.update');
+    return {
+      id,
+      name,
+      baseUrl,
+      ...(apiRaw !== undefined
+        ? { api: apiRaw as 'openai-completions' | 'openai-responses' }
+        : {}),
+      models: [...modelsRaw],
+      ...(keyless !== undefined ? { keyless } : {}),
+    };
+  });
+}
+
+function parseConfigPatch(params: unknown): Partial<TildeConfig> {
+  const obj = requiredParamsObject(params, 'config.update');
+  const patch: Partial<TildeConfig> = {};
+
+  for (const [key, value] of Object.entries(obj)) {
+    if (FORBIDDEN_KEYS.has(key) || !ALLOWED_CONFIG_KEYS.has(key)) {
+      throw new InvalidRpcParamsError(`config.update unknown config field "${key}"`);
+    }
+
+    if (key === 'defaultProvider' || key === 'defaultModel' || key === 'authFile') {
+      if (value === null) {
+        patch[key] = undefined;
+      } else if (typeof value === 'string') {
+        patch[key] = value;
+      } else if (value !== undefined) {
+        throw new InvalidRpcParamsError(`config.update "${key}" must be a string or null`);
+      }
+      continue;
+    }
+
+    if (key === 'elevationMode') {
+      if (value === null) {
+        patch.elevationMode = undefined;
+      } else if (
+        typeof value === 'string' &&
+        ALLOWED_ELEVATION_MODES.has(value as ElevationMode)
+      ) {
+        patch.elevationMode = value as ElevationMode;
+      } else if (value !== undefined) {
+        throw new InvalidRpcParamsError(
+          'config.update "elevationMode" must be "pkexec", "tty_sudo", "none", or null',
+        );
+      }
+      continue;
+    }
+
+    if (key === 'customProviders') {
+      if (value === null) {
+        patch.customProviders = undefined;
+      } else if (value !== undefined) {
+        patch.customProviders = parseCustomProviders(value);
+      }
+    }
+  }
+
+  return patch;
+}
+
+function parseProbeEndpoints(raw: unknown): LocalProbeEndpoint[] | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  if (!Array.isArray(raw)) {
+    throw new InvalidRpcParamsError('auth.probeLocal "endpoints" must be an array');
+  }
+  return raw.map((item, idx) => {
+    if (!isPlainObject(item)) {
+      throw new InvalidRpcParamsError(`auth.probeLocal endpoints[${idx}] must be an object`);
+    }
+    return {
+      name: requireNonEmptyString(item, 'name', 'auth.probeLocal'),
+      baseUrl: requireNonEmptyString(item, 'baseUrl', 'auth.probeLocal'),
+    };
+  });
+}
+
+function extractErrorCode(err: unknown): string | undefined {
+  if (typeof err === 'object' && err !== null && 'code' in err) {
+    const code = (err as { code?: unknown }).code;
+    if (typeof code === 'string' && code.length > 0) {
+      return code;
+    }
+  }
+  return undefined;
+}
+
+function buildErrorResponse(
+  id: string | number | null,
+  err: unknown,
+  sensitiveInputs: readonly string[] = [],
+): JsonRpcResponse {
+  if (err instanceof InvalidRpcParamsError) {
+    return {
+      jsonrpc: '2.0',
+      id,
+      error: {
+        code: JSON_RPC_INVALID_PARAMS,
+        message: redactSecrets(err.message, sensitiveInputs),
+        data: { code: err.code },
+      },
+    };
+  }
+
+  const rawMessage = err instanceof Error ? err.message : String(err);
+  const safeMessage = redactSecrets(rawMessage, sensitiveInputs);
+  const errCode = extractErrorCode(err);
+
+  return {
+    jsonrpc: '2.0',
+    id,
+    error: {
+      code: JSON_RPC_SERVER_ERROR,
+      message: safeMessage,
+      ...(errCode !== undefined ? { data: { code: errCode } } : {}),
+    },
+  };
+}
+
+function eventMatchesConversation(event: DaemonEvent, conversationId: string): boolean {
+  if (event.type === 'conversation_updated') {
+    return event.conversation.id === conversationId;
+  }
+  return event.conversationId === conversationId;
+}
+
+/**
+ * Creates a JSON-RPC 2.0 dispatcher and per-connection subscription manager
+ * bridging `DaemonServer` Unix sockets to `@tilde/core` and `@tilde/linux`.
+ */
+export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
+  const version = deps.version ?? DAEMON_VERSION;
+
+  const methodHandlers = new Map<string, RpcMethodHandler>([
+    [
+      'health',
+      async (params) => {
+        optionalParamsObject(params, 'health');
+        return { ok: true, pid: process.pid, version };
+      },
+    ],
+    [
+      'profile.get',
+      async (params) => {
+        const obj = optionalParamsObject(params, 'profile.get');
+        const refresh = optionalBoolean(obj, 'refresh', 'profile.get') ?? false;
+        return await deps.engine.getProfile(refresh);
+      },
+    ],
+    [
+      'profile.refresh',
+      async (params) => {
+        optionalParamsObject(params, 'profile.refresh');
+        return await deps.engine.getProfile(true);
+      },
+    ],
+    [
+      'config.get',
+      async (params) => {
+        optionalParamsObject(params, 'config.get');
+        return await deps.config.load();
+      },
+    ],
+    [
+      'config.update',
+      async (params) => {
+        const patch = parseConfigPatch(params);
+        return await deps.config.update(patch);
+      },
+    ],
+    [
+      'auth.detectPi',
+      async (params) => {
+        optionalParamsObject(params, 'auth.detectPi');
+        return await deps.auth.detectPiAuth();
+      },
+    ],
+    [
+      'auth.listProviders',
+      async (params) => {
+        optionalParamsObject(params, 'auth.listProviders');
+        return await deps.auth.listProviders();
+      },
+    ],
+    [
+      'auth.setApiKey',
+      async (params, sensitiveInputs) => {
+        const obj = requiredParamsObject(params, 'auth.setApiKey');
+        const providerId = requireNonEmptyString(obj, 'providerId', 'auth.setApiKey');
+        const apiKey = requireString(obj, 'apiKey', 'auth.setApiKey');
+        if (apiKey.trim().length > 0) {
+          sensitiveInputs.push(apiKey);
+        }
+        await deps.auth.setApiKey(providerId, apiKey);
+        return { ok: true };
+      },
+    ],
+    [
+      'auth.removeCredential',
+      async (params) => {
+        const obj = requiredParamsObject(params, 'auth.removeCredential');
+        const providerId = requireNonEmptyString(obj, 'providerId', 'auth.removeCredential');
+        await deps.auth.removeCredential(providerId);
+        return { ok: true };
+      },
+    ],
+    [
+      'auth.startOAuth',
+      async (params) => {
+        const obj = requiredParamsObject(params, 'auth.startOAuth');
+        const providerId = requireNonEmptyString(obj, 'providerId', 'auth.startOAuth');
+        const session = await deps.auth.startOAuthLogin(providerId);
+        session.completion.catch(() => undefined);
+        return {
+          sessionId: session.sessionId,
+          ...(session.authUrl !== undefined ? { authUrl: session.authUrl } : {}),
+          ...(session.deviceCode !== undefined ? { deviceCode: session.deviceCode } : {}),
+          instructions: session.instructions,
+        };
+      },
+    ],
+    [
+      'auth.probeLocal',
+      async (params) => {
+        const obj = optionalParamsObject(params, 'auth.probeLocal');
+        const endpoints = parseProbeEndpoints(obj.endpoints);
+        const timeoutMs = optionalPositiveFiniteNumber(obj, 'timeoutMs', 'auth.probeLocal');
+        return await probeLocalEndpoints(endpoints, timeoutMs);
+      },
+    ],
+    [
+      'memory.get',
+      async (params) => {
+        optionalParamsObject(params, 'memory.get');
+        const content = await deps.memory.read();
+        return { content };
+      },
+    ],
+    [
+      'memory.set',
+      async (params) => {
+        const obj = requiredParamsObject(params, 'memory.set');
+        const content = requireString(obj, 'content', 'memory.set');
+        await deps.memory.write(content);
+        return { ok: true };
+      },
+    ],
+    [
+      'conversations.list',
+      async (params) => {
+        optionalParamsObject(params, 'conversations.list');
+        return await deps.engine.listConversations();
+      },
+    ],
+    [
+      'conversations.create',
+      async (params) => {
+        const obj = optionalParamsObject(params, 'conversations.create');
+        const title = optionalString(obj, 'title', 'conversations.create');
+        const providerId = optionalNonEmptyString(obj, 'providerId', 'conversations.create');
+        const modelId = optionalNonEmptyString(obj, 'modelId', 'conversations.create');
+        return await deps.engine.createConversation({
+          ...(title !== undefined ? { title } : {}),
+          ...(providerId !== undefined ? { providerId } : {}),
+          ...(modelId !== undefined ? { modelId } : {}),
+        });
+      },
+    ],
+    [
+      'conversations.get',
+      async (params) => {
+        const obj = requiredParamsObject(params, 'conversations.get');
+        const conversationId = requireNonEmptyString(obj, 'conversationId', 'conversations.get');
+        return await deps.engine.getConversation(conversationId);
+      },
+    ],
+    [
+      'conversations.send',
+      async (params) => {
+        const obj = requiredParamsObject(params, 'conversations.send');
+        const conversationId = requireNonEmptyString(obj, 'conversationId', 'conversations.send');
+        const content = requireNonEmptyString(obj, 'content', 'conversations.send');
+        const providerId = optionalNonEmptyString(obj, 'providerId', 'conversations.send');
+        const modelId = optionalNonEmptyString(obj, 'modelId', 'conversations.send');
+        return await deps.engine.sendMessage(conversationId, content, {
+          ...(providerId !== undefined ? { providerId } : {}),
+          ...(modelId !== undefined ? { modelId } : {}),
+        });
+      },
+    ],
+    [
+      'conversations.cancel',
+      async (params) => {
+        const obj = requiredParamsObject(params, 'conversations.cancel');
+        const conversationId = requireNonEmptyString(
+          obj,
+          'conversationId',
+          'conversations.cancel',
+        );
+        await deps.engine.cancelRun(conversationId);
+        return { ok: true };
+      },
+    ],
+    [
+      'plans.decide',
+      async (params) => {
+        const obj = requiredParamsObject(params, 'plans.decide');
+        const planId = requireNonEmptyString(obj, 'planId', 'plans.decide');
+        const decisionRaw = requireNonEmptyString(obj, 'decision', 'plans.decide');
+        if (!ALLOWED_PLAN_DECISIONS.has(decisionRaw as PlanDecision)) {
+          throw new InvalidRpcParamsError('plans.decide "decision" must be "proceed" or "skip"');
+        }
+        const elevationModeRaw = optionalNonEmptyString(obj, 'elevationMode', 'plans.decide');
+        if (
+          elevationModeRaw !== undefined &&
+          !ALLOWED_ELEVATION_MODES.has(elevationModeRaw as ElevationMode)
+        ) {
+          throw new InvalidRpcParamsError(
+            'plans.decide "elevationMode" must be "pkexec", "tty_sudo", or "none"',
+          );
+        }
+        return await deps.engine.decidePlan(planId, decisionRaw as PlanDecision, {
+          ...(elevationModeRaw !== undefined
+            ? { elevationMode: elevationModeRaw as ElevationMode }
+            : {}),
+        });
+      },
+    ],
+    [
+      'plans.notifyElevationStarted',
+      async (params) => {
+        const obj = requiredParamsObject(params, 'plans.notifyElevationStarted');
+        const planId = requireNonEmptyString(obj, 'planId', 'plans.notifyElevationStarted');
+        const pid = optionalPositiveInteger(obj, 'pid', 'plans.notifyElevationStarted');
+        await deps.engine.notifyClientElevationStarted(planId, pid);
+        return { ok: true };
+      },
+    ],
+    [
+      'plans.list',
+      async (params) => {
+        const obj = optionalParamsObject(params, 'plans.list');
+        const conversationId = optionalNonEmptyString(obj, 'conversationId', 'plans.list');
+        return await deps.engine.listPlans(conversationId);
+      },
+    ],
+    [
+      'tasks.list',
+      async (params) => {
+        optionalParamsObject(params, 'tasks.list');
+        return await deps.engine.listActiveTasks();
+      },
+    ],
+  ]);
+
+  return {
+    attachConnection(conn: RpcClientConnection): RpcConnectionHandler {
+      let disposed = false;
+      let unsubscribeEvents: (() => void) | undefined;
+
+      const sendSafely = (message: JsonRpcResponse | JsonRpcNotification): void => {
+        if (disposed) {
+          return;
+        }
+        conn.send(message);
+      };
+
+      return {
+        handleDecodeError(err: Error): void {
+          if (err instanceof FrameTooLargeError) {
+            sendSafely({
+              jsonrpc: '2.0',
+              id: null,
+              error: {
+                code: JSON_RPC_INVALID_REQUEST,
+                message: err.message,
+                data: { code: err.code },
+              },
+            });
+            return;
+          }
+
+          sendSafely({
+            jsonrpc: '2.0',
+            id: null,
+            error: {
+              code: JSON_RPC_PARSE_ERROR,
+              message: 'Parse error: invalid JSON frame',
+              data: { code: 'PARSE_ERROR' },
+            },
+          });
+        },
+
+        handleMessage(rawMessage: unknown): void {
+          if (disposed) {
+            return;
+          }
+
+          if (!isPlainObject(rawMessage)) {
+            sendSafely({
+              jsonrpc: '2.0',
+              id: null,
+              error: {
+                code: JSON_RPC_INVALID_REQUEST,
+                message: 'Invalid Request: expected JSON object',
+              },
+            });
+            return;
+          }
+
+          const rawId = rawMessage.id;
+          const responseId = isValidRequestId(rawId) ? rawId : null;
+
+          if (
+            rawMessage.jsonrpc !== '2.0' ||
+            typeof rawMessage.method !== 'string' ||
+            rawMessage.method.trim().length === 0 ||
+            !isValidRequestId(rawId)
+          ) {
+            sendSafely({
+              jsonrpc: '2.0',
+              id: responseId,
+              error: {
+                code: JSON_RPC_INVALID_REQUEST,
+                message: 'Invalid Request: expected jsonrpc "2.0", finite id, and method',
+              },
+            });
+            return;
+          }
+
+          const req = rawMessage as unknown as JsonRpcRequest;
+
+          // Attach event subscriptions synchronously before sending response or dispatching
+          // subsequent pipelined requests on the same socket.
+          if (req.method === 'events.subscribe') {
+            try {
+              const obj = optionalParamsObject(req.params, 'events.subscribe');
+              const filterConvId = optionalNonEmptyString(
+                obj,
+                'conversationId',
+                'events.subscribe',
+              );
+
+              unsubscribeEvents?.();
+              unsubscribeEvents = deps.engine.subscribe((event) => {
+                if (disposed) {
+                  return;
+                }
+                if (filterConvId !== undefined && !eventMatchesConversation(event, filterConvId)) {
+                  return;
+                }
+                sendSafely({
+                  jsonrpc: '2.0',
+                  method: 'event',
+                  params: event,
+                });
+              });
+
+              sendSafely({
+                jsonrpc: '2.0',
+                id: req.id,
+                result: { ok: true, subscribed: true },
+              });
+            } catch (err) {
+              sendSafely(buildErrorResponse(req.id, err));
+            }
+            return;
+          }
+
+          const handler = methodHandlers.get(req.method);
+          if (!handler) {
+            sendSafely({
+              jsonrpc: '2.0',
+              id: req.id,
+              error: {
+                code: JSON_RPC_METHOD_NOT_FOUND,
+                message: `Method not found: ${req.method}`,
+              },
+            });
+            return;
+          }
+
+          const sensitiveInputs: string[] = [];
+          void handler(req.params, sensitiveInputs).then(
+            (result) => {
+              sendSafely({
+                jsonrpc: '2.0',
+                id: req.id,
+                result,
+              });
+            },
+            (err) => {
+              sendSafely(buildErrorResponse(req.id, err, sensitiveInputs));
+            },
+          );
+        },
+
+        dispose(): void {
+          disposed = true;
+          unsubscribeEvents?.();
+          unsubscribeEvents = undefined;
+        },
+      };
+    },
+  };
+}

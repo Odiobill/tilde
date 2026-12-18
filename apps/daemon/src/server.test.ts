@@ -1,0 +1,1215 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs/promises';
+import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, it } from 'node:test';
+import {
+  createModels,
+  fauxAssistantMessage,
+  fauxProvider,
+  fauxToolCall,
+  type AssistantMessage,
+  type Models,
+  type TranscriptContext,
+} from '@earendil-works/pi-ai';
+import {
+  createAuthManager,
+  createConfigStore,
+  createTildeEngine,
+  type AuthManager,
+  type TildeEngine,
+} from '@tilde/core';
+import { createMemoryStore, PlanStore } from '@tilde/linux';
+import {
+  createFrameDecoder,
+  encodeFrame,
+  resolveRuntimePaths,
+  type ConversationMessage,
+  type ConversationSummary,
+  type DaemonEvent,
+  type JsonRpcNotification,
+  type JsonRpcRequest,
+  type JsonRpcResponse,
+  type LocalModelCandidate,
+  type MachineProfile,
+  type PlanCheckPayload,
+  type ProviderAuthStatus,
+  type RuntimePaths,
+  type TaskSummary,
+  type TildeConfig,
+} from '@tilde/protocol';
+import {
+  createDaemonServer,
+  DaemonAlreadyRunningError,
+  type DaemonServer,
+} from './index.js';
+
+const SAMPLE_PROFILE: MachineProfile = {
+  hostname: 'tilde-daemon-test',
+  distro: { id: 'cachyos', name: 'CachyOS Linux', version: '', prettyName: 'CachyOS Linux' },
+  kernel: '6.12.5-cachyos',
+  arch: 'x86_64',
+  initSystem: 'systemd',
+  systemdUserActive: true,
+  packageManagers: ['pacman', 'paru', 'flatpak'],
+  session: { sessionType: 'wayland', desktop: 'Hyprland' },
+  shell: '/bin/zsh',
+  user: 'davide',
+  homeDir: '/home/davide',
+  cpuModel: 'AMD Ryzen 9 7950X',
+  cpuCores: 16,
+  memoryGb: 64,
+  rootDiskFreeGb: 120.5,
+  homeDiskFreeGb: 450.2,
+  gpus: ['AMD Radeon RX 7900 XTX'],
+  audioStack: 'pipewire',
+  networkManager: 'NetworkManager',
+  collectedAt: '2026-12-18T12:00:00.000Z',
+};
+
+const tempDirs: string[] = [];
+const serversToStop: DaemonServer[] = [];
+const enginesToClose: TildeEngine[] = [];
+const clientsToClose: RpcClient[] = [];
+
+interface RpcClient {
+  call<T = unknown>(method: string, params?: unknown): Promise<T>;
+  sendRaw(raw: string): void;
+  events: DaemonEvent[];
+  waitForEvent<T extends DaemonEvent['type']>(
+    type: T,
+    predicate?: (event: Extract<DaemonEvent, { type: T }>) => boolean,
+    timeoutMs?: number,
+  ): Promise<Extract<DaemonEvent, { type: T }>>;
+  waitForRawResponse(predicate: (res: JsonRpcResponse) => boolean, timeoutMs?: number): Promise<JsonRpcResponse>;
+  close(): Promise<void>;
+}
+
+async function makeTestEnv(): Promise<{ root: string; paths: RuntimePaths }> {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'tilde-daemon-test-'));
+  tempDirs.push(root);
+  const paths = resolveRuntimePaths({
+    HOME: path.join(root, 'home'),
+    XDG_DATA_HOME: path.join(root, 'data'),
+    XDG_CONFIG_HOME: path.join(root, 'config'),
+    XDG_RUNTIME_DIR: path.join(root, 'runtime'),
+  });
+  return { root, paths };
+}
+
+function buildFauxModels(
+  providerId: string,
+  stepFn: (ctx: TranscriptContext) => AssistantMessage | Promise<AssistantMessage>,
+  options?: { tokensPerSecond?: number },
+): Models {
+  const faux = fauxProvider({
+    provider: providerId,
+    models: [{ id: `${providerId}-model`, name: `${providerId} Model` }],
+    tokensPerSecond: options?.tokensPerSecond,
+  });
+  const nextResponse = async (ctx: TranscriptContext): Promise<AssistantMessage> => {
+    faux.appendResponses([nextResponse]);
+    return await stepFn(ctx);
+  };
+  faux.setResponses([nextResponse]);
+  const models = createModels();
+  models.setProvider(faux.provider);
+  return models;
+}
+
+function lastUserText(ctx: TranscriptContext): string {
+  for (let i = ctx.messages.length - 1; i >= 0; i--) {
+    const msg = ctx.messages[i];
+    if (msg?.role === 'user') {
+      if (typeof msg.content === 'string') return msg.content;
+      return msg.content
+        .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+        .map((b) => b.text)
+        .join('\n');
+    }
+  }
+  return '';
+}
+
+class RpcError extends Error {
+  readonly code: number;
+  readonly data?: unknown;
+
+  constructor(code: number, message: string, data?: unknown) {
+    super(message);
+    this.name = 'RpcError';
+    this.code = code;
+    this.data = data;
+  }
+}
+
+async function connectRpcClient(socketPath: string): Promise<RpcClient> {
+  const socket = await new Promise<net.Socket>((resolve, reject) => {
+    const s = net.createConnection(socketPath);
+    const onErr = (err: Error): void => {
+      s.destroy();
+      reject(err);
+    };
+    s.once('error', onErr);
+    s.once('connect', () => {
+      s.off('error', onErr);
+      resolve(s);
+    });
+  });
+
+  let nextId = 1;
+  const pending = new Map<
+    string | number,
+    { resolve: (value: unknown) => void; reject: (err: Error) => void }
+  >();
+  const events: DaemonEvent[] = [];
+  const eventWaiters = new Set<(event: DaemonEvent) => void>();
+  const rawResponses: JsonRpcResponse[] = [];
+  const rawResponseWaiters = new Set<(res: JsonRpcResponse) => void>();
+
+  const decode = createFrameDecoder(
+    (msg) => {
+      if (typeof msg !== 'object' || msg === null) {
+        return;
+      }
+      const record = msg as Record<string, unknown>;
+      if ('id' in record && (typeof record.id === 'string' || typeof record.id === 'number' || record.id === null)) {
+        const res = msg as JsonRpcResponse;
+        rawResponses.push(res);
+        for (const waiter of [...rawResponseWaiters]) {
+          waiter(res);
+        }
+        if (res.id !== null) {
+          const entry = pending.get(res.id);
+          if (entry) {
+            pending.delete(res.id);
+            if (res.error) {
+              entry.reject(new RpcError(res.error.code, res.error.message, res.error.data));
+            } else {
+              entry.resolve(res.result);
+            }
+          }
+        }
+        return;
+      }
+      if (record.method === 'event' && record.params && typeof record.params === 'object') {
+        const note = msg as JsonRpcNotification<DaemonEvent>;
+        const evt = note.params!;
+        events.push(evt);
+        for (const waiter of [...eventWaiters]) {
+          waiter(evt);
+        }
+      }
+    },
+    () => {
+      // Ignore malformed server frames in tests
+    },
+  );
+
+  socket.on('data', (chunk) => decode(chunk));
+  socket.on('close', () => {
+    for (const [id, entry] of pending) {
+      pending.delete(id);
+      entry.reject(new Error('Socket closed before RPC response arrived'));
+    }
+  });
+  socket.on('error', () => {
+    // Handled via close
+  });
+
+  const client: RpcClient = {
+    events,
+    call<T = unknown>(method: string, params?: unknown): Promise<T> {
+      const id = nextId++;
+      const req: JsonRpcRequest = {
+        jsonrpc: '2.0',
+        id,
+        method,
+        ...(params !== undefined ? { params } : {}),
+      };
+      return new Promise<T>((resolve, reject) => {
+        pending.set(id, {
+          resolve: resolve as (value: unknown) => void,
+          reject,
+        });
+        socket.write(encodeFrame(req));
+      });
+    },
+    sendRaw(raw: string): void {
+      socket.write(raw);
+    },
+    waitForEvent<T extends DaemonEvent['type']>(
+      type: T,
+      predicate: (event: Extract<DaemonEvent, { type: T }>) => boolean = () => true,
+      timeoutMs = 10_000,
+    ): Promise<Extract<DaemonEvent, { type: T }>> {
+      const existing = events.find(
+        (e): e is Extract<DaemonEvent, { type: T }> =>
+          e.type === type && predicate(e as Extract<DaemonEvent, { type: T }>),
+      );
+      if (existing) {
+        return Promise.resolve(existing);
+      }
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          eventWaiters.delete(onEvent);
+          reject(new Error(`Timed out waiting for IPC event "${type}" after ${timeoutMs}ms`));
+        }, timeoutMs);
+        const onEvent = (evt: DaemonEvent): void => {
+          if (evt.type === type && predicate(evt as Extract<DaemonEvent, { type: T }>)) {
+            clearTimeout(timer);
+            eventWaiters.delete(onEvent);
+            resolve(evt as Extract<DaemonEvent, { type: T }>);
+          }
+        };
+        eventWaiters.add(onEvent);
+      });
+    },
+    waitForRawResponse(
+      predicate: (res: JsonRpcResponse) => boolean,
+      timeoutMs = 5_000,
+    ): Promise<JsonRpcResponse> {
+      const existing = rawResponses.find(predicate);
+      if (existing) {
+        return Promise.resolve(existing);
+      }
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          rawResponseWaiters.delete(onRes);
+          reject(new Error(`Timed out waiting for raw JSON-RPC response after ${timeoutMs}ms`));
+        }, timeoutMs);
+        const onRes = (res: JsonRpcResponse): void => {
+          if (predicate(res)) {
+            clearTimeout(timer);
+            rawResponseWaiters.delete(onRes);
+            resolve(res);
+          }
+        };
+        rawResponseWaiters.add(onRes);
+      });
+    },
+    async close(): Promise<void> {
+      if (socket.destroyed) return;
+      await new Promise<void>((resolve) => {
+        socket.once('close', () => resolve());
+        socket.end();
+        setTimeout(() => {
+          if (!socket.destroyed) socket.destroy();
+        }, 100);
+      });
+    },
+  };
+
+  clientsToClose.push(client);
+  return client;
+}
+
+async function createDeadUnixSocketFile(socketPath: string): Promise<void> {
+  await fs.mkdir(path.dirname(socketPath), { recursive: true, mode: 0o700 });
+  const child = spawn(
+    process.execPath,
+    [
+      '-e',
+      `const net = require("node:net");
+const s = net.createServer();
+s.listen(${JSON.stringify(socketPath)}, () => { process.stdout.write("READY\\n"); });
+setInterval(() => {}, 60000);`,
+    ],
+    { stdio: ['ignore', 'pipe', 'pipe'] },
+  );
+
+  await new Promise<void>((resolve, reject) => {
+    let out = '';
+    child.stdout.on('data', (chunk: Buffer) => {
+      out += chunk.toString('utf8');
+      if (out.includes('READY')) {
+        resolve();
+      }
+    });
+    child.once('error', reject);
+    child.once('exit', (code) => {
+      if (!out.includes('READY')) {
+        reject(new Error(`Helper exited early with code ${code}`));
+      }
+    });
+  });
+
+  child.kill('SIGKILL');
+  await new Promise<void>((resolve) => {
+    child.once('exit', () => resolve());
+  });
+}
+
+afterEach(async () => {
+  while (clientsToClose.length > 0) {
+    const client = clientsToClose.pop();
+    if (client) {
+      await client.close().catch(() => undefined);
+    }
+  }
+  while (serversToStop.length > 0) {
+    const server = serversToStop.pop();
+    if (server) {
+      await server.stop().catch(() => undefined);
+    }
+  }
+  while (enginesToClose.length > 0) {
+    const engine = enginesToClose.pop();
+    if (engine) {
+      await engine.close().catch(() => undefined);
+    }
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe('DaemonServer & tilde-agentd IPC', () => {
+  it('creates 0700 socket dir and 0600 socket, handles health and JSON-RPC error cases', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    const auth = createAuthManager({ paths, config, env: {} });
+    const memory = createMemoryStore(paths.memoryPath);
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    const server = createDaemonServer({ paths, engine, config, auth, memory });
+    serversToStop.push(server);
+    await server.start();
+
+    assert.equal(server.socketPath, paths.socketPath);
+
+    const dirStat = await fs.lstat(paths.socketDir);
+    assert.equal(dirStat.mode & 0o777, 0o700);
+
+    const sockStat = await fs.lstat(paths.socketPath);
+    assert.ok(sockStat.isSocket());
+    assert.equal(sockStat.mode & 0o777, 0o600);
+
+    const client = await connectRpcClient(paths.socketPath);
+    const health = await client.call<{ ok: boolean; pid: number; version: string }>('health');
+    assert.equal(health.ok, true);
+    assert.equal(health.pid, process.pid);
+    assert.equal(typeof health.version, 'string');
+    assert.ok(health.version.length > 0);
+
+    // Malformed JSON triggers -32700 parse error without corrupting subsequent calls
+    client.sendRaw('{not valid json\n');
+    const parseErrRes = await client.waitForRawResponse(
+      (res) => res.id === null && res.error?.code === -32700,
+    );
+    assert.equal(parseErrRes.error?.code, -32700);
+
+    // Unknown method returns -32601
+    await assert.rejects(
+      () => client.call('does.not.exist'),
+      (err: unknown) => err instanceof RpcError && err.code === -32601,
+    );
+
+    // Invalid params returns -32602
+    await assert.rejects(
+      () => client.call('conversations.get', {}),
+      (err: unknown) => err instanceof RpcError && err.code === -32602,
+    );
+    await assert.rejects(
+      () => client.call('plans.decide', { planId: 'p1', decision: 'invalid' }),
+      (err: unknown) => err instanceof RpcError && err.code === -32602,
+    );
+    await assert.rejects(
+      () => client.call('plans.notifyElevationStarted', { planId: 'p1', pid: -5 }),
+      (err: unknown) => err instanceof RpcError && err.code === -32602,
+    );
+    await assert.rejects(
+      () => client.call('config.update', { unknownField: 123 }),
+      (err: unknown) => err instanceof RpcError && err.code === -32602,
+    );
+
+    // Connection remains healthy after errors
+    const healthAgain = await client.call<{ ok: boolean; pid: number; version: string }>('health');
+    assert.equal(healthAgain.ok, true);
+
+    await client.close();
+    await server.stop();
+
+    await assert.rejects(() => fs.lstat(paths.socketPath), { code: 'ENOENT' });
+  });
+
+  it('recovers from dead stale sockets and rejects a second live daemon with DAEMON_ALREADY_RUNNING (Review Focus #1)', async () => {
+    const { paths } = await makeTestEnv();
+    await createDeadUnixSocketFile(paths.socketPath);
+
+    const deadStat = await fs.lstat(paths.socketPath);
+    assert.ok(deadStat.isSocket());
+
+    const config = createConfigStore(paths);
+    const auth = createAuthManager({ paths, config, env: {} });
+    const memory = createMemoryStore(paths.memoryPath);
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    const server1 = createDaemonServer({ paths, engine, config, auth, memory });
+    serversToStop.push(server1);
+    await server1.start();
+
+    const client = await connectRpcClient(paths.socketPath);
+    const health1 = await client.call<{ ok: boolean; pid: number }>('health');
+    assert.equal(health1.ok, true);
+    assert.equal(health1.pid, process.pid);
+
+    // Attempting to start a second server on the same live socket must throw DAEMON_ALREADY_RUNNING
+    const server2 = createDaemonServer({ paths, engine, config, auth, memory });
+    serversToStop.push(server2);
+    await assert.rejects(
+      () => server2.start(),
+      (err: unknown) =>
+        err instanceof DaemonAlreadyRunningError &&
+        err.code === 'DAEMON_ALREADY_RUNNING' &&
+        /DAEMON_ALREADY_RUNNING/.test(err.message),
+    );
+
+    // Calling stop() on failed server2 must NOT unlink server1's live socket
+    await server2.stop();
+    const liveStat = await fs.lstat(paths.socketPath);
+    assert.ok(liveStat.isSocket());
+
+    const healthAfter = await client.call<{ ok: boolean }>('health');
+    assert.equal(healthAfter.ok, true);
+
+    // Refuses symlinked socketPath or unsafe socketDir permissions with UNSAFE_PRIVATE_DIR
+    const symEnv = await makeTestEnv();
+    await fs.mkdir(symEnv.paths.socketDir, { recursive: true, mode: 0o700 });
+    await fs.symlink(path.join(symEnv.root, 'elsewhere'), symEnv.paths.socketPath);
+    const symServer = createDaemonServer({
+      paths: symEnv.paths,
+      engine,
+      config,
+      auth,
+      memory,
+    });
+    serversToStop.push(symServer);
+    await assert.rejects(
+      () => symServer.start(),
+      (err: unknown) =>
+        err instanceof Error &&
+        (err as { code?: string }).code === 'UNSAFE_PRIVATE_DIR',
+    );
+  });
+
+  it('exposes profile, config, memory, local probe, and auth RPCs without leaking secrets', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    const auth = createAuthManager({ paths, config, env: {} });
+    const memory = createMemoryStore(paths.memoryPath);
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    const server = createDaemonServer({ paths, engine, config, auth, memory });
+    serversToStop.push(server);
+    await server.start();
+
+    const client = await connectRpcClient(paths.socketPath);
+
+    // profile.get & profile.refresh
+    const profile = await client.call<MachineProfile>('profile.get');
+    assert.equal(profile.distro.id, 'cachyos');
+    const refreshed = await client.call<MachineProfile>('profile.refresh');
+    assert.ok(refreshed.hostname.length > 0);
+    assert.ok(refreshed.collectedAt.length > 0);
+
+    // config.get & config.update
+    assert.deepEqual(await client.call<TildeConfig>('config.get'), {});
+    const updatedCfg = await client.call<TildeConfig>('config.update', {
+      defaultProvider: 'openai',
+      defaultModel: 'gpt-4o-mini',
+      elevationMode: 'pkexec',
+    });
+    assert.equal(updatedCfg.defaultProvider, 'openai');
+    assert.equal(updatedCfg.defaultModel, 'gpt-4o-mini');
+    assert.equal(updatedCfg.elevationMode, 'pkexec');
+    assert.deepEqual(await client.call<TildeConfig>('config.get'), updatedCfg);
+
+    const clearedCfg = await client.call<TildeConfig>('config.update', {
+      elevationMode: null,
+    });
+    assert.equal(clearedCfg.elevationMode, undefined);
+    assert.equal(clearedCfg.defaultProvider, 'openai');
+
+    // memory.get & memory.set
+    assert.deepEqual(await client.call<{ content: string }>('memory.get'), { content: '' });
+    await client.call('memory.set', { content: '- Preferred editor: nvim\n' });
+    assert.deepEqual(await client.call<{ content: string }>('memory.get'), {
+      content: '- Preferred editor: nvim\n',
+    });
+
+    // auth.detectPi, auth.setApiKey, auth.listProviders, auth.removeCredential, auth.startOAuth
+    const detectedBefore = await client.call<{ found: boolean; providers: string[] }>('auth.detectPi');
+    assert.equal(detectedBefore.found, false);
+
+    const secretKey = 'sk-super-secret-token-value-987654';
+    const setRes = await client.call('auth.setApiKey', {
+      providerId: 'openai',
+      apiKey: secretKey,
+    });
+    assert.ok(!JSON.stringify(setRes).includes(secretKey));
+
+    const detectedAfter = await client.call<{ found: boolean; providers: string[] }>('auth.detectPi');
+    assert.equal(detectedAfter.found, true);
+    assert.deepEqual(detectedAfter.providers, ['openai']);
+
+    const providers = await client.call<ProviderAuthStatus[]>('auth.listProviders');
+    const openai = providers.find((p) => p.providerId === 'openai');
+    assert.equal(openai?.configured, true);
+    assert.equal(openai?.authType, 'api_key');
+    assert.ok(!JSON.stringify(providers).includes(secretKey));
+
+    // Empty apiKey error must not leak anything and returns structured error
+    await assert.rejects(
+      () => client.call('auth.setApiKey', { providerId: 'openai', apiKey: '   ' }),
+      RpcError,
+    );
+
+    await client.call('auth.removeCredential', { providerId: 'openai' });
+    const providersAfterRemove = await client.call<ProviderAuthStatus[]>('auth.listProviders');
+    assert.equal(providersAfterRemove.find((p) => p.providerId === 'openai')?.configured, false);
+
+    // auth.startOAuth delegates cleanly and omits unserializable Promise fields
+    const fakeAuth = {
+      detectPiAuth: () => auth.detectPiAuth(),
+      listProviders: () => auth.listProviders(),
+      setApiKey: (p: string, k: string) => auth.setApiKey(p, k),
+      removeCredential: (p: string) => auth.removeCredential(p),
+      startOAuthLogin: async () => ({
+        sessionId: 'oauth-sess-1',
+        authUrl: 'https://example.test/authorize',
+        deviceCode: 'ABCD-1234',
+        instructions: 'Enter code ABCD-1234',
+        completion: Promise.resolve(),
+      }),
+    } as unknown as AuthManager;
+
+    const oauthServerPaths = resolveRuntimePaths({
+      HOME: paths.dataDir,
+      XDG_DATA_HOME: paths.dataDir,
+      XDG_CONFIG_HOME: paths.configDir,
+      XDG_RUNTIME_DIR: path.join(paths.socketDir, 'oauth-test'),
+    });
+    const oauthServer = createDaemonServer({
+      paths: oauthServerPaths,
+      engine,
+      config,
+      auth: fakeAuth,
+      memory,
+    });
+    serversToStop.push(oauthServer);
+    await oauthServer.start();
+    const oauthClient = await connectRpcClient(oauthServerPaths.socketPath);
+    const oauthStart = await oauthClient.call<{
+      sessionId: string;
+      authUrl?: string;
+      deviceCode?: string;
+      instructions: string;
+    }>('auth.startOAuth', { providerId: 'openai-codex' });
+    assert.equal(oauthStart.sessionId, 'oauth-sess-1');
+    assert.equal(oauthStart.authUrl, 'https://example.test/authorize');
+    assert.equal(oauthStart.deviceCode, 'ABCD-1234');
+    assert.equal(oauthStart.instructions, 'Enter code ABCD-1234');
+    await oauthClient.close();
+    await oauthServer.stop();
+
+    // auth.probeLocal against a local mock OpenAI-compatible server + non-loopback rejection
+    const mockHttp = http.createServer((req, res) => {
+      if (req.url === '/v1/models') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ data: [{ id: 'qwen2.5:14b' }] }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => mockHttp.listen(0, '127.0.0.1', () => resolve()));
+    try {
+      const addr = mockHttp.address() as net.AddressInfo;
+      const candidates = await client.call<LocalModelCandidate[]>('auth.probeLocal', {
+        endpoints: [{ name: 'ollama', baseUrl: `http://127.0.0.1:${addr.port}/v1` }],
+        timeoutMs: 500,
+      });
+      assert.equal(candidates.length, 1);
+      assert.equal(candidates[0]?.modelId, 'qwen2.5:14b');
+      assert.equal(candidates[0]?.providerId, 'ollama');
+
+      await assert.rejects(
+        () =>
+          client.call('auth.probeLocal', {
+            endpoints: [{ name: 'remote', baseUrl: 'https://example.com/v1' }],
+          }),
+        (err: unknown) =>
+          err instanceof RpcError &&
+          (err.data as { code?: string } | undefined)?.code === 'NON_LOOPBACK_ENDPOINT',
+      );
+    } finally {
+      await new Promise<void>((resolve) => mockHttp.close(() => resolve()));
+    }
+  });
+
+  it('streams multi-client parallel conversations and deterministic Plan Check approval over IPC (Review Focus #3 & #4)', async () => {
+    const { root, paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({ defaultProvider: 'faux', defaultModel: 'faux-model' });
+    const auth = createAuthManager({ paths, config, env: {} });
+    const memory = createMemoryStore(paths.memoryPath);
+
+    const planFile = path.join(root, 'ipc-plan-output.txt');
+    const completionOrder: string[] = [];
+
+    const models = buildFauxModels(
+      'faux',
+      (ctx) => {
+        const hasToolResult = ctx.messages.some((m) => m.role === 'toolResult');
+        const prompt = lastUserText(ctx);
+
+        if (prompt.includes('spot question')) {
+          return fauxAssistantMessage('Spot answer over IPC: PipeWire active.');
+        }
+
+        if (!hasToolResult && prompt.includes('risky task')) {
+          return fauxAssistantMessage(
+            fauxToolCall('propose_plan', {
+              summary: 'Write protected file via IPC Plan Check',
+              warning: 'Modifies target file on disk',
+              requiresRoot: false,
+              steps: [{ kind: 'write_file', path: planFile, content: 'ipc-verified\n' }],
+            }),
+            { stopReason: 'toolUse' },
+          );
+        }
+
+        return fauxAssistantMessage('Plan finished deterministically over IPC.');
+      },
+      { tokensPerSecond: 300 },
+    );
+
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => models,
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    const server = createDaemonServer({ paths, engine, config, auth, memory });
+    serversToStop.push(server);
+    await server.start();
+
+    const client1 = await connectRpcClient(paths.socketPath);
+    const client2 = await connectRpcClient(paths.socketPath);
+
+    await client1.call('events.subscribe');
+    await client2.call('events.subscribe');
+
+    const convA = await client1.call<ConversationSummary>('conversations.create', {
+      title: 'IPC Plan Check Task',
+    });
+    const convB = await client2.call<ConversationSummary>('conversations.create', {
+      title: 'IPC Spot Question',
+    });
+
+    const planPendingP = client1.waitForEvent(
+      'plan_pending',
+      (e) => e.conversationId === convA.id,
+    );
+    const convADoneP = client1.waitForEvent(
+      'run_completed',
+      (e) => e.conversationId === convA.id,
+    );
+
+    const sendA = await client1.call<{ submissionId: string }>('conversations.send', {
+      conversationId: convA.id,
+      content: 'Run risky task now',
+    });
+    assert.ok(sendA.submissionId.length > 0);
+
+    const pendingEvt = await planPendingP;
+    assert.equal(pendingEvt.plan.status, 'pending');
+
+    const plansForA = await client1.call<PlanCheckPayload[]>('plans.list', {
+      conversationId: convA.id,
+    });
+    assert.equal(plansForA.length, 1);
+    assert.equal(plansForA[0]?.planId, pendingEvt.plan.planId);
+
+    const tasks = await client1.call<TaskSummary[]>('tasks.list');
+    assert.ok(tasks.some((t) => t.conversationId === convA.id && t.status === 'awaiting_plan'));
+
+    // Client 2 runs a spot question in parallel while Conv A is waiting for plan approval
+    const convBDoneP = client2.waitForEvent(
+      'run_completed',
+      (e) => e.conversationId === convB.id,
+    );
+    await client2.call('conversations.send', {
+      conversationId: convB.id,
+      content: 'Quick spot question about audio',
+    });
+    const convBDone = await convBDoneP;
+    assert.equal(convBDone.message?.content, 'Spot answer over IPC: PipeWire active.');
+
+    const convBDeltas = client2.events
+      .filter(
+        (e): e is Extract<DaemonEvent, { type: 'text_delta' }> =>
+          e.type === 'text_delta' && e.conversationId === convB.id,
+      )
+      .map((e) => e.delta)
+      .join('');
+    assert.equal(convBDeltas, 'Spot answer over IPC: PipeWire active.');
+
+    for (const evt of client1.events) {
+      if (evt.type === 'run_completed') {
+        completionOrder.push(evt.conversationId);
+      }
+    }
+    assert.deepEqual(completionOrder, [convB.id]);
+
+    // Client 1 approves the frozen plan over IPC
+    const decided = await client1.call<PlanCheckPayload>('plans.decide', {
+      planId: pendingEvt.plan.planId,
+      decision: 'proceed',
+    });
+    assert.equal(decided.status, 'completed');
+    assert.equal(await fs.readFile(planFile, 'utf8'), 'ipc-verified\n');
+
+    const convADone = await convADoneP;
+    assert.equal(convADone.message?.content, 'Plan finished deterministically over IPC.');
+
+    // Duplicate decision must fail cleanly with PLAN_ALREADY_SETTLED
+    await assert.rejects(
+      () =>
+        client1.call('plans.decide', {
+          planId: pendingEvt.plan.planId,
+          decision: 'proceed',
+        }),
+      (err: unknown) =>
+        err instanceof RpcError &&
+        (err.data as { code?: string } | undefined)?.code === 'PLAN_ALREADY_SETTLED',
+    );
+  });
+
+  it('supports tty_sudo notifyElevationStarted and conversations.cancel over IPC', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({ defaultProvider: 'faux', defaultModel: 'faux-model' });
+    const auth = createAuthManager({ paths, config, env: {} });
+    const memory = createMemoryStore(paths.memoryPath);
+
+    const models = buildFauxModels('faux', (ctx) => {
+      const toolResults = ctx.messages.filter((m) => m.role === 'toolResult');
+      const prompt = lastUserText(ctx);
+      if (toolResults.length === 0) {
+        return fauxAssistantMessage(
+          fauxToolCall('propose_plan', {
+            summary: `Root plan for ${prompt}`,
+            requiresRoot: true,
+            steps: [{ kind: 'shell', command: 'echo root-ok' }],
+          }),
+          { stopReason: 'toolUse' },
+        );
+      }
+      return fauxAssistantMessage('TTY elevation completed cleanly.');
+    });
+
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => models,
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    const server = createDaemonServer({ paths, engine, config, auth, memory });
+    serversToStop.push(server);
+    await server.start();
+
+    const client = await connectRpcClient(paths.socketPath);
+    await client.call('events.subscribe');
+
+    // 1. tty_sudo + plans.notifyElevationStarted
+    const convTty = await client.call<ConversationSummary>('conversations.create', {
+      title: 'IPC TTY Sudo',
+    });
+    const pendingP = client.waitForEvent('plan_pending', (e) => e.conversationId === convTty.id);
+    const handoffP = client.waitForEvent('elevation_handoff', (e) => e.conversationId === convTty.id);
+    const doneP = client.waitForEvent('run_completed', (e) => e.conversationId === convTty.id);
+
+    await client.call('conversations.send', {
+      conversationId: convTty.id,
+      content: 'tty-sudo-test',
+    });
+    const pending = await pendingP;
+
+    const decideRes = await client.call<PlanCheckPayload>('plans.decide', {
+      planId: pending.plan.planId,
+      decision: 'proceed',
+      elevationMode: 'tty_sudo',
+    });
+    assert.equal(decideRes.status, 'awaiting_elevation');
+
+    const handoff = await handoffP;
+    await client.call('plans.notifyElevationStarted', {
+      planId: pending.plan.planId,
+      pid: process.pid,
+    });
+    await fs.writeFile(handoff.handoff.logPath, 'sudo output line\n', { mode: 0o600 });
+    await fs.writeFile(handoff.handoff.exitPath, '0\n', { mode: 0o600 });
+
+    const done = await doneP;
+    assert.equal(done.message?.content, 'TTY elevation completed cleanly.');
+
+    // 2. conversations.cancel while awaiting plan
+    const convCancel = await client.call<ConversationSummary>('conversations.create', {
+      title: 'IPC Cancel Test',
+    });
+    const pendingCancelP = client.waitForEvent(
+      'plan_pending',
+      (e) => e.conversationId === convCancel.id,
+    );
+    const cancelledP = client.waitForEvent(
+      'run_cancelled',
+      (e) => e.conversationId === convCancel.id,
+    );
+
+    await client.call('conversations.send', {
+      conversationId: convCancel.id,
+      content: 'cancel-test',
+    });
+    const pendingCancel = await pendingCancelP;
+    await client.call('conversations.cancel', { conversationId: convCancel.id });
+    await cancelledP;
+
+    const allPlans = await client.call<PlanCheckPayload[]>('plans.list', {
+      conversationId: convCancel.id,
+    });
+    assert.equal(allPlans[0]?.planId, pendingCancel.plan.planId);
+    assert.equal(allPlans[0]?.status, 'interrupted');
+  });
+
+  it('recovers persisted history and marks running plans without exit receipt as interrupted after daemon restart (Review Focus #3)', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({ defaultProvider: 'faux', defaultModel: 'faux-model' });
+    const auth = createAuthManager({ paths, config, env: {} });
+    const memory = createMemoryStore(paths.memoryPath);
+
+    const models = buildFauxModels('faux', (ctx) => {
+      const toolResults = ctx.messages.filter((m) => m.role === 'toolResult');
+      const prompt = lastUserText(ctx);
+
+      if (prompt.includes('history turn')) {
+        return fauxAssistantMessage('Persisted history reply.');
+      }
+      if (toolResults.length === 0 && prompt.includes('simulate crash')) {
+        return fauxAssistantMessage(
+          fauxToolCall('propose_plan', {
+            summary: 'Crash test plan',
+            requiresRoot: true,
+            steps: [{ kind: 'shell', command: 'echo never-rerun-after-crash' }],
+          }),
+          { stopReason: 'toolUse' },
+        );
+      }
+
+      const resultText = toolResults[0]!.content
+        .filter((c): c is { type: 'text'; text: string } => c.type === 'text')
+        .map((c) => c.text)
+        .join('\n');
+      return fauxAssistantMessage(`Post-restart wake: ${resultText}`);
+    });
+
+    const engine1 = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => models,
+    });
+    enginesToClose.push(engine1);
+    await engine1.start();
+
+    const server1 = createDaemonServer({ paths, engine: engine1, config, auth, memory });
+    serversToStop.push(server1);
+    await server1.start();
+
+    const client1 = await connectRpcClient(paths.socketPath);
+    await client1.call('events.subscribe');
+
+    const convHist = await client1.call<ConversationSummary>('conversations.create', {
+      title: 'History Conv',
+    });
+    const histDoneP = client1.waitForEvent('run_completed', (e) => e.conversationId === convHist.id);
+    await client1.call('conversations.send', {
+      conversationId: convHist.id,
+      content: 'First history turn',
+    });
+    await histDoneP;
+
+    const convCrash = await client1.call<ConversationSummary>('conversations.create', {
+      title: 'Crash Conv',
+    });
+    const crashPendingP = client1.waitForEvent(
+      'plan_pending',
+      (e) => e.conversationId === convCrash.id,
+    );
+    await client1.call('conversations.send', {
+      conversationId: convCrash.id,
+      content: 'Please simulate crash plan',
+    });
+    const crashPending = await crashPendingP;
+
+    // Simulate a running plan whose process vanished before writing an .exit receipt
+    const planStore = new PlanStore(paths.runsDir);
+    await planStore.transition(crashPending.plan.planId, 'pending', {
+      status: 'running',
+      decision: 'proceed',
+      pid: 999_999_95,
+    });
+
+    await client1.close();
+    await server1.stop();
+    await engine1.close();
+
+    // Restart fresh engine2 + server2 on the same dataDir & socketPath
+    const engine2 = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => models,
+    });
+    enginesToClose.push(engine2);
+
+    const crashRecoveredP = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Timed out waiting for restart recovery')), 10_000);
+      const unsub = engine2.subscribe((evt) => {
+        if (evt.type === 'run_completed' && evt.conversationId === convCrash.id) {
+          clearTimeout(timer);
+          unsub();
+          resolve();
+        }
+      });
+    });
+
+    await engine2.start();
+    const server2 = createDaemonServer({ paths, engine: engine2, config, auth, memory });
+    serversToStop.push(server2);
+    await server2.start();
+
+    await crashRecoveredP;
+
+    const client2 = await connectRpcClient(paths.socketPath);
+    const listAfterRestart = await client2.call<ConversationSummary[]>('conversations.list');
+    assert.equal(listAfterRestart.length, 2);
+    assert.ok(listAfterRestart.some((c) => c.id === convHist.id && c.title === 'History Conv'));
+    assert.ok(listAfterRestart.some((c) => c.id === convCrash.id && c.title === 'Crash Conv'));
+
+    const histDetail = await client2.call<{
+      summary: ConversationSummary;
+      messages: ConversationMessage[];
+      pendingPlans: PlanCheckPayload[];
+    }>('conversations.get', { conversationId: convHist.id });
+    assert.equal(histDetail.messages.length, 2);
+    assert.equal(histDetail.messages[0]?.content, 'First history turn');
+    assert.equal(histDetail.messages[1]?.content, 'Persisted history reply.');
+
+    const crashDetail = await client2.call<{
+      summary: ConversationSummary;
+      messages: ConversationMessage[];
+      pendingPlans: PlanCheckPayload[];
+    }>('conversations.get', { conversationId: convCrash.id });
+    assert.equal(crashDetail.pendingPlans.length, 0);
+
+    const crashPlans = await client2.call<PlanCheckPayload[]>('plans.list', {
+      conversationId: convCrash.id,
+    });
+    assert.equal(crashPlans.length, 1);
+    assert.equal(crashPlans[0]?.status, 'interrupted');
+  });
+
+  it('starts tilde-agentd CLI entrypoint and shuts down cleanly on SIGTERM', async () => {
+    const { root, paths } = await makeTestEnv();
+    const mainJsPath = path.resolve(import.meta.dirname, 'main.js');
+
+    const child = spawn(process.execPath, [mainJsPath], {
+      env: {
+        ...process.env,
+        HOME: path.join(root, 'home'),
+        XDG_DATA_HOME: path.join(root, 'data'),
+        XDG_CONFIG_HOME: path.join(root, 'config'),
+        XDG_RUNTIME_DIR: path.join(root, 'runtime'),
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    try {
+      // Wait for socket to appear and accept health
+      const deadline = Date.now() + 10_000;
+      let client: RpcClient | undefined;
+      while (Date.now() < deadline) {
+        if (child.exitCode !== null) {
+          throw new Error(`tilde-agentd exited prematurely with code ${child.exitCode}`);
+        }
+        try {
+          client = await connectRpcClient(paths.socketPath);
+          break;
+        } catch {
+          await new Promise((r) => setTimeout(r, 50));
+        }
+      }
+      assert.ok(client, 'Expected tilde-agentd to bind Unix socket');
+
+      const health = await client.call<{ ok: boolean; pid: number; version: string }>('health');
+      assert.equal(health.ok, true);
+      assert.equal(health.pid, child.pid);
+
+      await client.close();
+      child.kill('SIGTERM');
+
+      const exitCode = await new Promise<number | null>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('Timed out waiting for SIGTERM exit')), 5_000);
+        child.once('exit', (code) => {
+          clearTimeout(timer);
+          resolve(code);
+        });
+      });
+      assert.equal(exitCode, 0);
+      await assert.rejects(() => fs.lstat(paths.socketPath), { code: 'ENOENT' });
+    } finally {
+      if (child.exitCode === null) {
+        child.kill('SIGKILL');
+      }
+    }
+  });
+
+  it('rejects duplicate tilde-agentd CLI process without touching live socket or state, and cleans up filtered subscriptions on disconnect', async () => {
+    const { root, paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({ defaultProvider: 'faux', defaultModel: 'faux-model' });
+    const auth = createAuthManager({ paths, config, env: {} });
+    const memory = createMemoryStore(paths.memoryPath);
+
+    const models = buildFauxModels('faux', (ctx) => {
+      const prompt = lastUserText(ctx);
+      return fauxAssistantMessage(`Reply: ${prompt}`);
+    });
+
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => models,
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    const server = createDaemonServer({ paths, engine, config, auth, memory });
+    serversToStop.push(server);
+    await server.start();
+
+    // Spawning a second tilde-agentd process against the live socket must exit non-zero cleanly
+    const mainJsPath = path.resolve(import.meta.dirname, 'main.js');
+    const duplicateProc = spawn(process.execPath, [mainJsPath], {
+      env: {
+        ...process.env,
+        HOME: path.join(root, 'home'),
+        XDG_DATA_HOME: path.join(root, 'data'),
+        XDG_CONFIG_HOME: path.join(root, 'config'),
+        XDG_RUNTIME_DIR: path.join(root, 'runtime'),
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let dupStderr = '';
+    duplicateProc.stderr.on('data', (chunk: Buffer) => {
+      dupStderr += chunk.toString('utf8');
+    });
+
+    const dupCode = await new Promise<number | null>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Timed out waiting for duplicate exit')), 5_000);
+      duplicateProc.once('exit', (code) => {
+        clearTimeout(timer);
+        resolve(code);
+      });
+    });
+    assert.equal(dupCode, 1);
+    assert.match(dupStderr, /DAEMON_ALREADY_RUNNING/);
+
+    // Original socket and conversation subscription filtering must still work cleanly
+    const clientA = await connectRpcClient(paths.socketPath);
+    const clientB = await connectRpcClient(paths.socketPath);
+    const convA = await clientA.call<ConversationSummary>('conversations.create', { title: 'A' });
+    const convB = await clientB.call<ConversationSummary>('conversations.create', { title: 'B' });
+
+    await clientA.call('events.subscribe', { conversationId: convA.id });
+    await clientB.call('events.subscribe', { conversationId: convB.id });
+
+    const doneA = clientA.waitForEvent('run_completed', (e) => e.conversationId === convA.id);
+    const doneB = clientB.waitForEvent('run_completed', (e) => e.conversationId === convB.id);
+
+    await clientA.call('conversations.send', { conversationId: convA.id, content: 'msg-A' });
+    await clientB.call('conversations.send', { conversationId: convB.id, content: 'msg-B' });
+    await Promise.all([doneA, doneB]);
+
+    assert.ok(
+      clientA.events.every((e) =>
+        e.type === 'conversation_updated' ? e.conversation.id === convA.id : e.conversationId === convA.id,
+      ),
+    );
+    assert.ok(
+      clientB.events.every((e) =>
+        e.type === 'conversation_updated' ? e.conversation.id === convB.id : e.conversationId === convB.id,
+      ),
+    );
+
+    // Abruptly closing clientA must unsubscribe cleanly without affecting clientB
+    await clientA.close();
+    const doneB2 = clientB.waitForEvent(
+      'run_completed',
+      (e) => e.conversationId === convB.id && (e.message?.content ?? '').includes('msg-B2'),
+    );
+    await clientB.call('conversations.send', { conversationId: convB.id, content: 'msg-B2' });
+    await doneB2;
+  });
+});

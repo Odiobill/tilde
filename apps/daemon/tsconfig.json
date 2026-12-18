@@ -1,0 +1,14 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist",
+    "types": ["node"]
+  },
+  "references": [
+    { "path": "../../packages/protocol" },
+    { "path": "../../packages/linux" },
+    { "path": "../../packages/core" }
+  ],
+  "include": ["src/**/*.ts"]
+}

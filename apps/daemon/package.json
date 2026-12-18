@@ -1,0 +1,32 @@
+{
+  "name": "@tilde/daemon",
+  "version": "2.0.0-alpha.1",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "tilde-agentd": "./dist/main.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -b && chmod +x dist/main.js",
+    "typecheck": "tsc -b --emitDeclarationOnly"
+  },
+  "dependencies": {
+    "@tilde/core": "*",
+    "@tilde/linux": "*",
+    "@tilde/protocol": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "^1.10.0"
+  }
+}
