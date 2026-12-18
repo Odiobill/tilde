@@ -28,6 +28,7 @@ export {
 } from './tools.js';
 export {
   ConversationNotFoundError,
+  ElevationAlreadyStartedError,
   createTildeEngine,
   type CreateTildeEngineOptions,
   type TildeEngine,

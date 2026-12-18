@@ -26,6 +26,7 @@ import {
   createAuthManager,
   createConfigStore,
   createTildeEngine,
+  ElevationAlreadyStartedError,
   type TildeEngine,
 } from './index.js';
 
@@ -1456,5 +1457,378 @@ describe('TildeEngine', () => {
 
     assert.equal((await engine2.getConversation(convRunning.id)).summary.status, 'idle');
     assert.equal((await engine2.getConversation(convAwait.id)).summary.status, 'idle');
+  });
+
+  it('skip after an abandoned tty_sudo handoff settles the plan as skipped and resumes the run', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({ defaultProvider: 'faux', defaultModel: 'faux-model' });
+    const auth = createAuthManager({ paths, config, env: {} });
+    const memory = createMemoryStore(paths.memoryPath);
+
+    const observedToolResults: Array<Array<{ toolName: string; text: string }>> = [];
+    const models = buildFauxModels('faux', (ctx) => {
+      const toolResults = ctx.messages.filter((m) => m.role === 'toolResult');
+      if (toolResults.length === 0) {
+        return fauxAssistantMessage(
+          fauxToolCall('propose_plan', {
+            summary: 'Abandoned tty_sudo plan',
+            requiresRoot: true,
+            steps: [{ kind: 'shell', command: 'echo should-not-run' }],
+          }),
+          { stopReason: 'toolUse' },
+        );
+      }
+
+      observedToolResults.push(
+        toolResults.map((tr) => ({
+          toolName: tr.toolName,
+          text: tr.content
+            .filter((c): c is { type: 'text'; text: string } => c.type === 'text')
+            .map((c) => c.text)
+            .join('\n'),
+        })),
+      );
+      return fauxAssistantMessage(`Skipped outcome: ${observedToolResults.at(-1)![0]!.text}`);
+    });
+
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      storage: new MemoryStorage(),
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => models,
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    const events: DaemonEvent[] = [];
+    engine.subscribe((e) => events.push(e));
+
+    const conv = await engine.createConversation({ title: 'Skip Abandoned TTY' });
+    const pPending = waitForEvent(events, engine, (e) => e.conversationId === conv.id, 'plan_pending');
+    const pDone = waitForEvent(events, engine, (e) => e.conversationId === conv.id, 'run_completed');
+    await engine.sendMessage(conv.id, 'Propose abandoned tty_sudo plan');
+    const pendingEvt = await pPending;
+
+    const handoffRes = await engine.decidePlan(pendingEvt.plan.planId, 'proceed', {
+      elevationMode: 'tty_sudo',
+    });
+    assert.equal(handoffRes.status, 'awaiting_elevation');
+
+    const skippedRes = await engine.decidePlan(pendingEvt.plan.planId, 'skip');
+    assert.equal(skippedRes.status, 'skipped');
+    assert.equal(skippedRes.decision, 'skip');
+
+    const doneEvt = await pDone;
+    assert.match(doneEvt.message?.content ?? '', /"status":"skipped"/);
+
+    const skippedUpdates = events.filter(
+      (e) =>
+        e.type === 'plan_updated' &&
+        e.plan.planId === pendingEvt.plan.planId &&
+        e.plan.status === 'skipped',
+    );
+    assert.equal(skippedUpdates.length, 1);
+
+    assert.equal(observedToolResults.length, 1);
+    assert.equal(observedToolResults[0]!.length, 1);
+    assert.match(observedToolResults[0]![0]!.text, /"status":"skipped"/);
+
+    await assert.rejects(
+      () => fs.stat(path.join(paths.runsDir, `${pendingEvt.plan.planId}.exit`)),
+      { code: 'ENOENT' },
+    );
+
+    const planStore = new PlanStore(paths.runsDir);
+    assert.equal((await planStore.get(pendingEvt.plan.planId))?.status, 'skipped');
+    const convAfter = await engine.getConversation(conv.id);
+    assert.equal(convAfter.summary.status, 'idle');
+    assert.equal(convAfter.pendingPlans.length, 0);
+  });
+
+  it('skip is refused once the client reported elevation started', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({ defaultProvider: 'faux', defaultModel: 'faux-model' });
+    const auth = createAuthManager({ paths, config, env: {} });
+    const memory = createMemoryStore(paths.memoryPath);
+
+    const models = buildFauxModels('faux', (ctx) => {
+      const toolResults = ctx.messages.filter((m) => m.role === 'toolResult');
+      if (toolResults.length === 0) {
+        return fauxAssistantMessage(
+          fauxToolCall('propose_plan', {
+            summary: 'Started tty_sudo plan',
+            requiresRoot: true,
+            steps: [{ kind: 'shell', command: 'echo started-tty' }],
+          }),
+          { stopReason: 'toolUse' },
+        );
+      }
+      const text = toolResults[0]!.content
+        .filter((c): c is { type: 'text'; text: string } => c.type === 'text')
+        .map((c) => c.text)
+        .join('\n');
+      return fauxAssistantMessage(`Final: ${text}`);
+    });
+
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      storage: new MemoryStorage(),
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => models,
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    const events: DaemonEvent[] = [];
+    engine.subscribe((e) => events.push(e));
+
+    const conv = await engine.createConversation({ title: 'Refuse Skip After Start' });
+    const pPending = waitForEvent(events, engine, (e) => e.conversationId === conv.id, 'plan_pending');
+    const pHandoff = waitForEvent(events, engine, (e) => e.conversationId === conv.id, 'elevation_handoff');
+    const pDone = waitForEvent(events, engine, (e) => e.conversationId === conv.id, 'run_completed');
+    await engine.sendMessage(conv.id, 'Propose started tty_sudo plan');
+    const pendingEvt = await pPending;
+
+    const handoffRes = await engine.decidePlan(pendingEvt.plan.planId, 'proceed', {
+      elevationMode: 'tty_sudo',
+    });
+    assert.equal(handoffRes.status, 'awaiting_elevation');
+    const handoffEvt = await pHandoff;
+
+    await engine.notifyClientElevationStarted(pendingEvt.plan.planId, process.pid);
+
+    await assert.rejects(
+      () => engine.decidePlan(pendingEvt.plan.planId, 'skip'),
+      (err: unknown) =>
+        err instanceof ElevationAlreadyStartedError && err.code === 'ELEVATION_ALREADY_STARTED',
+    );
+
+    const planStore = new PlanStore(paths.runsDir);
+    assert.equal((await planStore.get(pendingEvt.plan.planId))?.status, 'running');
+
+    // Cleanly settle the elevated plan so the run completes before teardown.
+    await fs.writeFile(handoffEvt.handoff.exitPath, '0\n', { mode: 0o600 });
+    const doneEvt = await pDone;
+    assert.match(doneEvt.message?.content ?? '', /"status":"completed"/);
+  });
+
+  it('refuses skip when exit receipt already exists or elevation started without pid, and handles skip vs notifyClientElevationStarted race safely', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({ defaultProvider: 'faux', defaultModel: 'faux-model' });
+    const auth = createAuthManager({ paths, config, env: {} });
+    const memory = createMemoryStore(paths.memoryPath);
+
+    const models = buildFauxModels('faux', (ctx) => {
+      const toolResults = ctx.messages.filter((m) => m.role === 'toolResult');
+      if (toolResults.length === 0) {
+        return fauxAssistantMessage(
+          fauxToolCall('propose_plan', {
+            summary: `TTY guard edge case ${lastUserText(ctx)}`,
+            requiresRoot: true,
+            steps: [{ kind: 'shell', command: 'echo guard-edge' }],
+          }),
+          { stopReason: 'toolUse' },
+        );
+      }
+      const text = toolResults[0]!.content
+        .filter((c): c is { type: 'text'; text: string } => c.type === 'text')
+        .map((c) => c.text)
+        .join('\n');
+      return fauxAssistantMessage(`Edge result: ${text}`);
+    });
+
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      storage: new MemoryStorage(),
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => models,
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    const events: DaemonEvent[] = [];
+    engine.subscribe((e) => events.push(e));
+    const planStore = new PlanStore(paths.runsDir);
+
+    // 1. Refuse skip if exitPath already exists even before notifyClientElevationStarted
+    const convExit = await engine.createConversation({ title: 'Exit Exists Before Notify' });
+    const pExitPending = waitForEvent(events, engine, (e) => e.conversationId === convExit.id, 'plan_pending');
+    const pExitHandoff = waitForEvent(events, engine, (e) => e.conversationId === convExit.id, 'elevation_handoff');
+    const pExitDone = waitForEvent(events, engine, (e) => e.conversationId === convExit.id, 'run_completed');
+    await engine.sendMessage(convExit.id, 'exit-exists');
+    const exitPending = await pExitPending;
+    await engine.decidePlan(exitPending.plan.planId, 'proceed', { elevationMode: 'tty_sudo' });
+    const exitHandoff = await pExitHandoff;
+    await fs.writeFile(exitHandoff.handoff.exitPath, '0\n', { mode: 0o600 });
+
+    await assert.rejects(
+      () => engine.decidePlan(exitPending.plan.planId, 'skip'),
+      (err: unknown) =>
+        err instanceof Error &&
+        ((err as { code?: string }).code === 'ELEVATION_ALREADY_STARTED' ||
+          (err as { code?: string }).code === 'PLAN_ALREADY_SETTLED'),
+    );
+    await pExitDone;
+    assert.equal((await planStore.get(exitPending.plan.planId))?.status, 'completed');
+
+    // 2. Refuse skip if notifyClientElevationStarted was called without a pid
+    const convNoPid = await engine.createConversation({ title: 'Started Without PID' });
+    const pNoPidPending = waitForEvent(events, engine, (e) => e.conversationId === convNoPid.id, 'plan_pending');
+    const pNoPidHandoff = waitForEvent(events, engine, (e) => e.conversationId === convNoPid.id, 'elevation_handoff');
+    const pNoPidDone = waitForEvent(events, engine, (e) => e.conversationId === convNoPid.id, 'run_completed');
+    await engine.sendMessage(convNoPid.id, 'started-without-pid');
+    const noPidPending = await pNoPidPending;
+    await engine.decidePlan(noPidPending.plan.planId, 'proceed', { elevationMode: 'tty_sudo' });
+    const noPidHandoff = await pNoPidHandoff;
+
+    await engine.notifyClientElevationStarted(noPidPending.plan.planId);
+    await assert.rejects(
+      () => engine.decidePlan(noPidPending.plan.planId, 'skip'),
+      (err: unknown) =>
+        err instanceof ElevationAlreadyStartedError && err.code === 'ELEVATION_ALREADY_STARTED',
+    );
+    assert.equal((await planStore.get(noPidPending.plan.planId))?.status, 'running');
+    await fs.writeFile(noPidHandoff.handoff.exitPath, '0\n', { mode: 0o600 });
+    await pNoPidDone;
+
+    // 3. Concurrent skip vs notifyClientElevationStarted leaves a clean, non-corrupted state
+    const convRace = await engine.createConversation({ title: 'Skip vs Notify Race' });
+    const pRacePending = waitForEvent(events, engine, (e) => e.conversationId === convRace.id, 'plan_pending');
+    const pRaceHandoff = waitForEvent(events, engine, (e) => e.conversationId === convRace.id, 'elevation_handoff');
+    const pRaceDone = waitForEvent(events, engine, (e) => e.conversationId === convRace.id, 'run_completed');
+    await engine.sendMessage(convRace.id, 'skip-vs-notify-race');
+    const racePending = await pRacePending;
+    await engine.decidePlan(racePending.plan.planId, 'proceed', { elevationMode: 'tty_sudo' });
+    const raceHandoff = await pRaceHandoff;
+
+    const [skipOutcome, notifyOutcome] = await Promise.allSettled([
+      engine.decidePlan(racePending.plan.planId, 'skip'),
+      engine.notifyClientElevationStarted(racePending.plan.planId, process.pid),
+    ]);
+    assert.equal(
+      [skipOutcome, notifyOutcome].filter((r) => r.status === 'fulfilled').length,
+      1,
+    );
+    if (skipOutcome.status === 'fulfilled') {
+      assert.equal(skipOutcome.value.status, 'skipped');
+      assert.equal(notifyOutcome.status, 'rejected');
+      assert.ok(notifyOutcome.reason instanceof PlanAlreadySettledError);
+    } else {
+      assert.ok(skipOutcome.reason instanceof ElevationAlreadyStartedError);
+      assert.equal(skipOutcome.reason.code, 'ELEVATION_ALREADY_STARTED');
+      assert.equal((await planStore.get(racePending.plan.planId))?.status, 'running');
+      await fs.writeFile(raceHandoff.handoff.exitPath, '0\n', { mode: 0o600 });
+    }
+    await pRaceDone;
+
+    // 4. Concurrent double-skip on an awaiting_elevation tty_sudo plan rejects the second caller cleanly
+    const convDoubleSkip = await engine.createConversation({ title: 'Double Skip Race' });
+    const pDoublePending = waitForEvent(
+      events,
+      engine,
+      (e) => e.conversationId === convDoubleSkip.id,
+      'plan_pending',
+    );
+    const pDoubleDone = waitForEvent(
+      events,
+      engine,
+      (e) => e.conversationId === convDoubleSkip.id,
+      'run_completed',
+    );
+    await engine.sendMessage(convDoubleSkip.id, 'double-skip-race');
+    const doublePending = await pDoublePending;
+    await engine.decidePlan(doublePending.plan.planId, 'proceed', { elevationMode: 'tty_sudo' });
+
+    const [skipA, skipB] = await Promise.allSettled([
+      engine.decidePlan(doublePending.plan.planId, 'skip'),
+      engine.decidePlan(doublePending.plan.planId, 'skip'),
+    ]);
+    assert.equal([skipA, skipB].filter((r) => r.status === 'fulfilled').length, 1);
+    const rejectedSkip = [skipA, skipB].find(
+      (r): r is PromiseRejectedResult => r.status === 'rejected',
+    );
+    assert.ok(rejectedSkip?.reason instanceof PlanAlreadySettledError);
+    await pDoubleDone;
+  });
+
+  it('allows skipping an abandoned tty_sudo awaiting_elevation plan after daemon restart', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({ defaultProvider: 'faux', defaultModel: 'faux-model' });
+    const auth = createAuthManager({ paths, config, env: {} });
+    const memory = createMemoryStore(paths.memoryPath);
+
+    const models = buildFauxModels('faux', (ctx) => {
+      const toolResults = ctx.messages.filter((m) => m.role === 'toolResult');
+      if (toolResults.length === 0) {
+        return fauxAssistantMessage(
+          fauxToolCall('propose_plan', {
+            summary: 'Restarted abandoned tty_sudo plan',
+            requiresRoot: true,
+            steps: [{ kind: 'shell', command: 'echo should-not-run-after-restart' }],
+          }),
+          { stopReason: 'toolUse' },
+        );
+      }
+      const text = toolResults[0]!.content
+        .filter((c): c is { type: 'text'; text: string } => c.type === 'text')
+        .map((c) => c.text)
+        .join('\n');
+      return fauxAssistantMessage(`Restart skipped: ${text}`);
+    });
+
+    const engine1 = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => models,
+    });
+    enginesToClose.push(engine1);
+    await engine1.start();
+
+    const events1: DaemonEvent[] = [];
+    engine1.subscribe((e) => events1.push(e));
+    const conv = await engine1.createConversation({ title: 'Restart Skip TTY' });
+    const pPending = waitForEvent(events1, engine1, (e) => e.conversationId === conv.id, 'plan_pending');
+    await engine1.sendMessage(conv.id, 'restart-skip-tty');
+    const pendingEvt = await pPending;
+    await engine1.decidePlan(pendingEvt.plan.planId, 'proceed', { elevationMode: 'tty_sudo' });
+    await engine1.close();
+
+    const engine2 = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => models,
+    });
+    enginesToClose.push(engine2);
+
+    const events2: DaemonEvent[] = [];
+    engine2.subscribe((e) => events2.push(e));
+    const pDone = waitForEvent(events2, engine2, (e) => e.conversationId === conv.id, 'run_completed');
+    await engine2.start();
+
+    const skipped = await engine2.decidePlan(pendingEvt.plan.planId, 'skip');
+    assert.equal(skipped.status, 'skipped');
+    assert.equal(skipped.decision, 'skip');
+
+    const doneEvt = await pDone;
+    assert.match(doneEvt.message?.content ?? '', /"status":"skipped"/);
   });
 });

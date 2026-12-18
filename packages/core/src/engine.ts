@@ -1,3 +1,4 @@
+import fs from 'node:fs/promises';
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
 import type {
   AnyModel,
@@ -148,6 +149,41 @@ export class ConversationNotFoundError extends Error {
     super(`CONVERSATION_NOT_FOUND: conversation "${conversationId}" does not exist`);
     this.name = 'ConversationNotFoundError';
   }
+}
+
+export class ElevationAlreadyStartedError extends Error {
+  readonly code = 'ELEVATION_ALREADY_STARTED';
+
+  constructor(planId: string) {
+    super(`ELEVATION_ALREADY_STARTED: plan "${planId}" has already started elevated execution`);
+    this.name = 'ElevationAlreadyStartedError';
+  }
+}
+
+async function fileExists(targetPath: string): Promise<boolean> {
+  try {
+    await fs.lstat(targetPath);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return false;
+    }
+    throw err;
+  }
+}
+
+function throwSkipConflictError(
+  planId: string,
+  latestStatus: PlanCheckPayload['status'] | undefined,
+  settledErr?: PlanAlreadySettledError,
+): never {
+  if (latestStatus === 'skipped' || latestStatus === 'interrupted') {
+    throw (
+      settledErr ??
+      new PlanAlreadySettledError(planId, latestStatus, ['pending', 'awaiting_elevation'])
+    );
+  }
+  throw new ElevationAlreadyStartedError(planId);
 }
 
 function nowIso(): string {
@@ -488,7 +524,7 @@ export async function createTildeEngine(
 
   const planToTaskId = new Map<string, TaskId>();
   const planToCallId = new Map<string, string>();
-  const inflightPlanDecisions = new Set<string>();
+  const inflightPlanDecisions = new Map<string, symbol>();
   const activeElevations = new Map<string, ActiveElevationRun>();
 
   function emit(event: DaemonEvent): void {
@@ -1864,12 +1900,54 @@ export async function createTildeEngine(
       decideOptions?: { elevationMode?: ElevationMode },
     ): Promise<PlanCheckPayload> {
       assertStarted();
-      if (inflightPlanDecisions.has(planId) || activeElevations.has(planId)) {
+      if (inflightPlanDecisions.has(planId)) {
         throw new PlanAlreadySettledError(planId, 'running', ['pending', 'awaiting_elevation']);
       }
-      inflightPlanDecisions.add(planId);
+
+      const active = activeElevations.get(planId);
+      if (active && decision !== 'skip') {
+        throw new PlanAlreadySettledError(planId, 'running', ['pending', 'awaiting_elevation']);
+      }
+
+      const decisionToken = Symbol();
+      inflightPlanDecisions.set(planId, decisionToken);
 
       try {
+        if (active && decision === 'skip') {
+          const current = await planStore.get(planId);
+          if (!current) {
+            throw new PlanNotFoundError(planId);
+          }
+
+          const exitPath = current.exitPath ?? planStore.getExitPath(planId);
+          const hasExitFile = await fileExists(exitPath);
+          const canSkip =
+            current.status === 'awaiting_elevation' &&
+            current.elevationMode === 'tty_sudo' &&
+            current.pid === undefined &&
+            !hasExitFile;
+
+          if (!canSkip) {
+            throwSkipConflictError(planId, current.status);
+          }
+
+          try {
+            await planStore.transition(planId, 'awaiting_elevation', {
+              status: 'skipped',
+              decision: 'skip',
+            });
+          } catch (err) {
+            if (err instanceof PlanAlreadySettledError) {
+              const latest = await planStore.get(planId).catch(() => undefined);
+              throwSkipConflictError(planId, latest?.status, err);
+            }
+            throw err;
+          }
+
+          active.controller.abort(new Error('Plan skipped'));
+          return await active.promise;
+        }
+
         const current = await planStore.get(planId);
         if (!current) {
           throw new PlanNotFoundError(planId);
@@ -1965,6 +2043,9 @@ export async function createTildeEngine(
             });
           },
           onElevationHandoff: (handoff) => {
+            if (inflightPlanDecisions.get(planId) === decisionToken) {
+              inflightPlanDecisions.delete(planId);
+            }
             const handoffAt = nowIso();
             const awaitingPayload: PlanCheckPayload = {
               ...latestBeforeLaunch,
@@ -2025,7 +2106,9 @@ export async function createTildeEngine(
 
         return await execPromise;
       } finally {
-        inflightPlanDecisions.delete(planId);
+        if (inflightPlanDecisions.get(planId) === decisionToken) {
+          inflightPlanDecisions.delete(planId);
+        }
       }
     },
 
