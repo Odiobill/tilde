@@ -80,8 +80,10 @@ export function runCommand(
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
     let settled = false;
+    let timedOut = false;
     let timeoutTimer: NodeJS.Timeout | undefined;
     let killTimer: NodeJS.Timeout | undefined;
+    let drainTimer: NodeJS.Timeout | undefined;
 
     const cleanup = (): void => {
       if (timeoutTimer) {
@@ -92,6 +94,23 @@ export function runCommand(
         clearTimeout(killTimer);
         killTimer = undefined;
       }
+      if (drainTimer) {
+        clearTimeout(drainTimer);
+        drainTimer = undefined;
+      }
+    };
+
+    const finish = (code: number | null): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      resolve({
+        code,
+        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+        stderr: Buffer.concat(stderrChunks).toString('utf8'),
+      });
     };
 
     child.stdout.on('data', (chunk: Buffer) => {
@@ -103,6 +122,7 @@ export function runCommand(
 
     if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
       timeoutTimer = setTimeout(() => {
+        timedOut = true;
         try {
           child.kill('SIGTERM');
         } catch {
@@ -129,17 +149,20 @@ export function runCommand(
       reject(err);
     });
 
-    child.once('close', (code) => {
-      if (settled) {
+    child.once('exit', (code) => {
+      if (!timedOut || settled) {
         return;
       }
-      settled = true;
-      cleanup();
-      resolve({
-        code,
-        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
-        stderr: Buffer.concat(stderrChunks).toString('utf8'),
-      });
+      drainTimer = setTimeout(() => {
+        child.stdout.destroy();
+        child.stderr.destroy();
+        finish(code);
+      }, 20);
+      drainTimer.unref();
+    });
+
+    child.once('close', (code) => {
+      finish(code);
     });
   });
 }
@@ -148,9 +171,10 @@ async function safeRunSystemctl(
   systemctlBin: string,
   args: string[],
   env: NodeJS.ProcessEnv,
+  timeoutMs?: number,
 ): Promise<CommandResult> {
   try {
-    return await runCommand(systemctlBin, ['--user', ...args], { env });
+    return await runCommand(systemctlBin, ['--user', ...args], { env, timeoutMs });
   } catch {
     return { code: null, stdout: '', stderr: '' };
   }
@@ -161,6 +185,7 @@ async function safeRunSystemctl(
  */
 export async function probeSystemdUser(
   env: NodeJS.ProcessEnv = process.env,
+  options?: { timeoutMs?: number },
 ): Promise<SystemdUserProbe> {
   const systemctl = await findExecutable('systemctl', env);
   if (!systemctl) {
@@ -173,10 +198,10 @@ export async function probeSystemdUser(
   }
 
   const [showEnv, catRes, isActiveRes, isEnabledRes] = await Promise.all([
-    safeRunSystemctl(systemctl, ['show-environment'], env),
-    safeRunSystemctl(systemctl, ['cat', SYSTEMD_UNIT], env),
-    safeRunSystemctl(systemctl, ['is-active', SYSTEMD_UNIT], env),
-    safeRunSystemctl(systemctl, ['is-enabled', SYSTEMD_UNIT], env),
+    safeRunSystemctl(systemctl, ['show-environment'], env, options?.timeoutMs),
+    safeRunSystemctl(systemctl, ['cat', SYSTEMD_UNIT], env, options?.timeoutMs),
+    safeRunSystemctl(systemctl, ['is-active', SYSTEMD_UNIT], env, options?.timeoutMs),
+    safeRunSystemctl(systemctl, ['is-enabled', SYSTEMD_UNIT], env, options?.timeoutMs),
   ]);
 
   return {

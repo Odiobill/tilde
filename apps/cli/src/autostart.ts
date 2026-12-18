@@ -20,11 +20,20 @@ export interface DaemonStatus {
 const HEALTH_PROBE_TIMEOUT_MS = 300;
 const DEFAULT_START_TIMEOUT_MS = 8000;
 const DEFAULT_STOP_TIMEOUT_MS = 5000;
+const MAX_SYSTEMD_PROBE_TIMEOUT_MS = 2000;
+const MAX_SYSTEMD_START_TIMEOUT_MS = 3000;
 const POLL_INTERVAL_MS = 100;
 const LOG_TAIL_LINES = 20;
 const MAX_LOG_TAIL_READ_BYTES = 64 * 1024;
 
 const inFlightStarts = new Map<string, Promise<DaemonStatus>>();
+
+class DaemonStartTimeoutError extends DaemonUnavailableError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'DaemonStartTimeoutError';
+  }
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -97,10 +106,11 @@ async function readLogTail(logPath: string, maxLines: number = LOG_TAIL_LINES): 
 async function buildFailureError(
   logPath: string,
   headline: string,
+  isTimeout: boolean = false,
 ): Promise<DaemonUnavailableError> {
   const tail = await readLogTail(logPath, LOG_TAIL_LINES);
   const message = tail.length > 0 ? `${headline}\n${tail}` : headline;
-  return new DaemonUnavailableError(message);
+  return isTimeout ? new DaemonStartTimeoutError(message) : new DaemonUnavailableError(message);
 }
 
 async function buildRunningStatus(
@@ -197,31 +207,42 @@ async function startDaemonOnce(
   const deadline = Date.now() + timeoutMs;
   const logPath = path.join(paths.dataDir, 'agentd.log');
 
-  const alreadyUp = await probeHealth(
-    paths.socketPath,
-    Math.min(HEALTH_PROBE_TIMEOUT_MS, Math.max(50, deadline - Date.now())),
-  );
-  if (alreadyUp) {
-    return await buildRunningStatus(paths, env, alreadyUp);
+  if (Date.now() >= deadline) {
+    throw await buildFailureError(
+      logPath,
+      `Timed out waiting for tilde-agentd to start (${timeoutMs} ms)`,
+      true,
+    );
   }
 
-  const systemd = await probeSystemdUser(env);
+  const probeTimeoutMs = Math.min(
+    MAX_SYSTEMD_PROBE_TIMEOUT_MS,
+    Math.max(100, Math.floor((deadline - Date.now()) * 0.25)),
+  );
+  const systemd = await probeSystemdUser(env, { timeoutMs: probeTimeoutMs });
   let launchedViaSystemd = false;
 
   if (systemd.unitInstalled) {
-    const systemctl = await findExecutable('systemctl', env);
-    if (systemctl) {
-      const startTimeout = Math.max(200, deadline - Date.now());
-      try {
-        const res = await runCommand(systemctl, ['--user', 'start', SYSTEMD_UNIT], {
-          env,
-          timeoutMs: startTimeout,
-        });
-        if (res.code === 0) {
-          launchedViaSystemd = true;
+    const remainingBeforeStart = deadline - Date.now();
+    if (remainingBeforeStart > 0) {
+      const systemctl = await findExecutable('systemctl', env);
+      if (systemctl) {
+        // Cap systemctl start budget so a hung user bus leaves time for detached fallback.
+        const startTimeout = Math.min(
+          MAX_SYSTEMD_START_TIMEOUT_MS,
+          Math.max(100, Math.floor(remainingBeforeStart * 0.4)),
+        );
+        try {
+          const res = await runCommand(systemctl, ['--user', 'start', SYSTEMD_UNIT], {
+            env,
+            timeoutMs: startTimeout,
+          });
+          if (res.code === 0) {
+            launchedViaSystemd = true;
+          }
+        } catch {
+          launchedViaSystemd = false;
         }
-      } catch {
-        launchedViaSystemd = false;
       }
     }
   }
@@ -230,6 +251,13 @@ async function startDaemonOnce(
     | Awaited<ReturnType<typeof spawnDetachedDaemon>>
     | undefined;
   if (!launchedViaSystemd) {
+    if (Date.now() >= deadline) {
+      throw await buildFailureError(
+        logPath,
+        `Timed out waiting for tilde-agentd to start (${timeoutMs} ms)`,
+        true,
+      );
+    }
     spawned = await spawnDetachedDaemon(paths, env);
   }
 
@@ -247,13 +275,14 @@ async function startDaemonOnce(
         const headline = failure.error
           ? `Failed to spawn tilde-agentd: ${failure.error.message}`
           : `tilde-agentd exited before becoming ready (code ${failure.code ?? 'null'}, signal ${failure.signal ?? 'none'})`;
-        throw await buildFailureError(logPath, headline);
+        throw await buildFailureError(logPath, headline, false);
       }
 
       if (Date.now() >= deadline) {
         throw await buildFailureError(
           logPath,
           `Timed out waiting for tilde-agentd to start (${timeoutMs} ms)`,
+          true,
         );
       }
 
@@ -275,6 +304,7 @@ async function waitForInFlightWithDeadline(
     throw await buildFailureError(
       logPath,
       `Timed out waiting for tilde-agentd to start (${timeoutMs} ms)`,
+      true,
     );
   }
 
@@ -284,7 +314,9 @@ async function waitForInFlightWithDeadline(
       inFlight.then(
         (status) => ({ status, retry: false }),
         (err: unknown) => {
-          if (err instanceof DaemonUnavailableError) {
+          // Only retry when the leader failed due to its own shorter timeout;
+          // propagate definitive crashes or spawn errors directly to waiters.
+          if (err instanceof DaemonStartTimeoutError) {
             return { retry: true };
           }
           throw err;
@@ -295,6 +327,7 @@ async function waitForInFlightWithDeadline(
           void buildFailureError(
             logPath,
             `Timed out waiting for tilde-agentd to start (${timeoutMs} ms)`,
+            true,
           ).then(reject, reject);
         }, remaining);
       }),
@@ -343,18 +376,19 @@ export async function ensureDaemon(options: {
       if (outcome.status) {
         return { ...outcome.status, started: false };
       }
+      // Leader timed out; check whether daemon finished booting before re-entering the leader check.
+      const afterTimeoutHealth = await probeHealth(paths.socketPath, HEALTH_PROBE_TIMEOUT_MS);
+      if (afterTimeoutHealth) {
+        return { ...(await buildRunningStatus(paths, env, afterTimeoutHealth)), started: false };
+      }
       continue;
-    }
-
-    const afterWaitHealth = await probeHealth(paths.socketPath, HEALTH_PROBE_TIMEOUT_MS);
-    if (afterWaitHealth) {
-      return { ...(await buildRunningStatus(paths, env, afterWaitHealth)), started: false };
     }
 
     if (Date.now() >= deadline) {
       throw await buildFailureError(
         logPath,
         `Timed out waiting for tilde-agentd to start (${timeoutMs} ms)`,
+        true,
       );
     }
 

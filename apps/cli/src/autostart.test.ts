@@ -220,6 +220,7 @@ describe('daemon autostart', () => {
     ]);
 
     assert.equal(results.length, 3);
+    assert.equal(results.filter((r) => r.started).length, 1);
     const pid = results[0].pid;
     assert.equal(typeof pid, 'number');
     assert.equal(results[1].pid, pid);
@@ -230,6 +231,59 @@ describe('daemon autostart', () => {
     const entry = resolveDaemonEntry(env);
     const livePids = await findDaemonPidsForXdgDataHome(env.XDG_DATA_HOME!, entry);
     assert.deepEqual(livePids, [pid]);
+  });
+
+  it('concurrent ensureDaemon calls propagate fast startup crash without respawn-looping', async () => {
+    const { root, paths, env } = await setupEnv({
+      systemctlScript: '#!/bin/sh\nexit 1\n',
+    });
+    const countFile = path.join(root, 'spawn-count.log');
+    const crashingEntry = path.join(root, 'crash-once.mjs');
+    await fs.writeFile(
+      crashingEntry,
+      [
+        "import fs from 'node:fs';",
+        `fs.appendFileSync(${JSON.stringify(countFile)}, 'spawn\\n');`,
+        'console.error("boom: fatal init");',
+        'process.exit(1);',
+      ].join('\n'),
+      'utf8',
+    );
+    env.TILDE_AGENTD_ENTRY = crashingEntry;
+
+    const startedAt = Date.now();
+    const settled = await Promise.allSettled([
+      ensureDaemon({ paths, env, timeoutMs: 4000 }),
+      ensureDaemon({ paths, env, timeoutMs: 4000 }),
+      ensureDaemon({ paths, env, timeoutMs: 4000 }),
+    ]);
+    const elapsedMs = Date.now() - startedAt;
+
+    assert.ok(elapsedMs < 1500, `Expected fast propagation (<1500 ms), took ${elapsedMs} ms`);
+    for (const outcome of settled) {
+      assert.equal(outcome.status, 'rejected');
+      assert.ok(outcome.reason instanceof DaemonUnavailableError);
+      assert.match(outcome.reason.message, /boom: fatal init/);
+    }
+
+    const spawns = (await fs.readFile(countFile, 'utf8')).trim().split('\n').filter(Boolean);
+    assert.equal(spawns.length, 1);
+  });
+
+  it('concurrent waiter with longer budget succeeds when short-timeout leader expires', async () => {
+    const { paths, env } = await setupEnv({
+      systemctlScript: '#!/bin/sh\nexit 1\n',
+    });
+
+    const [shortOutcome, longOutcome] = await Promise.allSettled([
+      ensureDaemon({ paths, env, timeoutMs: 60 }),
+      ensureDaemon({ paths, env, timeoutMs: 6000 }),
+    ]);
+
+    assert.equal(shortOutcome.status, 'rejected');
+    assert.ok(shortOutcome.reason instanceof DaemonUnavailableError);
+    assert.equal(longOutcome.status, 'fulfilled');
+    assert.equal(longOutcome.value.running, true);
   });
 
   it('uses systemctl --user start when the unit is installed', async () => {
@@ -352,6 +406,59 @@ esac
     assert.equal(started.running, true);
     assert.equal(started.started, true);
     assert.equal(started.manager, 'spawned');
+  });
+
+  it('caps hung systemctl --user start to reserve budget for fallback spawn', async () => {
+    const { paths, env } = await setupEnv({
+      systemctlScript: `#!/bin/sh
+case "$1 $2" in
+  "--user show-environment"|"--user cat")
+    exit 0
+    ;;
+  "--user start")
+    sleep 10
+    exit 1
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+`,
+    });
+
+    const started = await ensureDaemon({ paths, env, timeoutMs: 2500 });
+    assert.equal(started.running, true);
+    assert.equal(started.started, true);
+    assert.equal(started.manager, 'spawned');
+  });
+
+  it('does not spawn an orphan daemon when systemd probe/start exhausts a tiny deadline', async () => {
+    const { paths, env } = await setupEnv({
+      systemctlScript: `#!/bin/sh
+case "$1 $2" in
+  "--user show-environment"|"--user cat")
+    exit 0
+    ;;
+  "--user start")
+    sleep 10
+    exit 1
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+`,
+    });
+
+    await assert.rejects(
+      () => ensureDaemon({ paths, env, timeoutMs: 120 }),
+      DaemonUnavailableError,
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const entry = resolveDaemonEntry(env);
+    const livePids = await findDaemonPidsForXdgDataHome(env.XDG_DATA_HOME!, entry);
+    assert.deepEqual(livePids, []);
   });
 
   it('surfaces only the last 20 lines of agentd.log on timeout', async () => {
