@@ -242,23 +242,47 @@ export function createDaemonServer(options: CreateDaemonServerOptions): DaemonSe
       return;
     }
 
-    const oldServer = netServer;
-    netServer = undefined;
+    // The previously bound socket path is gone, so this server no longer owns an on-disk path.
     ownsSocket = false;
-    if (oldServer) {
-      retireOrphanedServer(oldServer);
-    }
 
     try {
       await ensurePrivateDir(options.paths.socketDir);
       if (!listening || stopping) {
         return;
       }
+
+      // Confirm the socket path is still absent before retiring oldServer:
+      // libuv synchronously unlinks a bound server's pipe path inside server.close(),
+      // so oldServer must be retired while socketPath is still ENOENT (never after
+      // freshServer binds or when another process created socketPath).
+      let stillMissing = false;
+      try {
+        await fs.lstat(options.paths.socketPath);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+          stillMissing = true;
+        }
+      }
+      if (!stillMissing || !listening || stopping) {
+        return;
+      }
+
+      // Keep the event loop ref'd across the brief window between retiring oldServer
+      // and binding freshServer (and across any transient bind retry if bindFreshServer fails).
+      watchdogTimer?.ref();
+
+      const oldServer = netServer;
+      if (oldServer) {
+        netServer = undefined;
+        retireOrphanedServer(oldServer);
+      }
+
       const freshServer = await bindFreshServer();
       netServer = freshServer;
+      watchdogTimer?.unref();
     } catch {
-      // Never crash the daemon from a background watchdog tick;
-      // if the path is still missing, the next tick will retry.
+      // Never crash the daemon from a background watchdog tick; keep either oldServer
+      // or the ref'd watchdogTimer alive so subsequent ticks keep retrying.
     }
   }
 

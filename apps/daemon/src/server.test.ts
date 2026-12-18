@@ -1767,4 +1767,169 @@ describe('DaemonServer & tilde-agentd IPC', () => {
       }
     }
   });
+
+  it('keeps existing server and clients alive when socket heal fails on EACCES, then heals once writable', async () => {
+    const { root, paths } = await makeTestEnv();
+    const runtimeParent = path.dirname(paths.socketDir);
+    const config = createConfigStore(paths);
+    const auth = createAuthManager({ paths, config, env: {} });
+    const memory = createMemoryStore(paths.memoryPath);
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    const server = createDaemonServer({
+      paths,
+      engine,
+      config,
+      auth,
+      memory,
+      watchdogIntervalMs: 50,
+    });
+    serversToStop.push(server);
+    await server.start();
+
+    const clientBefore = await connectRpcClient(paths.socketPath);
+    assert.equal((await clientBefore.call<{ ok: boolean }>('health')).ok, true);
+
+    try {
+      await fs.rm(paths.socketDir, { recursive: true, force: true });
+      await fs.chmod(runtimeParent, 0o500);
+
+      // Let several watchdog ticks run while ensurePrivateDir fails with EACCES.
+      await new Promise((r) => setTimeout(r, 220));
+
+      assert.equal((await clientBefore.call<{ ok: boolean }>('health')).ok, true);
+      await assert.rejects(() => fs.lstat(paths.socketPath), { code: 'ENOENT' });
+
+      await fs.chmod(runtimeParent, 0o700);
+
+      const deadline = Date.now() + 1_000;
+      let clientAfter: RpcClient | undefined;
+      while (Date.now() < deadline) {
+        try {
+          clientAfter = await connectRpcClient(paths.socketPath);
+          break;
+        } catch {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+      }
+      assert.ok(clientAfter, 'Expected watchdog to heal socket once parent directory became writable');
+      assert.equal((await clientAfter.call<{ ok: boolean }>('health')).ok, true);
+      assert.equal((await clientBefore.call<{ ok: boolean }>('health')).ok, true);
+    } finally {
+      await fs.chmod(runtimeParent, 0o700).catch(() => undefined);
+    }
+  });
+
+  it('keeps standalone daemon process ref-d with zero clients while socket heal fails on EACCES, then heals once writable', async () => {
+    const { root, paths } = await makeTestEnv();
+    const runtimeParent = path.dirname(paths.socketDir);
+    const daemonIndexUrl = new URL('./index.js', import.meta.url).href;
+
+    const childScript = `
+      import { createAuthManager, createConfigStore, createTildeEngine } from '@tilde/core';
+      import { createMemoryStore } from '@tilde/linux';
+      import { resolveRuntimePaths } from '@tilde/protocol';
+      import { createDaemonServer } from ${JSON.stringify(daemonIndexUrl)};
+
+      const paths = resolveRuntimePaths(process.env);
+      const config = createConfigStore(paths);
+      const auth = createAuthManager({ paths, config, env: {} });
+      const memory = createMemoryStore(paths.memoryPath);
+      const engine = await createTildeEngine({ paths, config, auth, memory });
+      const server = createDaemonServer({ paths, engine, config, auth, memory, watchdogIntervalMs: 50 });
+
+      const shutdown = async () => {
+        await server.stop().catch(() => undefined);
+        await engine.close().catch(() => undefined);
+        process.exit(0);
+      };
+      process.on('SIGTERM', () => { void shutdown(); });
+
+      await engine.start();
+      await server.start();
+      process.stdout.write('READY\\n');
+    `;
+
+    const child = spawn(process.execPath, ['--input-type=module', '-e', childScript], {
+      env: {
+        ...process.env,
+        HOME: path.join(root, 'home'),
+        XDG_DATA_HOME: path.join(root, 'data'),
+        XDG_CONFIG_HOME: path.join(root, 'config'),
+        XDG_RUNTIME_DIR: path.join(root, 'runtime'),
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        let out = '';
+        let errOut = '';
+        const timer = setTimeout(() => reject(new Error(`Timed out waiting for READY: ${errOut}`)), 5_000);
+        child.stdout.on('data', (chunk: Buffer) => {
+          out += chunk.toString('utf8');
+          if (out.includes('READY')) {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+        child.stderr.on('data', (chunk: Buffer) => {
+          errOut += chunk.toString('utf8');
+        });
+        child.once('exit', (code) => {
+          clearTimeout(timer);
+          reject(new Error(`Child exited early with code ${code}: ${errOut}`));
+        });
+      });
+
+      // Zero clients are connected; removing socketDir and making runtimeParent 0o500
+      // causes ensurePrivateDir to fail on EACCES. The process must stay alive via oldServer.
+      await fs.rm(paths.socketDir, { recursive: true, force: true });
+      await fs.chmod(runtimeParent, 0o500);
+
+      await new Promise((r) => setTimeout(r, 250));
+      assert.equal(child.exitCode, null, 'Daemon process exited prematurely while heal was failing');
+
+      await fs.chmod(runtimeParent, 0o700);
+
+      const deadline = Date.now() + 1_000;
+      let clientAfter: RpcClient | undefined;
+      while (Date.now() < deadline) {
+        try {
+          clientAfter = await connectRpcClient(paths.socketPath);
+          break;
+        } catch {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+      }
+      assert.ok(clientAfter, 'Expected standalone daemon to recreate socket once writable again');
+      const health = await clientAfter.call<{ ok: boolean; pid: number }>('health');
+      assert.equal(health.ok, true);
+      assert.equal(health.pid, child.pid);
+
+      await clientAfter.close();
+      child.kill('SIGTERM');
+      const exitCode = await new Promise<number | null>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('Timed out waiting for SIGTERM exit')), 5_000);
+        child.once('exit', (code) => {
+          clearTimeout(timer);
+          resolve(code);
+        });
+      });
+      assert.equal(exitCode, 0);
+    } finally {
+      await fs.chmod(runtimeParent, 0o700).catch(() => undefined);
+      if (child.exitCode === null) {
+        child.kill('SIGKILL');
+      }
+    }
+  });
 });
