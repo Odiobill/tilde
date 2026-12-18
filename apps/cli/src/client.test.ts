@@ -321,4 +321,35 @@ describe('DaemonClient', () => {
     const health = await slowHealth;
     assert.equal(health.ok, true);
   });
+
+  it('swallows async socket error emitted during connect timeout teardown', async () => {
+    const fakeSocket = new net.Socket();
+    fakeSocket.connect = () => fakeSocket;
+    const origDestroy = fakeSocket.destroy.bind(fakeSocket);
+    let destroyErrorEmitted = false;
+    fakeSocket.destroy = function (err?: Error) {
+      const result = origDestroy(err);
+      if (!destroyErrorEmitted) {
+        destroyErrorEmitted = true;
+        fakeSocket.emit('error', new Error('late async socket error'));
+      }
+      return result;
+    };
+
+    const origCreateConnection = net.createConnection;
+    net.createConnection = (() => fakeSocket) as unknown as typeof net.createConnection;
+    try {
+      await assert.rejects(
+        () => connectDaemon('/tmp/unused-timeout.sock', { timeoutMs: 10 }),
+        (err: unknown) => {
+          assert.ok(err instanceof DaemonUnavailableError);
+          assert.match(err.message, /Timed out connecting/);
+          return true;
+        },
+      );
+      assert.equal(destroyErrorEmitted, true);
+    } finally {
+      net.createConnection = origCreateConnection;
+    }
+  });
 });

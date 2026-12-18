@@ -234,6 +234,7 @@ export function connectDaemon(
       settled = true;
       clearTimeout(timer);
       socket.removeAllListeners();
+      socket.on('error', () => undefined);
       socket.destroy();
       reject(new DaemonUnavailableError(message));
     };

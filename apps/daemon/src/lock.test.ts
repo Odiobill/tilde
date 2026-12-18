@@ -227,4 +227,49 @@ describe('acquireDaemonLock', () => {
     };
     assert.equal(stillThere.pid, process.pid + 1);
   });
+
+  it('times out instead of looping forever when .reap stays stale past deadline', async () => {
+    const paths = await makePaths();
+    const deadPid = await spawnExitedChildPid();
+    await fs.mkdir(paths.dataDir, { recursive: true, mode: 0o700 });
+    const lockPath = path.join(paths.dataDir, 'agentd.lock');
+    const reapPath = `${lockPath}.reap`;
+    const stalePayload = JSON.stringify({ pid: deadPid, starttime: '1' });
+    await fs.writeFile(lockPath, stalePayload, { mode: 0o600 });
+    await fs.writeFile(reapPath, stalePayload, { mode: 0o600 });
+
+    const origLink = fs.link;
+    const origNow = Date.now;
+    const baseNow = origNow();
+    let nowCalls = 0;
+    let reapLinkCalls = 0;
+
+    fs.link = async (existingPath, newPath) => {
+      if (String(newPath) === reapPath) {
+        reapLinkCalls += 1;
+        if (reapLinkCalls > 5) {
+          throw new Error('Exceeded max reap retries without checking deadline');
+        }
+        const err = new Error('EEXIST') as NodeJS.ErrnoException;
+        err.code = 'EEXIST';
+        throw err;
+      }
+      return origLink(existingPath, newPath);
+    };
+    Date.now = () => {
+      nowCalls += 1;
+      return nowCalls === 1 ? baseNow : baseNow + 2000;
+    };
+
+    try {
+      await assert.rejects(
+        () => acquireDaemonLock(paths),
+        new RegExp(`Timed out acquiring daemon lock at ${lockPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`),
+      );
+      assert.equal(reapLinkCalls, 1);
+    } finally {
+      fs.link = origLink;
+      Date.now = origNow;
+    }
+  });
 });

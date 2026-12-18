@@ -58,6 +58,7 @@ class FakeTerminal implements Terminal {
   startCount = 0;
   stopCount = 0;
   drainCount = 0;
+  onDrainInput: (() => Promise<void>) | undefined;
   readonly chunks: string[] = [];
 
   private inputHandler: ((data: string) => void) | undefined;
@@ -82,6 +83,7 @@ class FakeTerminal implements Terminal {
 
   async drainInput(): Promise<void> {
     this.drainCount += 1;
+    await this.onDrainInput?.();
   }
 
   write(data: string): void {
@@ -1255,6 +1257,123 @@ describe('TildeTuiApp', () => {
     await sleep(30);
 
     assert.ok(!h.terminal.plainOutput().includes('OLD_PLAN_SHOULD_NOT_LEAK'));
+
+    h.terminal.type('\x04');
+    assert.equal(await runPromise, ExitCode.Ok);
+  });
+
+  it('aborts sudo handoff if user quits during drainInput', async () => {
+    const plan = makePlan({ planId: 'plan-quit-drain', requiresRoot: true, status: 'pending' });
+    const elevatedPlan: PlanCheckPayload = {
+      ...plan,
+      status: 'awaiting_elevation',
+      elevationMode: 'tty_sudo',
+      scriptPath: '/tmp/runs/plan-quit-drain.sh',
+      logPath: '/tmp/runs/plan-quit-drain.log',
+      exitPath: '/tmp/runs/plan-quit-drain.exit',
+    };
+    let resolveDrain!: () => void;
+    const drainGate = new Promise<void>((resolve) => {
+      resolveDrain = resolve;
+    });
+
+    const h = makeTuiHarness({
+      snapshots: {
+        '1': { summary: makeSummary(), messages: [makeMessage()], pendingPlans: [plan] },
+      },
+      rpcOverride: (method) => (method === 'plans.decide' ? elevatedPlan : FALLTHROUGH),
+    });
+    h.terminal.onDrainInput = () => drainGate;
+
+    const runPromise = h.app.run();
+    await waitFor(() => h.terminal.plainOutput().includes('Restart PipeWire service'));
+
+    h.terminal.type('p');
+    await waitFor(() => h.terminal.drainCount === 1);
+
+    h.terminal.type('\x04');
+    assert.equal(await runPromise, ExitCode.Ok);
+    const stopCountAfterExit = h.terminal.stopCount;
+
+    resolveDrain();
+    await flushTicks(6);
+
+    assert.equal(h.handoffCalls.length, 0);
+    assert.ok(!h.terminal.plainOutput().includes(SUDO_NOTICE));
+    assert.equal(h.terminal.stopCount, stopCountAfterExit);
+    assert.equal(h.terminal.startCount, 1);
+  });
+
+  it('ignores re-entrant r while a sudo handoff is already in drainInput', async () => {
+    const plan = makePlan({ planId: 'plan-reentrant', requiresRoot: true, status: 'pending' });
+    const elevatedPlan: PlanCheckPayload = {
+      ...plan,
+      status: 'awaiting_elevation',
+      elevationMode: 'tty_sudo',
+      scriptPath: '/tmp/runs/plan-reentrant.sh',
+      logPath: '/tmp/runs/plan-reentrant.log',
+      exitPath: '/tmp/runs/plan-reentrant.exit',
+    };
+    let resolveDrain!: () => void;
+    const drainGate = new Promise<void>((resolve) => {
+      resolveDrain = resolve;
+    });
+
+    const h = makeTuiHarness({
+      snapshots: {
+        '1': { summary: makeSummary(), messages: [makeMessage()], pendingPlans: [plan] },
+      },
+      rpcOverride: (method) => (method === 'plans.decide' ? elevatedPlan : FALLTHROUGH),
+    });
+    h.terminal.onDrainInput = () => drainGate;
+
+    const runPromise = h.app.run();
+    await waitFor(() => h.terminal.plainOutput().includes('Restart PipeWire service'));
+
+    h.terminal.type('p');
+    await waitFor(() => h.terminal.drainCount === 1);
+
+    const client = h.clients[0]!;
+    client.emit({
+      type: 'plan_updated',
+      conversationId: '1',
+      plan: {
+        ...elevatedPlan,
+        status: 'completed',
+        updatedAt: '2026-12-18T10:03:00.000Z',
+      },
+      timestamp: '2026-12-18T10:03:00.000Z',
+    });
+    client.emit({
+      type: 'plan_updated',
+      conversationId: '1',
+      plan: {
+        ...elevatedPlan,
+        status: 'awaiting_elevation',
+        elevationMode: 'tty_sudo',
+        scriptPath: '/tmp/runs/plan-reentrant-new.sh',
+        logPath: '/tmp/runs/plan-reentrant-new.log',
+        exitPath: '/tmp/runs/plan-reentrant-new.exit',
+        updatedAt: '2026-12-18T10:04:00.000Z',
+      },
+      timestamp: '2026-12-18T10:04:00.000Z',
+    });
+
+    // PlanView stays focused while handoffInFlight is true; pressing r hits handlePlanRetry.
+    h.terminal.type('r');
+    await flushTicks();
+    h.terminal.clearOutput();
+
+    resolveDrain();
+    await waitFor(() => client.callsFor('plans.notifyElevationStarted').length === 1);
+    await waitFor(() =>
+      h.terminal.plainOutput().includes('Waiting for sudo in another terminal'),
+    );
+
+    assert.equal(h.handoffCalls.length, 1);
+    assert.deepEqual(h.handoffCalls[0], handoffFromPlan(elevatedPlan));
+    assert.equal(h.terminal.drainCount, 1);
+    assert.ok(!h.terminal.plainOutput().includes('Waiting for sudo in this terminal'));
 
     h.terminal.type('\x04');
     assert.equal(await runPromise, ExitCode.Ok);

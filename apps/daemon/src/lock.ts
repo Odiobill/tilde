@@ -318,6 +318,9 @@ export async function acquireDaemonLock(
     const reapStatus = await inspectLockFile(reapPath);
     if (reapStatus.status === 'stale') {
       await unlinkIfExists(reapPath);
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out acquiring daemon lock at ${lockPath}`);
+      }
       continue;
     }
 

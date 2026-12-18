@@ -975,7 +975,7 @@ export class TildeTuiApp {
   private async handlePlanRetry(planId: string): Promise<void> {
     const planView = this.view.getPlanView(planId);
     const plan = this.state?.plans.get(planId) ?? planView?.getPlan();
-    if (!plan || this.exiting) {
+    if (!plan || this.exiting || this.handoffInFlight) {
       return;
     }
 
@@ -1009,6 +1009,9 @@ export class TildeTuiApp {
     let result: HandoffResult;
     try {
       await this.terminal.drainInput(200, 50);
+      if (this.exiting) {
+        return;
+      }
       this.tui.stop();
       this.terminal.write(`${SUDO_NOTICE}\n`);
       result = await this.options.handoff(request);
