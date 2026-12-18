@@ -10,6 +10,7 @@ import {
 import type { MemoryStore } from '@tilde/linux';
 import {
   FrameTooLargeError,
+  type ConnectionEvent,
   type CustomProviderConfig,
   type DaemonEvent,
   type ElevationMode,
@@ -18,6 +19,7 @@ import {
   type JsonRpcResponse,
   type PlanDecision,
   type TildeConfig,
+  type TildeRpcMethod,
 } from '@tilde/protocol';
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -87,10 +89,18 @@ export interface RpcDispatcher {
   attachConnection(conn: RpcClientConnection): RpcConnectionHandler;
 }
 
+interface ConnectionContext {
+  sendEvent(event: ConnectionEvent): void;
+  oauthSessions: Set<string>;
+}
+
 type RpcMethodHandler = (
   params: unknown,
   sensitiveInputs: string[],
+  conn: ConnectionContext,
 ) => Promise<unknown>;
+
+type DispatchedRpcMethod = Exclude<TildeRpcMethod, 'events.subscribe'>;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -375,228 +385,234 @@ function eventMatchesConversation(event: DaemonEvent, conversationId: string): b
  */
 export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
   const version = deps.version ?? DAEMON_VERSION;
+  const disposedConnections = new WeakSet<ConnectionContext>();
+  const oauthSessionSecrets = new Map<string, string[]>();
 
-  const methodHandlers = new Map<string, RpcMethodHandler>([
-    [
-      'health',
-      async (params) => {
-        optionalParamsObject(params, 'health');
-        return { ok: true, pid: process.pid, version };
-      },
-    ],
-    [
-      'profile.get',
-      async (params) => {
-        const obj = optionalParamsObject(params, 'profile.get');
-        const refresh = optionalBoolean(obj, 'refresh', 'profile.get') ?? false;
-        return await deps.engine.getProfile(refresh);
-      },
-    ],
-    [
-      'profile.refresh',
-      async (params) => {
-        optionalParamsObject(params, 'profile.refresh');
-        return await deps.engine.getProfile(true);
-      },
-    ],
-    [
-      'config.get',
-      async (params) => {
-        optionalParamsObject(params, 'config.get');
-        return await deps.config.load();
-      },
-    ],
-    [
-      'config.update',
-      async (params) => {
-        const patch = parseConfigPatch(params);
-        return await deps.config.update(patch);
-      },
-    ],
-    [
-      'auth.detectPi',
-      async (params) => {
-        optionalParamsObject(params, 'auth.detectPi');
-        return await deps.auth.detectPiAuth();
-      },
-    ],
-    [
-      'auth.listProviders',
-      async (params) => {
-        optionalParamsObject(params, 'auth.listProviders');
-        return await deps.auth.listProviders();
-      },
-    ],
-    [
-      'auth.setApiKey',
-      async (params, sensitiveInputs) => {
-        const obj = requiredParamsObject(params, 'auth.setApiKey');
-        const providerId = requireNonEmptyString(obj, 'providerId', 'auth.setApiKey');
-        const apiKey = requireString(obj, 'apiKey', 'auth.setApiKey');
-        if (apiKey.trim().length > 0) {
-          sensitiveInputs.push(apiKey);
-        }
-        await deps.auth.setApiKey(providerId, apiKey);
-        return { ok: true };
-      },
-    ],
-    [
-      'auth.removeCredential',
-      async (params) => {
-        const obj = requiredParamsObject(params, 'auth.removeCredential');
-        const providerId = requireNonEmptyString(obj, 'providerId', 'auth.removeCredential');
-        await deps.auth.removeCredential(providerId);
-        return { ok: true };
-      },
-    ],
-    [
-      'auth.startOAuth',
-      async (params) => {
-        const obj = requiredParamsObject(params, 'auth.startOAuth');
-        const providerId = requireNonEmptyString(obj, 'providerId', 'auth.startOAuth');
-        const session = await deps.auth.startOAuthLogin(providerId);
+  const handlers: Record<DispatchedRpcMethod, RpcMethodHandler> = {
+    health: async (params) => {
+      optionalParamsObject(params, 'health');
+      return { ok: true, pid: process.pid, version };
+    },
+    'profile.get': async (params) => {
+      const obj = optionalParamsObject(params, 'profile.get');
+      const refresh = optionalBoolean(obj, 'refresh', 'profile.get') ?? false;
+      return await deps.engine.getProfile(refresh);
+    },
+    'profile.refresh': async (params) => {
+      optionalParamsObject(params, 'profile.refresh');
+      return await deps.engine.getProfile(true);
+    },
+    'config.get': async (params) => {
+      optionalParamsObject(params, 'config.get');
+      return await deps.config.load();
+    },
+    'config.update': async (params) => {
+      const patch = parseConfigPatch(params);
+      return await deps.config.update(patch);
+    },
+    'auth.detectPi': async (params) => {
+      optionalParamsObject(params, 'auth.detectPi');
+      return await deps.auth.detectPiAuth();
+    },
+    'auth.listProviders': async (params) => {
+      optionalParamsObject(params, 'auth.listProviders');
+      return await deps.auth.listProviders();
+    },
+    'auth.setApiKey': async (params, sensitiveInputs) => {
+      const obj = requiredParamsObject(params, 'auth.setApiKey');
+      const providerId = requireNonEmptyString(obj, 'providerId', 'auth.setApiKey');
+      const apiKey = requireString(obj, 'apiKey', 'auth.setApiKey');
+      if (apiKey.trim().length > 0) {
+        sensitiveInputs.push(apiKey);
+      }
+      await deps.auth.setApiKey(providerId, apiKey);
+      return { ok: true };
+    },
+    'auth.removeCredential': async (params) => {
+      const obj = requiredParamsObject(params, 'auth.removeCredential');
+      const providerId = requireNonEmptyString(obj, 'providerId', 'auth.removeCredential');
+      await deps.auth.removeCredential(providerId);
+      return { ok: true };
+    },
+    'auth.startOAuth': async (params, _sensitiveInputs, conn) => {
+      const obj = requiredParamsObject(params, 'auth.startOAuth');
+      const providerId = requireNonEmptyString(obj, 'providerId', 'auth.startOAuth');
+      const session = await deps.auth.startOAuthLogin(providerId);
+
+      if (disposedConnections.has(conn)) {
         session.completion.catch(() => undefined);
+        deps.auth.cancelOAuthLogin?.(session.sessionId);
         return {
           sessionId: session.sessionId,
           ...(session.authUrl !== undefined ? { authUrl: session.authUrl } : {}),
           ...(session.deviceCode !== undefined ? { deviceCode: session.deviceCode } : {}),
           instructions: session.instructions,
+          acceptsManualCode: Boolean(session.acceptsManualCode),
         };
-      },
-    ],
-    [
-      'auth.probeLocal',
-      async (params) => {
-        const obj = optionalParamsObject(params, 'auth.probeLocal');
-        const endpoints = parseProbeEndpoints(obj.endpoints);
-        const timeoutMs = optionalPositiveFiniteNumber(obj, 'timeoutMs', 'auth.probeLocal');
-        return await probeLocalEndpoints(endpoints, timeoutMs);
-      },
-    ],
-    [
-      'memory.get',
-      async (params) => {
-        optionalParamsObject(params, 'memory.get');
-        const content = await deps.memory.read();
-        return { content };
-      },
-    ],
-    [
-      'memory.set',
-      async (params) => {
-        const obj = requiredParamsObject(params, 'memory.set');
-        const content = requireString(obj, 'content', 'memory.set');
-        await deps.memory.write(content);
-        return { ok: true };
-      },
-    ],
-    [
-      'conversations.list',
-      async (params) => {
-        optionalParamsObject(params, 'conversations.list');
-        return await deps.engine.listConversations();
-      },
-    ],
-    [
-      'conversations.create',
-      async (params) => {
-        const obj = optionalParamsObject(params, 'conversations.create');
-        const title = optionalString(obj, 'title', 'conversations.create');
-        const providerId = optionalNonEmptyString(obj, 'providerId', 'conversations.create');
-        const modelId = optionalNonEmptyString(obj, 'modelId', 'conversations.create');
-        return await deps.engine.createConversation({
-          ...(title !== undefined ? { title } : {}),
-          ...(providerId !== undefined ? { providerId } : {}),
-          ...(modelId !== undefined ? { modelId } : {}),
-        });
-      },
-    ],
-    [
-      'conversations.get',
-      async (params) => {
-        const obj = requiredParamsObject(params, 'conversations.get');
-        const conversationId = requireNonEmptyString(obj, 'conversationId', 'conversations.get');
-        return await deps.engine.getConversation(conversationId);
-      },
-    ],
-    [
-      'conversations.send',
-      async (params) => {
-        const obj = requiredParamsObject(params, 'conversations.send');
-        const conversationId = requireNonEmptyString(obj, 'conversationId', 'conversations.send');
-        const content = requireNonEmptyString(obj, 'content', 'conversations.send');
-        const providerId = optionalNonEmptyString(obj, 'providerId', 'conversations.send');
-        const modelId = optionalNonEmptyString(obj, 'modelId', 'conversations.send');
-        return await deps.engine.sendMessage(conversationId, content, {
-          ...(providerId !== undefined ? { providerId } : {}),
-          ...(modelId !== undefined ? { modelId } : {}),
-        });
-      },
-    ],
-    [
-      'conversations.cancel',
-      async (params) => {
-        const obj = requiredParamsObject(params, 'conversations.cancel');
-        const conversationId = requireNonEmptyString(
-          obj,
-          'conversationId',
-          'conversations.cancel',
+      }
+
+      conn.oauthSessions.add(session.sessionId);
+      oauthSessionSecrets.set(session.sessionId, []);
+
+      void session.completion.then(
+        () => {
+          conn.oauthSessions.delete(session.sessionId);
+          oauthSessionSecrets.delete(session.sessionId);
+          queueMicrotask(() => {
+            conn.sendEvent({
+              type: 'oauth_completed',
+              sessionId: session.sessionId,
+              providerId,
+              timestamp: new Date().toISOString(),
+            });
+          });
+        },
+        (err: unknown) => {
+          conn.oauthSessions.delete(session.sessionId);
+          const secrets = oauthSessionSecrets.get(session.sessionId) ?? [];
+          oauthSessionSecrets.delete(session.sessionId);
+          const rawMessage = err instanceof Error ? err.message : String(err);
+          const safeError = redactSecrets(rawMessage, secrets);
+          queueMicrotask(() => {
+            conn.sendEvent({
+              type: 'oauth_failed',
+              sessionId: session.sessionId,
+              providerId,
+              error: safeError,
+              timestamp: new Date().toISOString(),
+            });
+          });
+        },
+      );
+
+      return {
+        sessionId: session.sessionId,
+        ...(session.authUrl !== undefined ? { authUrl: session.authUrl } : {}),
+        ...(session.deviceCode !== undefined ? { deviceCode: session.deviceCode } : {}),
+        instructions: session.instructions,
+        acceptsManualCode: Boolean(session.acceptsManualCode),
+      };
+    },
+    'auth.submitOAuthCode': async (params, sensitiveInputs) => {
+      const obj = requiredParamsObject(params, 'auth.submitOAuthCode');
+      const sessionId = requireNonEmptyString(obj, 'sessionId', 'auth.submitOAuthCode');
+      const code = requireNonEmptyString(obj, 'code', 'auth.submitOAuthCode');
+      sensitiveInputs.push(code);
+      const sessionSecrets = oauthSessionSecrets.get(sessionId);
+      if (sessionSecrets) {
+        sessionSecrets.push(code);
+      }
+      const accepted = deps.auth.submitOAuthCode(sessionId, code);
+      return { accepted };
+    },
+    'auth.cancelOAuth': async (params, _sensitiveInputs, conn) => {
+      const obj = requiredParamsObject(params, 'auth.cancelOAuth');
+      const sessionId = requireNonEmptyString(obj, 'sessionId', 'auth.cancelOAuth');
+      const cancelled = deps.auth.cancelOAuthLogin(sessionId);
+      if (cancelled) {
+        conn.oauthSessions.delete(sessionId);
+      }
+      return { cancelled };
+    },
+    'auth.probeLocal': async (params) => {
+      const obj = optionalParamsObject(params, 'auth.probeLocal');
+      const endpoints = parseProbeEndpoints(obj.endpoints);
+      const timeoutMs = optionalPositiveFiniteNumber(obj, 'timeoutMs', 'auth.probeLocal');
+      return await probeLocalEndpoints(endpoints, timeoutMs);
+    },
+    'memory.get': async (params) => {
+      optionalParamsObject(params, 'memory.get');
+      const content = await deps.memory.read();
+      return { content };
+    },
+    'memory.set': async (params) => {
+      const obj = requiredParamsObject(params, 'memory.set');
+      const content = requireString(obj, 'content', 'memory.set');
+      await deps.memory.write(content);
+      return { ok: true };
+    },
+    'conversations.list': async (params) => {
+      optionalParamsObject(params, 'conversations.list');
+      return await deps.engine.listConversations();
+    },
+    'conversations.create': async (params) => {
+      const obj = optionalParamsObject(params, 'conversations.create');
+      const title = optionalString(obj, 'title', 'conversations.create');
+      const providerId = optionalNonEmptyString(obj, 'providerId', 'conversations.create');
+      const modelId = optionalNonEmptyString(obj, 'modelId', 'conversations.create');
+      return await deps.engine.createConversation({
+        ...(title !== undefined ? { title } : {}),
+        ...(providerId !== undefined ? { providerId } : {}),
+        ...(modelId !== undefined ? { modelId } : {}),
+      });
+    },
+    'conversations.get': async (params) => {
+      const obj = requiredParamsObject(params, 'conversations.get');
+      const conversationId = requireNonEmptyString(obj, 'conversationId', 'conversations.get');
+      return await deps.engine.getConversation(conversationId);
+    },
+    'conversations.send': async (params) => {
+      const obj = requiredParamsObject(params, 'conversations.send');
+      const conversationId = requireNonEmptyString(obj, 'conversationId', 'conversations.send');
+      const content = requireNonEmptyString(obj, 'content', 'conversations.send');
+      const providerId = optionalNonEmptyString(obj, 'providerId', 'conversations.send');
+      const modelId = optionalNonEmptyString(obj, 'modelId', 'conversations.send');
+      return await deps.engine.sendMessage(conversationId, content, {
+        ...(providerId !== undefined ? { providerId } : {}),
+        ...(modelId !== undefined ? { modelId } : {}),
+      });
+    },
+    'conversations.cancel': async (params) => {
+      const obj = requiredParamsObject(params, 'conversations.cancel');
+      const conversationId = requireNonEmptyString(
+        obj,
+        'conversationId',
+        'conversations.cancel',
+      );
+      await deps.engine.cancelRun(conversationId);
+      return { ok: true };
+    },
+    'plans.decide': async (params) => {
+      const obj = requiredParamsObject(params, 'plans.decide');
+      const planId = requireNonEmptyString(obj, 'planId', 'plans.decide');
+      const decisionRaw = requireNonEmptyString(obj, 'decision', 'plans.decide');
+      if (!ALLOWED_PLAN_DECISIONS.has(decisionRaw as PlanDecision)) {
+        throw new InvalidRpcParamsError('plans.decide "decision" must be "proceed" or "skip"');
+      }
+      const elevationModeRaw = optionalNonEmptyString(obj, 'elevationMode', 'plans.decide');
+      if (
+        elevationModeRaw !== undefined &&
+        !ALLOWED_ELEVATION_MODES.has(elevationModeRaw as ElevationMode)
+      ) {
+        throw new InvalidRpcParamsError(
+          'plans.decide "elevationMode" must be "pkexec", "tty_sudo", or "none"',
         );
-        await deps.engine.cancelRun(conversationId);
-        return { ok: true };
-      },
-    ],
-    [
-      'plans.decide',
-      async (params) => {
-        const obj = requiredParamsObject(params, 'plans.decide');
-        const planId = requireNonEmptyString(obj, 'planId', 'plans.decide');
-        const decisionRaw = requireNonEmptyString(obj, 'decision', 'plans.decide');
-        if (!ALLOWED_PLAN_DECISIONS.has(decisionRaw as PlanDecision)) {
-          throw new InvalidRpcParamsError('plans.decide "decision" must be "proceed" or "skip"');
-        }
-        const elevationModeRaw = optionalNonEmptyString(obj, 'elevationMode', 'plans.decide');
-        if (
-          elevationModeRaw !== undefined &&
-          !ALLOWED_ELEVATION_MODES.has(elevationModeRaw as ElevationMode)
-        ) {
-          throw new InvalidRpcParamsError(
-            'plans.decide "elevationMode" must be "pkexec", "tty_sudo", or "none"',
-          );
-        }
-        return await deps.engine.decidePlan(planId, decisionRaw as PlanDecision, {
-          ...(elevationModeRaw !== undefined
-            ? { elevationMode: elevationModeRaw as ElevationMode }
-            : {}),
-        });
-      },
-    ],
-    [
-      'plans.notifyElevationStarted',
-      async (params) => {
-        const obj = requiredParamsObject(params, 'plans.notifyElevationStarted');
-        const planId = requireNonEmptyString(obj, 'planId', 'plans.notifyElevationStarted');
-        const pid = optionalPositiveInteger(obj, 'pid', 'plans.notifyElevationStarted');
-        await deps.engine.notifyClientElevationStarted(planId, pid);
-        return { ok: true };
-      },
-    ],
-    [
-      'plans.list',
-      async (params) => {
-        const obj = optionalParamsObject(params, 'plans.list');
-        const conversationId = optionalNonEmptyString(obj, 'conversationId', 'plans.list');
-        return await deps.engine.listPlans(conversationId);
-      },
-    ],
-    [
-      'tasks.list',
-      async (params) => {
-        optionalParamsObject(params, 'tasks.list');
-        return await deps.engine.listActiveTasks();
-      },
-    ],
-  ]);
+      }
+      return await deps.engine.decidePlan(planId, decisionRaw as PlanDecision, {
+        ...(elevationModeRaw !== undefined
+          ? { elevationMode: elevationModeRaw as ElevationMode }
+          : {}),
+      });
+    },
+    'plans.notifyElevationStarted': async (params) => {
+      const obj = requiredParamsObject(params, 'plans.notifyElevationStarted');
+      const planId = requireNonEmptyString(obj, 'planId', 'plans.notifyElevationStarted');
+      const pid = optionalPositiveInteger(obj, 'pid', 'plans.notifyElevationStarted');
+      await deps.engine.notifyClientElevationStarted(planId, pid);
+      return { ok: true };
+    },
+    'plans.list': async (params) => {
+      const obj = optionalParamsObject(params, 'plans.list');
+      const conversationId = optionalNonEmptyString(obj, 'conversationId', 'plans.list');
+      return await deps.engine.listPlans(conversationId);
+    },
+    'tasks.list': async (params) => {
+      optionalParamsObject(params, 'tasks.list');
+      return await deps.engine.listActiveTasks();
+    },
+  };
+
+  const methodHandlers = new Map<string, RpcMethodHandler>(Object.entries(handlers));
 
   return {
     attachConnection(conn: RpcClientConnection): RpcConnectionHandler {
@@ -608,6 +624,17 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
           return;
         }
         conn.send(message);
+      };
+
+      const connContext: ConnectionContext = {
+        sendEvent(event: ConnectionEvent): void {
+          sendSafely({
+            jsonrpc: '2.0',
+            method: 'event',
+            params: event,
+          });
+        },
+        oauthSessions: new Set<string>(),
       };
 
       return {
@@ -726,7 +753,7 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
           }
 
           const sensitiveInputs: string[] = [];
-          void handler(req.params, sensitiveInputs).then(
+          void handler(req.params, sensitiveInputs, connContext).then(
             (result) => {
               sendSafely({
                 jsonrpc: '2.0',
@@ -742,8 +769,15 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
 
         dispose(): void {
           disposed = true;
+          disposedConnections.add(connContext);
           unsubscribeEvents?.();
           unsubscribeEvents = undefined;
+          const pendingOAuthIds = Array.from(connContext.oauthSessions);
+          connContext.oauthSessions.clear();
+          for (const sessionId of pendingOAuthIds) {
+            oauthSessionSecrets.delete(sessionId);
+            deps.auth.cancelOAuthLogin?.(sessionId);
+          }
         },
       };
     },

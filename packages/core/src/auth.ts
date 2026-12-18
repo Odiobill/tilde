@@ -19,7 +19,12 @@ import {
 import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy';
 import { openAIResponsesApi } from '@earendil-works/pi-ai/api/openai-responses.lazy';
 import { builtinProviders } from '@earendil-works/pi-ai/providers/all';
-import type { CustomProviderConfig, ProviderAuthStatus, RuntimePaths } from '@tilde/protocol';
+import type {
+  CustomProviderConfig,
+  PiAuthStatus,
+  ProviderAuthStatus,
+  RuntimePaths,
+} from '@tilde/protocol';
 import type { ConfigStore } from './config.js';
 import { isPlainObject, writePrivateFileAtomically } from './private-file.js';
 
@@ -35,18 +40,14 @@ export class InvalidAuthFileError extends Error {
   }
 }
 
-export interface PiAuthDetection {
-  found: boolean;
-  path: string;
-  providers: string[];
-  error?: string;
-}
+export type PiAuthDetection = PiAuthStatus;
 
 export interface OAuthLoginSession {
   sessionId: string;
   authUrl?: string;
   deviceCode?: string;
   instructions: string;
+  acceptsManualCode: boolean;
   completion: Promise<void>;
 }
 
@@ -231,6 +232,7 @@ async function readAuthMapTolerant(authPath: string): Promise<Record<string, unk
 interface ActiveOAuthSession {
   controller: AbortController;
   submitCode?: (code: string) => void;
+  pendingCode?: string;
 }
 
 /**
@@ -552,16 +554,21 @@ export class AuthManager {
             instructions = authPrompt.message;
           }
           markReady();
+          const combinedSignal = authPrompt.signal
+            ? AbortSignal.any([controller.signal, authPrompt.signal])
+            : controller.signal;
+
+          if (combinedSignal.aborted) {
+            return Promise.reject(new Error('Login cancelled'));
+          }
+
+          if (sessionState.pendingCode !== undefined) {
+            const bufferedCode = sessionState.pendingCode;
+            sessionState.pendingCode = undefined;
+            return Promise.resolve(bufferedCode);
+          }
+
           return new Promise<string>((resolve, reject) => {
-            const combinedSignal = authPrompt.signal
-              ? AbortSignal.any([controller.signal, authPrompt.signal])
-              : controller.signal;
-
-            if (combinedSignal.aborted) {
-              reject(new Error('Login cancelled'));
-              return;
-            }
-
             const onAbort = (): void => {
               sessionState.submitCode = undefined;
               reject(new Error('Login cancelled'));
@@ -604,22 +611,31 @@ export class AuthManager {
     loginPromise.catch(() => undefined);
 
     await readyPromise;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    const acceptsManualCode =
+      sessionState.submitCode !== undefined || sessionState.pendingCode !== undefined;
 
     return {
       sessionId,
       ...(authUrl !== undefined ? { authUrl } : {}),
       ...(deviceCode !== undefined ? { deviceCode } : {}),
       instructions: instructions || 'Complete OAuth login to finish authentication.',
+      acceptsManualCode,
       completion: loginPromise,
     };
   }
 
   submitOAuthCode(sessionId: string, code: string): boolean {
     const session = this.activeOAuthSessions.get(sessionId);
-    if (!session?.submitCode) {
+    if (!session) {
       return false;
     }
-    session.submitCode(code);
+    if (session.submitCode) {
+      session.submitCode(code);
+      return true;
+    }
+    session.pendingCode = code;
     return true;
   }
 
@@ -628,6 +644,7 @@ export class AuthManager {
     if (!session) {
       return false;
     }
+    session.pendingCode = undefined;
     session.controller.abort(new Error('Login cancelled'));
     this.activeOAuthSessions.delete(sessionId);
     return true;

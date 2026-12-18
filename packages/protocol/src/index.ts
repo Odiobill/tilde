@@ -11,7 +11,12 @@ export {
   type RuntimePaths,
 } from './paths.js';
 export type {
+  TildeRpcMethod,
+  TildeRpcMethods,
+} from './rpc-methods.js';
+export type {
   ActivityItem,
+  ConnectionEvent,
   ConversationMessage,
   ConversationStatus,
   ConversationSummary,
@@ -28,6 +33,8 @@ export type {
   JsonRpcResponse,
   LocalModelCandidate,
   MachineProfile,
+  OAuthStartResult,
+  PiAuthStatus,
   PlanCheckPayload,
   PlanDecision,
   PlanStatus,
@@ -35,4 +42,5 @@ export type {
   ProviderAuthStatus,
   TaskSummary,
   TildeConfig,
+  TildeEvent,
 } from './types.js';

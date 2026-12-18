@@ -40,6 +40,7 @@ import {
   type RuntimePaths,
   type TaskSummary,
   type TildeConfig,
+  type TildeEvent,
 } from '@tilde/protocol';
 import {
   createDaemonServer,
@@ -78,12 +79,12 @@ const clientsToClose: RpcClient[] = [];
 interface RpcClient {
   call<T = unknown>(method: string, params?: unknown): Promise<T>;
   sendRaw(raw: string): void;
-  events: DaemonEvent[];
-  waitForEvent<T extends DaemonEvent['type']>(
+  events: TildeEvent[];
+  waitForEvent<T extends TildeEvent['type']>(
     type: T,
-    predicate?: (event: Extract<DaemonEvent, { type: T }>) => boolean,
+    predicate?: (event: Extract<TildeEvent, { type: T }>) => boolean,
     timeoutMs?: number,
-  ): Promise<Extract<DaemonEvent, { type: T }>>;
+  ): Promise<Extract<TildeEvent, { type: T }>>;
   waitForRawResponse(predicate: (res: JsonRpcResponse) => boolean, timeoutMs?: number): Promise<JsonRpcResponse>;
   close(): Promise<void>;
 }
@@ -165,8 +166,8 @@ async function connectRpcClient(socketPath: string): Promise<RpcClient> {
     string | number,
     { resolve: (value: unknown) => void; reject: (err: Error) => void }
   >();
-  const events: DaemonEvent[] = [];
-  const eventWaiters = new Set<(event: DaemonEvent) => void>();
+  const events: TildeEvent[] = [];
+  const eventWaiters = new Set<(event: TildeEvent) => void>();
   const rawResponses: JsonRpcResponse[] = [];
   const rawResponseWaiters = new Set<(res: JsonRpcResponse) => void>();
 
@@ -196,7 +197,7 @@ async function connectRpcClient(socketPath: string): Promise<RpcClient> {
         return;
       }
       if (record.method === 'event' && record.params && typeof record.params === 'object') {
-        const note = msg as JsonRpcNotification<DaemonEvent>;
+        const note = msg as JsonRpcNotification<TildeEvent>;
         const evt = note.params!;
         events.push(evt);
         for (const waiter of [...eventWaiters]) {
@@ -241,14 +242,14 @@ async function connectRpcClient(socketPath: string): Promise<RpcClient> {
     sendRaw(raw: string): void {
       socket.write(raw);
     },
-    waitForEvent<T extends DaemonEvent['type']>(
+    waitForEvent<T extends TildeEvent['type']>(
       type: T,
-      predicate: (event: Extract<DaemonEvent, { type: T }>) => boolean = () => true,
+      predicate: (event: Extract<TildeEvent, { type: T }>) => boolean = () => true,
       timeoutMs = 10_000,
-    ): Promise<Extract<DaemonEvent, { type: T }>> {
+    ): Promise<Extract<TildeEvent, { type: T }>> {
       const existing = events.find(
-        (e): e is Extract<DaemonEvent, { type: T }> =>
-          e.type === type && predicate(e as Extract<DaemonEvent, { type: T }>),
+        (e): e is Extract<TildeEvent, { type: T }> =>
+          e.type === type && predicate(e as Extract<TildeEvent, { type: T }>),
       );
       if (existing) {
         return Promise.resolve(existing);
@@ -258,11 +259,11 @@ async function connectRpcClient(socketPath: string): Promise<RpcClient> {
           eventWaiters.delete(onEvent);
           reject(new Error(`Timed out waiting for IPC event "${type}" after ${timeoutMs}ms`));
         }, timeoutMs);
-        const onEvent = (evt: DaemonEvent): void => {
-          if (evt.type === type && predicate(evt as Extract<DaemonEvent, { type: T }>)) {
+        const onEvent = (evt: TildeEvent): void => {
+          if (evt.type === type && predicate(evt as Extract<TildeEvent, { type: T }>)) {
             clearTimeout(timer);
             eventWaiters.delete(onEvent);
-            resolve(evt as Extract<DaemonEvent, { type: T }>);
+            resolve(evt as Extract<TildeEvent, { type: T }>);
           }
         };
         eventWaiters.add(onEvent);
@@ -1221,12 +1222,16 @@ describe('DaemonServer & tilde-agentd IPC', () => {
 
     assert.ok(
       clientA.events.every((e) =>
-        e.type === 'conversation_updated' ? e.conversation.id === convA.id : e.conversationId === convA.id,
+        e.type === 'conversation_updated'
+          ? e.conversation.id === convA.id
+          : 'conversationId' in e && e.conversationId === convA.id,
       ),
     );
     assert.ok(
       clientB.events.every((e) =>
-        e.type === 'conversation_updated' ? e.conversation.id === convB.id : e.conversationId === convB.id,
+        e.type === 'conversation_updated'
+          ? e.conversation.id === convB.id
+          : 'conversationId' in e && e.conversationId === convB.id,
       ),
     );
 
@@ -1238,5 +1243,249 @@ describe('DaemonServer & tilde-agentd IPC', () => {
     );
     await clientB.call('conversations.send', { conversationId: convB.id, content: 'msg-B2' });
     await doneB2;
+  });
+
+  it('supports auth.submitOAuthCode and auth.cancelOAuth with secret redaction', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    const realAuth = createAuthManager({ paths, config, env: {} });
+    const memory = createMemoryStore(paths.memoryPath);
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth: realAuth,
+      memory,
+      profile: SAMPLE_PROFILE,
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    const submitted: Array<{ sessionId: string; code: string }> = [];
+    const cancelled: string[] = [];
+    let throwOnSubmit = false;
+
+    const fakeAuth = {
+      detectPiAuth: () => realAuth.detectPiAuth(),
+      listProviders: () => realAuth.listProviders(),
+      setApiKey: (p: string, k: string) => realAuth.setApiKey(p, k),
+      removeCredential: (p: string) => realAuth.removeCredential(p),
+      startOAuthLogin: async () => ({
+        sessionId: 'oauth-sess-1',
+        authUrl: 'https://example.test/authorize',
+        instructions: 'Enter code',
+        acceptsManualCode: true,
+        completion: Promise.resolve(),
+      }),
+      submitOAuthCode: (sessionId: string, code: string) => {
+        if (throwOnSubmit) {
+          throw new Error(`Upstream rejected code ${code}`);
+        }
+        submitted.push({ sessionId, code });
+        return sessionId === 'oauth-sess-1';
+      },
+      cancelOAuthLogin: (sessionId: string) => {
+        cancelled.push(sessionId);
+        return sessionId === 'oauth-sess-1';
+      },
+    } as unknown as AuthManager;
+
+    const server = createDaemonServer({ paths, engine, config, auth: fakeAuth, memory });
+    serversToStop.push(server);
+    await server.start();
+
+    const client = await connectRpcClient(paths.socketPath);
+
+    const accepted = await client.call<{ accepted: boolean }>('auth.submitOAuthCode', {
+      sessionId: 'oauth-sess-1',
+      code: 'manual-code-42',
+    });
+    assert.deepEqual(accepted, { accepted: true });
+    assert.deepEqual(submitted, [{ sessionId: 'oauth-sess-1', code: 'manual-code-42' }]);
+
+    const rejected = await client.call<{ accepted: boolean }>('auth.submitOAuthCode', {
+      sessionId: 'unknown-sess',
+      code: 'manual-code-42',
+    });
+    assert.deepEqual(rejected, { accepted: false });
+
+    throwOnSubmit = true;
+    await assert.rejects(
+      () =>
+        client.call('auth.submitOAuthCode', {
+          sessionId: 'oauth-sess-1',
+          code: 'sekret-code-123',
+        }),
+      (err: unknown) =>
+        err instanceof RpcError &&
+        err.message.includes('[REDACTED]') &&
+        !err.message.includes('sekret-code-123'),
+    );
+
+    const cancelOk = await client.call<{ cancelled: boolean }>('auth.cancelOAuth', {
+      sessionId: 'oauth-sess-1',
+    });
+    assert.deepEqual(cancelOk, { cancelled: true });
+    assert.deepEqual(cancelled, ['oauth-sess-1']);
+
+    const cancelMissing = await client.call<{ cancelled: boolean }>('auth.cancelOAuth', {
+      sessionId: 'unknown-sess',
+    });
+    assert.deepEqual(cancelMissing, { cancelled: false });
+  });
+
+  it('delivers OAuth completion and redacted failure events only to the starting connection', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    const realAuth = createAuthManager({ paths, config, env: {} });
+    const memory = createMemoryStore(paths.memoryPath);
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth: realAuth,
+      memory,
+      profile: SAMPLE_PROFILE,
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    let callIndex = 0;
+    const fakeAuth = {
+      detectPiAuth: () => realAuth.detectPiAuth(),
+      listProviders: () => realAuth.listProviders(),
+      setApiKey: (p: string, k: string) => realAuth.setApiKey(p, k),
+      removeCredential: (p: string) => realAuth.removeCredential(p),
+      startOAuthLogin: async () => {
+        callIndex += 1;
+        if (callIndex === 1) {
+          return {
+            sessionId: 'sess-ok',
+            authUrl: 'https://example.test/ok',
+            instructions: 'Complete login',
+            acceptsManualCode: false,
+            completion: new Promise<void>((resolve) => setTimeout(resolve, 20)),
+          };
+        }
+        return {
+          sessionId: 'sess-fail',
+          authUrl: 'https://example.test/fail',
+          instructions: 'Complete login',
+          acceptsManualCode: true,
+          completion: new Promise<void>((_, reject) =>
+            setTimeout(() => reject(new Error('Token exchange failed for sekret-code-999')), 30),
+          ),
+        };
+      },
+      submitOAuthCode: () => true,
+      cancelOAuthLogin: () => false,
+    } as unknown as AuthManager;
+
+    const server = createDaemonServer({ paths, engine, config, auth: fakeAuth, memory });
+    serversToStop.push(server);
+    await server.start();
+
+    const clientA = await connectRpcClient(paths.socketPath);
+    const clientB = await connectRpcClient(paths.socketPath);
+    await clientB.call('events.subscribe');
+
+    const startOk = await clientA.call<{ sessionId: string; acceptsManualCode: boolean }>(
+      'auth.startOAuth',
+      { providerId: 'openai-codex' },
+    );
+    assert.equal(startOk.sessionId, 'sess-ok');
+    assert.equal(startOk.acceptsManualCode, false);
+
+    const completedEvt = await clientA.waitForEvent(
+      'oauth_completed',
+      (e) => e.sessionId === 'sess-ok',
+    );
+    assert.equal(completedEvt.type, 'oauth_completed');
+    assert.equal(completedEvt.sessionId, 'sess-ok');
+    assert.equal(completedEvt.providerId, 'openai-codex');
+    assert.equal(typeof completedEvt.timestamp, 'string');
+
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(clientB.events.length, 0);
+
+    const startFail = await clientA.call<{ sessionId: string; acceptsManualCode: boolean }>(
+      'auth.startOAuth',
+      { providerId: 'anthropic' },
+    );
+    assert.equal(startFail.sessionId, 'sess-fail');
+    assert.equal(startFail.acceptsManualCode, true);
+
+    await clientA.call('auth.submitOAuthCode', {
+      sessionId: 'sess-fail',
+      code: 'sekret-code-999',
+    });
+
+    const failedEvt = await clientA.waitForEvent(
+      'oauth_failed',
+      (e) => e.sessionId === 'sess-fail',
+    );
+    assert.equal(failedEvt.type, 'oauth_failed');
+    assert.equal(failedEvt.sessionId, 'sess-fail');
+    assert.equal(failedEvt.providerId, 'anthropic');
+    assert.equal(typeof failedEvt.error, 'string');
+    assert.ok(failedEvt.error.includes('[REDACTED]'));
+    assert.equal(failedEvt.error.includes('sekret-code-999'), false);
+
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(clientB.events.length, 0);
+  });
+
+  it('cancels pending OAuth session when the starting connection closes', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    const realAuth = createAuthManager({ paths, config, env: {} });
+    const memory = createMemoryStore(paths.memoryPath);
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth: realAuth,
+      memory,
+      profile: SAMPLE_PROFILE,
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    const cancelledSessions: string[] = [];
+    const fakeAuth = {
+      detectPiAuth: () => realAuth.detectPiAuth(),
+      listProviders: () => realAuth.listProviders(),
+      setApiKey: (p: string, k: string) => realAuth.setApiKey(p, k),
+      removeCredential: (p: string) => realAuth.removeCredential(p),
+      startOAuthLogin: async () => ({
+        sessionId: 'sess-pending-close',
+        authUrl: 'https://example.test/pending',
+        instructions: 'Pending login',
+        acceptsManualCode: true,
+        completion: new Promise<void>(() => {
+          // Never settles until cancelled
+        }),
+      }),
+      submitOAuthCode: () => true,
+      cancelOAuthLogin: (sessionId: string) => {
+        cancelledSessions.push(sessionId);
+        return true;
+      },
+    } as unknown as AuthManager;
+
+    const server = createDaemonServer({ paths, engine, config, auth: fakeAuth, memory });
+    serversToStop.push(server);
+    await server.start();
+
+    const clientA = await connectRpcClient(paths.socketPath);
+    const started = await clientA.call<{ sessionId: string }>('auth.startOAuth', {
+      providerId: 'anthropic',
+    });
+    assert.equal(started.sessionId, 'sess-pending-close');
+
+    await clientA.close();
+
+    const deadline = Date.now() + 200;
+    while (Date.now() < deadline && !cancelledSessions.includes('sess-pending-close')) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.deepEqual(cancelledSessions, ['sess-pending-close']);
   });
 });

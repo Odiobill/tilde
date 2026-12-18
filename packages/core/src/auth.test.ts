@@ -582,4 +582,164 @@ describe('AuthManager', () => {
     await auth.removeCredential('does-not-exist');
     await assert.rejects(() => auth.createModelsForProvider('does-not-exist'), /Unknown provider/);
   });
+
+  it('submitOAuthCode buffers a code sent before the manual_code prompt exists', async () => {
+    const { paths } = await makeTestPaths();
+    const config = createConfigStore(paths);
+
+    const dummyModel: Model<'openai-completions'> = {
+      id: 'mock-model',
+      name: 'Mock Model',
+      api: 'openai-completions',
+      provider: 'early-code-oauth',
+      baseUrl: 'http://127.0.0.1:9999/v1',
+      reasoning: false,
+      input: ['text'],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 8192,
+      maxTokens: 2048,
+    };
+
+    const earlyProvider = createProvider({
+      id: 'early-code-oauth',
+      name: 'Early Code OAuth',
+      auth: {
+        oauth: {
+          name: 'Early Code OAuth',
+          login: async (interaction) => {
+            interaction.notify({
+              type: 'auth_url',
+              url: 'https://auth.example.test/early',
+              instructions: 'Open browser to sign in.',
+            });
+            await new Promise((r) => setTimeout(r, 30));
+            const code = await interaction.prompt({
+              type: 'manual_code',
+              message: 'Paste code',
+            });
+            return {
+              type: 'oauth',
+              access: `access-${code}`,
+              refresh: 'early-refresh',
+              expires: Date.now() + 3_600_000,
+            };
+          },
+          refresh: async (cred) => cred,
+          toAuth: async (cred) => ({ apiKey: cred.access }),
+        },
+      },
+      models: [dummyModel],
+      api: openAICompletionsApi(),
+    });
+
+    const auth = new AuthManager({
+      paths,
+      config,
+      env: {},
+      providersFactory: () => [earlyProvider],
+    });
+
+    const session = await auth.startOAuthLogin('early-code-oauth');
+    assert.equal(auth.submitOAuthCode(session.sessionId, 'early-1'), true);
+    await session.completion;
+
+    const saved = JSON.parse(await fs.readFile(paths.defaultPiAuthPath, 'utf8')) as Record<
+      string,
+      { type: string; access?: string }
+    >;
+    assert.equal(saved['early-code-oauth']?.access, 'access-early-1');
+  });
+
+  it('startOAuthLogin reports acceptsManualCode', async () => {
+    const { paths } = await makeTestPaths();
+    const config = createConfigStore(paths);
+
+    const dummyModel: Model<'openai-completions'> = {
+      id: 'mock-model',
+      name: 'Mock Model',
+      api: 'openai-completions',
+      provider: 'manual-sync-oauth',
+      baseUrl: 'http://127.0.0.1:9999/v1',
+      reasoning: false,
+      input: ['text'],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 8192,
+      maxTokens: 2048,
+    };
+
+    const manualProvider = createProvider({
+      id: 'manual-sync-oauth',
+      name: 'Manual Sync OAuth',
+      auth: {
+        oauth: {
+          name: 'Manual Sync OAuth',
+          login: async (interaction) => {
+            interaction.notify({
+              type: 'auth_url',
+              url: 'https://auth.example.test/manual-sync',
+              instructions: 'Authorize or paste code.',
+            });
+            const code = await interaction.prompt({
+              type: 'manual_code',
+              message: 'Paste code',
+            });
+            return {
+              type: 'oauth',
+              access: `manual-${code}`,
+              refresh: 'manual-refresh',
+              expires: Date.now() + 3_600_000,
+            };
+          },
+          refresh: async (cred) => cred,
+          toAuth: async (cred) => ({ apiKey: cred.access }),
+        },
+      },
+      models: [dummyModel],
+      api: openAICompletionsApi(),
+    });
+
+    const deviceOnlyProvider = createProvider({
+      id: 'device-only-oauth',
+      name: 'Device Only OAuth',
+      auth: {
+        oauth: {
+          name: 'Device Only OAuth',
+          login: async (interaction) => {
+            interaction.notify({
+              type: 'device_code',
+              userCode: 'DEV-1234',
+              verificationUri: 'https://device.example.test/activate',
+            });
+            await new Promise((r) => setTimeout(r, 15));
+            return {
+              type: 'oauth',
+              access: 'device-only-access',
+              refresh: 'device-only-refresh',
+              expires: Date.now() + 3_600_000,
+            };
+          },
+          refresh: async (cred) => cred,
+          toAuth: async (cred) => ({ apiKey: cred.access }),
+        },
+      },
+      models: [{ ...dummyModel, provider: 'device-only-oauth' }],
+      api: openAICompletionsApi(),
+    });
+
+    const auth = new AuthManager({
+      paths,
+      config,
+      env: {},
+      providersFactory: () => [manualProvider, deviceOnlyProvider],
+    });
+
+    const manualSession = await auth.startOAuthLogin('manual-sync-oauth');
+    assert.equal(manualSession.acceptsManualCode, true);
+    assert.equal(auth.submitOAuthCode(manualSession.sessionId, 'code-sync'), true);
+    await manualSession.completion;
+
+    const deviceSession = await auth.startOAuthLogin('device-only-oauth');
+    assert.equal(deviceSession.acceptsManualCode, false);
+    await deviceSession.completion;
+  });
 });

@@ -33,6 +33,21 @@ export interface MachineProfile {
   collectedAt: string;
 }
 
+export interface PiAuthStatus {
+  found: boolean;
+  path: string;
+  providers: string[];
+  error?: string;
+}
+
+export interface OAuthStartResult {
+  sessionId: string;
+  authUrl?: string;
+  deviceCode?: string;
+  instructions: string;
+  acceptsManualCode: boolean;
+}
+
 export interface ProviderAuthStatus {
   providerId: string;
   name: string;
@@ -245,6 +260,23 @@ export type DaemonEvent =
       conversation: ConversationSummary;
       timestamp: string;
     };
+
+export type ConnectionEvent =
+  | {
+      type: 'oauth_completed';
+      sessionId: string;
+      providerId: string;
+      timestamp: string;
+    }
+  | {
+      type: 'oauth_failed';
+      sessionId: string;
+      providerId: string;
+      error: string;
+      timestamp: string;
+    };
+
+export type TildeEvent = DaemonEvent | ConnectionEvent;
 
 export interface JsonRpcError {
   code: number;
