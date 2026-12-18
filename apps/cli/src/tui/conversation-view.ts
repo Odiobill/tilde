@@ -97,7 +97,6 @@ export class ConversationView extends Container {
   private readonly planViews = new Map<string, PlanCheckView>();
   private readonly streamingMarkdown: Markdown;
   private readonly errorView: StyledNoticeView;
-  private focusablePlan: PlanCheckView | undefined;
   private defaultExpanded = false;
 
   constructor(theme: TuiTheme) {
@@ -144,32 +143,10 @@ export class ConversationView extends Container {
       this.addChild(this.upsertActivityView(activity));
     }
 
-    let newestPending: { plan: PlanCheckPayload; view: PlanCheckView } | undefined;
-    let newestActionableElevation: { plan: PlanCheckPayload; view: PlanCheckView } | undefined;
-
     for (const [planId, plan] of state.plans) {
       activePlanIds.add(planId);
-      const view = this.upsertPlanView(plan);
-      this.addChild(view);
-
-      if (plan.status === 'pending') {
-        if (!newestPending || plan.createdAt >= newestPending.plan.createdAt) {
-          newestPending = { plan, view };
-        }
-      } else if (
-        plan.status === 'awaiting_elevation' &&
-        (plan.elevationMode === 'none' || view.hasNotice())
-      ) {
-        if (
-          !newestActionableElevation ||
-          plan.createdAt >= newestActionableElevation.plan.createdAt
-        ) {
-          newestActionableElevation = { plan, view };
-        }
-      }
+      this.addChild(this.upsertPlanView(plan));
     }
-
-    this.focusablePlan = newestPending?.view ?? newestActionableElevation?.view;
 
     if (state.streamingText.length > 0) {
       this.streamingMarkdown.setText(expandTabs(state.streamingText));
@@ -209,7 +186,29 @@ export class ConversationView extends Container {
   }
 
   getFocusablePlan(): PlanCheckView | undefined {
-    return this.focusablePlan;
+    let newestPending: { plan: PlanCheckPayload; view: PlanCheckView } | undefined;
+    let newestActionableElevation: { plan: PlanCheckPayload; view: PlanCheckView } | undefined;
+
+    for (const view of this.planViews.values()) {
+      const plan = view.getPlan();
+      if (plan.status === 'pending') {
+        if (!newestPending || plan.createdAt >= newestPending.plan.createdAt) {
+          newestPending = { plan, view };
+        }
+      } else if (
+        plan.status === 'awaiting_elevation' &&
+        (plan.elevationMode === 'none' || view.hasNotice())
+      ) {
+        if (
+          !newestActionableElevation ||
+          plan.createdAt >= newestActionableElevation.plan.createdAt
+        ) {
+          newestActionableElevation = { plan, view };
+        }
+      }
+    }
+
+    return newestPending?.view ?? newestActionableElevation?.view;
   }
 
   getPlanView(planId: string): PlanCheckView | undefined {

@@ -584,6 +584,28 @@ describe('ConversationView', () => {
     const pausedFocusable = view.getFocusablePlan();
     assert.ok(pausedFocusable);
     assert.ok(stripLines(pausedFocusable.render(80)).includes('Paused root plan'));
+
+    const sudoState = initConversationState({
+      summary: makeSummary({ status: 'awaiting_elevation' }),
+      messages: [],
+      pendingPlans: [
+        makePlan({
+          planId: 'plan-sudo',
+          summary: 'Sudo plan',
+          status: 'awaiting_elevation',
+          elevationMode: 'tty_sudo',
+        }),
+      ],
+    });
+    view.sync(sudoState);
+    assert.equal(view.getFocusablePlan(), undefined);
+    const sudoView = view.getPlanView('plan-sudo');
+    assert.ok(sudoView);
+    sudoView.setElevationOwner(true);
+    sudoView.setNotice('sudo did not succeed (exit 1).');
+    assert.equal(view.getFocusablePlan(), sudoView);
+    sudoView.setNotice(undefined);
+    assert.equal(view.getFocusablePlan(), undefined);
   });
 });
 
