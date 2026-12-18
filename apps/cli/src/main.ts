@@ -9,6 +9,7 @@ import { runDaemonCommand } from './commands/daemon.js';
 import { runDoctor } from './commands/doctor.js';
 import { runLogs } from './commands/logs.js';
 import { runMemory } from './commands/memory.js';
+import { runSetup } from './commands/setup.js';
 import { runTasks } from './commands/tasks.js';
 import { CLI_VERSION, createCliContext, ExitCode, type CliContext } from './context.js';
 import { runTui } from './tui/app.js';
@@ -41,8 +42,7 @@ async function dispatchCommand(cmd: CliCommand, ctx: CliContext): Promise<number
     case 'attach':
       return await runTui(ctx, cmd);
     case 'setup':
-      ctx.stderr.write(`${ctx.errStyle.accent('tilde:')} ${cmd.kind} is not implemented yet\n`);
-      return ExitCode.Error;
+      return await runSetup(ctx, cmd);
   }
 }
 

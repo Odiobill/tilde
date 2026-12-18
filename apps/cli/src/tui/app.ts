@@ -25,6 +25,7 @@ import type { CliCommand } from '../args.js';
 import { DaemonRpcError, type DaemonClient } from '../client.js';
 import { ExitCode, type CliContext } from '../context.js';
 import { detectThemeName, shouldUseColor } from '../format.js';
+import { runSetup } from '../commands/setup.js';
 import {
   handoffFromPlan,
   runSudoHandoff,
@@ -1265,8 +1266,8 @@ export async function runTui(
         hasTty: true,
       }),
     onNeedsSetup: async () => {
-      ctx.stderr.write('No model is set up yet. Run: tilde setup\n');
-      return false;
+      const code = await runSetup(ctx, { kind: 'setup', apiKeyFromStdin: false });
+      return code === ExitCode.Ok;
     },
   });
 
