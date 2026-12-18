@@ -13,6 +13,7 @@ import {
   checkCommandGuardrails,
   editFilePatch,
   listDirectory,
+  PlanAlreadySettledError,
   PlanStore,
   readFileSlice,
   runUserShell,
@@ -457,16 +458,22 @@ export function createTildeToolsExtension(deps: TildeToolsDeps): Extension {
         return;
       }
       if (current.status === 'pending' || current.status === 'awaiting_elevation') {
-        const updated = await deps.planStore.transition(
-          planId,
-          ['pending', 'awaiting_elevation'],
-          {
-            status: 'interrupted',
-            exitCode: null,
-            error: 'Run was cancelled while awaiting plan execution',
-          },
-        );
-        deps.onPlanCancelled?.(updated);
+        try {
+          const updated = await deps.planStore.transition(
+            planId,
+            ['pending', 'awaiting_elevation'],
+            {
+              status: 'interrupted',
+              exitCode: null,
+              error: 'Run was cancelled while awaiting plan execution',
+            },
+          );
+          deps.onPlanCancelled?.(updated);
+        } catch (err) {
+          if (!(err instanceof PlanAlreadySettledError)) {
+            throw err;
+          }
+        }
       }
     },
   });

@@ -98,6 +98,7 @@ async function probeSingleEndpoint(
     const response = await fetch(modelsUrl, {
       method: 'GET',
       headers: { Accept: 'application/json' },
+      redirect: 'error',
       signal: controller.signal,
     });
 

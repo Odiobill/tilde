@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,6 +9,7 @@ import { ElevationBroker } from './elevation.js';
 import { PlanAlreadySettledError, PlanStore } from './plans.js';
 
 const tempDirs: string[] = [];
+const spawnedPids: number[] = [];
 
 async function makeTempDir(): Promise<string> {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tilde-linux-elevation-'));
@@ -16,6 +18,16 @@ async function makeTempDir(): Promise<string> {
 }
 
 afterEach(async () => {
+  while (spawnedPids.length > 0) {
+    const pid = spawnedPids.pop();
+    if (pid) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // Already exited
+      }
+    }
+  }
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) {
@@ -467,5 +479,128 @@ describe('ElevationBroker', () => {
     assert.equal(settled.status, 'interrupted');
     assert.equal(chunks.join(''), `${expectedLine}tail-part\n`);
     assert.equal(settled.outputTail, `${expectedLine}tail-part\n`);
+  });
+
+  it('detaches tty_sudo and pkexec via detachSignal without mutating status and re-attaches via watchRunningPlan', async () => {
+    const root = await makeTempDir();
+    const runsDir = path.join(root, 'runs');
+    const store = new PlanStore(runsDir);
+    const broker = new ElevationBroker(store, { pollIntervalMs: 25 });
+
+    // 1. Detached tty_sudo preserves running status and watchRunningPlan settles it when .exit arrives
+    const liveChild = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], {
+      stdio: 'ignore',
+    });
+    const livePid = liveChild.pid!;
+    spawnedPids.push(livePid);
+
+    const ttyPlan = await store.create({
+      conversationId: 'conv-detach-tty',
+      summary: 'Detached tty_sudo survival',
+      requiresRoot: true,
+      steps: [{ kind: 'shell', command: 'echo survived' }],
+    });
+
+    const detachController = new AbortController();
+    let capturedHandoff: ElevationHandoff | undefined;
+    const detachedResult = await broker.executePlan(ttyPlan.planId, {
+      mode: 'tty_sudo',
+      detachSignal: detachController.signal,
+      onElevationHandoff: (handoff) => {
+        capturedHandoff = handoff;
+        void (async () => {
+          await broker.notifyClientElevationStarted(ttyPlan.planId, livePid);
+          await fs.writeFile(handoff.logPath, 'before-detach\n', { mode: 0o600 });
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          detachController.abort();
+        })();
+      },
+    });
+
+    assert.ok(capturedHandoff);
+    assert.equal(detachedResult.status, 'running');
+    assert.equal((await store.get(ttyPlan.planId))?.status, 'running');
+
+    // Re-attach using a fresh broker instance (simulating daemon restart)
+    const broker2 = new ElevationBroker(store, { pollIntervalMs: 25 });
+    const watchedChunks: string[] = [];
+    const watchPromise = broker2.watchRunningPlan(ttyPlan.planId, {
+      onOutput: (chunk) => watchedChunks.push(chunk),
+    });
+
+    await fs.appendFile(capturedHandoff.logPath, 'after-reattach\n');
+    await fs.writeFile(capturedHandoff.exitPath, '0\n', { mode: 0o600 });
+
+    const settled = await watchPromise;
+    assert.equal(settled.status, 'completed');
+    assert.equal(settled.exitCode, 0);
+    assert.match(watchedChunks.join(''), /after-reattach/);
+    assert.match(settled.outputTail ?? '', /before-detach\nafter-reattach/);
+
+    // 2. watchRunningPlan marks a plan interrupted if PID exits without .exit
+    const dyingChild = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], {
+      stdio: 'ignore',
+    });
+    const dyingPid = dyingChild.pid!;
+    spawnedPids.push(dyingPid);
+
+    const crashedWatchPlan = await store.create({
+      conversationId: 'conv-watch-die',
+      summary: 'Process dies before .exit',
+      requiresRoot: true,
+      steps: [{ kind: 'shell', command: 'echo crash' }],
+    });
+    await store.transition(crashedWatchPlan.planId, 'pending', {
+      status: 'running',
+      decision: 'proceed',
+      elevationMode: 'tty_sudo',
+      pid: dyingPid,
+      logPath: store.getLogPath(crashedWatchPlan.planId),
+      exitPath: store.getExitPath(crashedWatchPlan.planId),
+    });
+
+    const watchDiePromise = broker2.watchRunningPlan(crashedWatchPlan.planId);
+    setTimeout(() => {
+      try {
+        process.kill(dyingPid, 'SIGKILL');
+      } catch {
+        // Already exited
+      }
+    }, 50);
+
+    const diedResult = await watchDiePromise;
+    assert.equal(diedResult.status, 'interrupted');
+    assert.equal(diedResult.exitCode, null);
+
+    // 3. pkexec detachSignal detaches immediately without killing child or mutating status to interrupted
+    const termIgnoringPkexec = path.join(root, 'ignore-term-pkexec');
+    await fs.writeFile(
+      termIgnoringPkexec,
+      '#!/bin/sh\ntrap "" TERM\nsleep 10\n',
+      { mode: 0o755 },
+    );
+    const pkexecPlan = await store.create({
+      conversationId: 'conv-detach-pkexec',
+      summary: 'Unkillable pkexec detach test',
+      requiresRoot: true,
+      steps: [{ kind: 'shell', command: 'echo unreachable' }],
+    });
+
+    const pkexecDetach = new AbortController();
+    setTimeout(() => pkexecDetach.abort(), 50);
+    const startedAt = Date.now();
+    const detachedPkexec = await broker2.executePlan(pkexecPlan.planId, {
+      mode: 'pkexec',
+      pkexecBin: termIgnoringPkexec,
+      detachSignal: pkexecDetach.signal,
+    });
+    const elapsedMs = Date.now() - startedAt;
+
+    assert.ok(elapsedMs < 2000, `Expected immediate detach, took ${elapsedMs}ms`);
+    assert.equal(detachedPkexec.status, 'running');
+    assert.equal((await store.get(pkexecPlan.planId))?.status, 'running');
+    if (detachedPkexec.pid !== undefined) {
+      spawnedPids.push(detachedPkexec.pid);
+    }
   });
 });

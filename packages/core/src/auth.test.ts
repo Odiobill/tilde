@@ -491,6 +491,43 @@ describe('AuthManager', () => {
     const cancelSession = await auth.startOAuthLogin('device-oauth');
     assert.equal(auth.cancelOAuthLogin(cancelSession.sessionId), true);
     await assert.rejects(() => cancelSession.completion, /Login cancelled/);
+
+    // Verify manual_code-only provider (without prior auth_url/device_code notify) marks ready immediately
+    const manualOnlyProvider = createProvider({
+      id: 'manual-only-oauth',
+      name: 'Manual Only OAuth',
+      auth: {
+        oauth: {
+          name: 'Manual Only OAuth',
+          login: async (interaction) => {
+            const code = await interaction.prompt({
+              type: 'manual_code',
+              message: 'Paste authorization code manually',
+            });
+            return {
+              type: 'oauth',
+              access: `manual-${code}`,
+              refresh: 'manual-refresh',
+              expires: Date.now() + 3_600_000,
+            };
+          },
+          refresh: async (cred) => cred,
+          toAuth: async (cred) => ({ apiKey: cred.access }),
+        },
+      },
+      models: [{ ...dummyModel, provider: 'manual-only-oauth' }],
+      api: openAICompletionsApi(),
+    });
+    const manualAuth = new AuthManager({
+      paths,
+      config,
+      env: {},
+      providersFactory: () => [manualOnlyProvider],
+    });
+    const manualSession = await manualAuth.startOAuthLogin('manual-only-oauth');
+    assert.equal(manualSession.instructions, 'Paste authorization code manually');
+    assert.equal(manualAuth.submitOAuthCode(manualSession.sessionId, 'code-42'), true);
+    await manualSession.completion;
   });
 
   it('listProviders reports env auth without leaking env secrets and supports custom openai-responses providers', async () => {

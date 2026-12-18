@@ -11,6 +11,7 @@ import {
   PlanNotFoundError,
   PlanStore,
   appendTail,
+  isPidAlive,
   renderPlanShellScript,
   writeFileAtomically,
 } from './plans.js';
@@ -25,6 +26,13 @@ export interface ExecutePlanOptions {
   onOutput?: (chunk: string) => void;
   onElevationHandoff?: (handoff: ElevationHandoff) => void;
   signal?: AbortSignal;
+  detachSignal?: AbortSignal;
+}
+
+export interface WatchRunningPlanOptions {
+  onOutput?: (chunk: string) => void;
+  signal?: AbortSignal;
+  detachSignal?: AbortSignal;
 }
 
 export interface ElevationBrokerOptions {
@@ -34,6 +42,15 @@ export interface ElevationBrokerOptions {
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+function isTerminalPlanStatus(status: PlanCheckPayload['status']): boolean {
+  return (
+    status === 'completed' ||
+    status === 'failed' ||
+    status === 'skipped' ||
+    status === 'interrupted'
+  );
 }
 
 /**
@@ -97,6 +114,9 @@ export class ElevationBroker {
       if (!existing) {
         throw new PlanNotFoundError(planId);
       }
+      if (options.detachSignal?.aborted) {
+        return existing;
+      }
 
       if (!existing.requiresRoot) {
         return await this.executeUserPlan(existing, options);
@@ -111,6 +131,47 @@ export class ElevationBroker {
       }
 
       return await this.executeTtySudoPlan(existing, options);
+    } finally {
+      this.activePlanIds.delete(planId);
+    }
+  }
+
+  /**
+   * Attaches to an in-flight `running` or `tty_sudo` `awaiting_elevation` plan
+   * after daemon restart, watching `.log` and `.exit` until completion,
+   * PID exit without receipt, explicit cancellation, or detach.
+   */
+  async watchRunningPlan(
+    planId: string,
+    options: WatchRunningPlanOptions = {},
+  ): Promise<PlanCheckPayload> {
+    if (this.activePlanIds.has(planId)) {
+      throw new PlanAlreadySettledError(planId, 'running', ['running', 'awaiting_elevation']);
+    }
+    this.activePlanIds.add(planId);
+
+    try {
+      const existing = await this.planStore.get(planId);
+      if (!existing) {
+        throw new PlanNotFoundError(planId);
+      }
+      if (existing.status !== 'running' && existing.status !== 'awaiting_elevation') {
+        throw new PlanAlreadySettledError(planId, existing.status, [
+          'running',
+          'awaiting_elevation',
+        ]);
+      }
+      if (options.detachSignal?.aborted) {
+        return existing;
+      }
+
+      const logPath = existing.logPath ?? this.planStore.getLogPath(planId);
+      const exitPath = existing.exitPath ?? this.planStore.getExitPath(planId);
+
+      return await this.watchPlanLogAndExit(existing, logPath, exitPath, {
+        ...options,
+        checkPidDeath: true,
+      });
     } finally {
       this.activePlanIds.delete(planId);
     }
@@ -334,6 +395,11 @@ export class ElevationBroker {
       });
     }
 
+    if (options.detachSignal?.aborted) {
+      await logHandle.close().catch(() => undefined);
+      return (await this.planStore.get(plan.planId)) ?? plan;
+    }
+
     const pkexecBin = options.pkexecBin ?? 'pkexec';
     let outputTail = '';
     let writeQueue: Promise<unknown> = Promise.resolve();
@@ -379,13 +445,13 @@ export class ElevationBroker {
           try {
             child.kill(sig);
           } catch {
-            // Process already exited
+            // Process already exited or EPERM on setuid pkexec
           }
         }
       };
 
       const onAbort = () => {
-        if (terminationStarted) return;
+        if (settled || terminationStarted) return;
         terminationStarted = true;
         sendGroupSignal('SIGTERM');
         escalationTimer = setTimeout(() => {
@@ -394,12 +460,48 @@ export class ElevationBroker {
         escalationTimer.unref();
       };
 
+      const onDetach = () => {
+        void detachChild();
+      };
+
       const cleanup = () => {
-        if (escalationTimer) clearTimeout(escalationTimer);
+        if (escalationTimer) {
+          clearTimeout(escalationTimer);
+          escalationTimer = undefined;
+        }
         options.signal?.removeEventListener('abort', onAbort);
+        options.detachSignal?.removeEventListener('abort', onDetach);
+      };
+
+      const detachChild = async () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        child.removeAllListeners();
+        child.stdout.removeAllListeners();
+        child.stderr.removeAllListeners();
+        child.on('error', () => undefined);
+        child.stdout.on('error', () => undefined);
+        child.stderr.on('error', () => undefined);
+        child.stdout.resume();
+        child.stderr.resume();
+        child.unref();
+        (child.stdout as { unref?: () => void }).unref?.();
+        (child.stderr as { unref?: () => void }).unref?.();
+
+        try {
+          await pidWritePromise;
+          await writeQueue;
+          await logHandle.close().catch(() => undefined);
+          const current = await this.planStore.get(plan.planId);
+          resolve(current ?? plan);
+        } catch (handlerErr) {
+          reject(handlerErr);
+        }
       };
 
       options.signal?.addEventListener('abort', onAbort, { once: true });
+      options.detachSignal?.addEventListener('abort', onDetach, { once: true });
 
       child.stdout.on('data', (chunk: Buffer) => appendChunk(chunk, stdoutDecoder));
       child.stderr.on('data', (chunk: Buffer) => appendChunk(chunk, stderrDecoder));
@@ -446,13 +548,24 @@ export class ElevationBroker {
           await logHandle.close().catch(() => undefined);
 
           if (options.signal?.aborted) {
-            const interrupted = await this.planStore.transition(plan.planId, 'running', {
-              status: 'interrupted',
-              exitCode: exitCode ?? null,
-              outputTail,
-              error: 'Plan execution aborted',
-            });
-            resolve(interrupted);
+            try {
+              const interrupted = await this.planStore.transition(plan.planId, 'running', {
+                status: 'interrupted',
+                exitCode: exitCode ?? null,
+                outputTail,
+                error: 'Plan execution aborted',
+              });
+              resolve(interrupted);
+            } catch (err) {
+              if (err instanceof PlanAlreadySettledError) {
+                const latest = await this.planStore.get(plan.planId);
+                if (latest && isTerminalPlanStatus(latest.status)) {
+                  resolve(latest);
+                  return;
+                }
+              }
+              throw err;
+            }
             return;
           }
 
@@ -489,6 +602,10 @@ export class ElevationBroker {
           }
         }
       });
+
+      if (options.detachSignal?.aborted) {
+        onDetach();
+      }
     });
   }
 
@@ -498,14 +615,18 @@ export class ElevationBroker {
   ): Promise<PlanCheckPayload> {
     const { scriptPath, logPath, exitPath } = this.getPlanArtifactPaths(plan.planId);
 
-    await this.planStore.transition(plan.planId, ['pending', 'awaiting_elevation'], {
-      status: 'awaiting_elevation',
-      decision: 'proceed',
-      elevationMode: 'tty_sudo',
-      scriptPath,
-      logPath,
-      exitPath,
-    });
+    const awaitingPlan = await this.planStore.transition(
+      plan.planId,
+      ['pending', 'awaiting_elevation'],
+      {
+        status: 'awaiting_elevation',
+        decision: 'proceed',
+        elevationMode: 'tty_sudo',
+        scriptPath,
+        logPath,
+        exitPath,
+      },
+    );
 
     try {
       await this.prepareScriptAndLog(plan);
@@ -526,6 +647,26 @@ export class ElevationBroker {
       exitPath,
     };
 
+    return await this.watchPlanLogAndExit(awaitingPlan, logPath, exitPath, {
+      onOutput: options.onOutput,
+      signal: options.signal,
+      detachSignal: options.detachSignal,
+      checkPidDeath: false,
+      beforePoll: () => {
+        options.onElevationHandoff?.(handoff);
+      },
+    });
+  }
+
+  private async watchPlanLogAndExit(
+    plan: PlanCheckPayload,
+    logPath: string,
+    exitPath: string,
+    options: WatchRunningPlanOptions & {
+      checkPidDeath: boolean;
+      beforePoll?: () => void;
+    },
+  ): Promise<PlanCheckPayload> {
     let bytesRead = 0;
     let outputTail = '';
     const logDecoder = new StringDecoder('utf8');
@@ -606,6 +747,10 @@ export class ElevationBroker {
         void onAbort();
       };
 
+      const handleDetach = () => {
+        void onDetach();
+      };
+
       const flushDecoder = () => {
         if (decoderEnded) return;
         decoderEnded = true;
@@ -626,6 +771,34 @@ export class ElevationBroker {
           watcher = undefined;
         }
         options.signal?.removeEventListener('abort', handleAbort);
+        options.detachSignal?.removeEventListener('abort', handleDetach);
+      };
+
+      const transitionInterruptedOrResolveTerminal = async (
+        errorText: string,
+      ): Promise<void> => {
+        try {
+          const interrupted = await this.planStore.transition(
+            plan.planId,
+            ['awaiting_elevation', 'running'],
+            {
+              status: 'interrupted',
+              exitCode: null,
+              outputTail,
+              error: errorText,
+            },
+          );
+          resolve(interrupted);
+        } catch (err) {
+          if (err instanceof PlanAlreadySettledError) {
+            const latest = await this.planStore.get(plan.planId).catch(() => undefined);
+            if (latest && isTerminalPlanStatus(latest.status)) {
+              resolve(latest);
+              return;
+            }
+          }
+          reject(err);
+        }
       };
 
       const finishWithExit = async (exitCode: number) => {
@@ -648,6 +821,13 @@ export class ElevationBroker {
           );
           resolve(settled);
         } catch (err) {
+          if (err instanceof PlanAlreadySettledError) {
+            const latest = await this.planStore.get(plan.planId).catch(() => undefined);
+            if (latest && isTerminalPlanStatus(latest.status)) {
+              resolve(latest);
+              return;
+            }
+          }
           reject(err);
         }
       };
@@ -664,21 +844,18 @@ export class ElevationBroker {
         cleanup();
         await drainLog().catch(() => undefined);
         flushDecoder();
-        try {
-          const interrupted = await this.planStore.transition(
-            plan.planId,
-            ['awaiting_elevation', 'running'],
-            {
-              status: 'interrupted',
-              exitCode: null,
-              outputTail,
-              error: 'Elevation handoff aborted before exit receipt was recorded',
-            },
-          );
-          resolve(interrupted);
-        } catch (err) {
-          reject(err);
-        }
+        await transitionInterruptedOrResolveTerminal(
+          'Elevation handoff aborted before exit receipt was recorded',
+        );
+      };
+
+      const onDetach = async () => {
+        if (finished) return;
+        finished = true;
+        cleanup();
+        await drainQueue.catch(() => undefined);
+        const latest = await this.planStore.get(plan.planId).catch(() => undefined);
+        resolve(latest ?? plan);
       };
 
       const runPoll = async () => {
@@ -699,6 +876,44 @@ export class ElevationBroker {
               await finishWithExit(exitCode);
               return;
             }
+
+            if (options.checkPidDeath) {
+              const latest = await this.planStore.get(plan.planId);
+              if (finished) return;
+              if (!latest) {
+                finished = true;
+                cleanup();
+                reject(new PlanNotFoundError(plan.planId));
+                return;
+              }
+              if (isTerminalPlanStatus(latest.status)) {
+                finished = true;
+                cleanup();
+                resolve(latest);
+                return;
+              }
+              if (latest.status === 'running' && latest.pid !== undefined) {
+                const alive = await isPidAlive(latest.pid);
+                if (finished) return;
+                if (!alive) {
+                  await drainLog();
+                  if (finished) return;
+                  const racedExitCode = await readExitCode();
+                  if (finished) return;
+                  if (racedExitCode !== undefined) {
+                    await finishWithExit(racedExitCode);
+                    return;
+                  }
+                  finished = true;
+                  cleanup();
+                  flushDecoder();
+                  await transitionInterruptedOrResolveTerminal(
+                    'Elevated plan process exited before an exit receipt was recorded',
+                  );
+                  return;
+                }
+              }
+            }
           } while (pollRequested && !finished);
         } catch (err) {
           if (!finished) {
@@ -711,12 +926,18 @@ export class ElevationBroker {
         }
       };
 
+      if (options.detachSignal?.aborted) {
+        void onDetach();
+        return;
+      }
+
       if (options.signal?.aborted) {
         void onAbort();
         return;
       }
 
       options.signal?.addEventListener('abort', handleAbort, { once: true });
+      options.detachSignal?.addEventListener('abort', handleDetach, { once: true });
 
       try {
         watcher = watchFs(this.planStore.runsDir, (_eventType, filename) => {
@@ -740,7 +961,7 @@ export class ElevationBroker {
       }, this.pollIntervalMs);
 
       try {
-        options.onElevationHandoff?.(handoff);
+        options.beforePoll?.();
       } catch (err) {
         finished = true;
         cleanup();
@@ -748,7 +969,9 @@ export class ElevationBroker {
         return;
       }
 
-      void runPoll();
+      if (!finished) {
+        void runPoll();
+      }
     });
   }
 }

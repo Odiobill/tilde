@@ -548,6 +548,10 @@ export class AuthManager {
           return Promise.resolve('');
         }
         if (authPrompt.type === 'manual_code') {
+          if (!instructions && authPrompt.message) {
+            instructions = authPrompt.message;
+          }
+          markReady();
           return new Promise<string>((resolve, reject) => {
             const combinedSignal = authPrompt.signal
               ? AbortSignal.any([controller.signal, authPrompt.signal])

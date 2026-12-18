@@ -214,6 +214,11 @@ function parseCustomProviders(raw: unknown): CustomProviderConfig[] {
       throw new InvalidRpcParamsError(`config.update customProviders[${idx}] must be an object`);
     }
     const id = requireNonEmptyString(item, 'id', 'config.update');
+    if (FORBIDDEN_KEYS.has(id) || id.trim() !== id) {
+      throw new InvalidRpcParamsError(
+        `config.update customProviders[${idx}].id "${id}" is invalid`,
+      );
+    }
     const name = requireNonEmptyString(item, 'name', 'config.update');
     const baseUrl = requireNonEmptyString(item, 'baseUrl', 'config.update');
     const modelsRaw = item.models;

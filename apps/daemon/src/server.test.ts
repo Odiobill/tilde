@@ -436,6 +436,22 @@ describe('DaemonServer & tilde-agentd IPC', () => {
       () => client.call('config.update', { unknownField: 123 }),
       (err: unknown) => err instanceof RpcError && err.code === -32602,
     );
+    for (const forbiddenId of ['__proto__', 'constructor', 'prototype']) {
+      await assert.rejects(
+        () =>
+          client.call('config.update', {
+            customProviders: [
+              {
+                id: forbiddenId,
+                name: 'Forbidden',
+                baseUrl: 'http://127.0.0.1:11434/v1',
+                models: ['m1'],
+              },
+            ],
+          }),
+        (err: unknown) => err instanceof RpcError && err.code === -32602,
+      );
+    }
 
     // Connection remains healthy after errors
     const healthAgain = await client.call<{ ok: boolean; pid: number; version: string }>('health');
@@ -444,6 +460,17 @@ describe('DaemonServer & tilde-agentd IPC', () => {
     await client.close();
     await server.stop();
 
+    await assert.rejects(() => fs.lstat(paths.socketPath), { code: 'ENOENT' });
+
+    // Calling start() while stop() is still in flight awaits stopPromise cleanly
+    await server.start();
+    const stopInFlight = server.stop();
+    await server.start();
+    await stopInFlight;
+    const restartClient = await connectRpcClient(paths.socketPath);
+    assert.equal((await restartClient.call<{ ok: boolean }>('health')).ok, true);
+    await restartClient.close();
+    await server.stop();
     await assert.rejects(() => fs.lstat(paths.socketPath), { code: 'ENOENT' });
   });
 

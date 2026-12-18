@@ -46,6 +46,7 @@ export {
   ElevationBroker,
   type ElevationBrokerOptions,
   type ExecutePlanOptions,
+  type WatchRunningPlanOptions,
 } from './elevation.js';
 export {
   LINUX_CODEMODE_NAMESPACE,

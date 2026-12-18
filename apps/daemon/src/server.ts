@@ -205,8 +205,11 @@ export function createDaemonServer(options: CreateDaemonServerOptions): DaemonSe
         return startPromise;
       }
 
-      stopping = false;
       const run = (async () => {
+        if (stopPromise) {
+          await stopPromise.catch(() => undefined);
+        }
+        stopping = false;
         await assertDaemonSocketAvailable(options.paths);
 
         const server = net.createServer((socket) => {

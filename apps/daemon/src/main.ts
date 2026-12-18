@@ -74,13 +74,14 @@ async function main(): Promise<void> {
     );
   };
 
+  server = createDaemonServer({ paths, engine, config, auth, memory });
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
+
   try {
     await engine.start();
-    server = createDaemonServer({ paths, engine, config, auth, memory });
     await server.start();
 
-    process.on('SIGINT', onSignal);
-    process.on('SIGTERM', onSignal);
     process.stderr.write(`tilde-agentd ${DAEMON_VERSION} listening on ${server.socketPath}\n`);
   } catch (err) {
     await shutdown();

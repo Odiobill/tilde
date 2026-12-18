@@ -6,7 +6,7 @@
 
 ## Architecture
 
-- **Pure-TypeScript Core & Daemon (`tilde-agentd`):** Runs on Node.js `>=22.0.0` with zero custom C++ native addons, backed by `@earendil-works/pi-durable`, `@earendil-works/pi-ai`, `@earendil-works/pi-codemode`, and `@earendil-works/chord` over a user-private local Unix domain socket.
+- **Pure-TypeScript Core & Daemon (`tilde-agentd`):** Runs on Node.js `>=22.19.0` with zero custom C++ native addons, backed by `@earendil-works/pi-durable`, `@earendil-works/pi-ai`, `@earendil-works/pi-codemode`, and `@earendil-works/chord` over a user-private local Unix domain socket.
 - **CLI & Interactive TUI (`tilde`, `tilde tui`):** Headless-friendly terminal client requiring only Node.js 22+ and zero GUI dependencies.
 - **Optional Desktop UI (`tilde-desktop`):** Tauri v2 + Warm Paper & Ink desktop application with global summon, tray, and desktop notifications.
 
@@ -14,7 +14,7 @@ See the [Tilde v2 Design Specification](docs/superpowers/specs/2026-12-18-tilde-
 
 ## Development
 
-Requires **Node.js >= 22.0.0**.
+Requires **Node.js >= 22.19.0**.
 
 ```bash
 npm install

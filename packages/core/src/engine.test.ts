@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -30,6 +31,7 @@ import {
 
 const tempDirs: string[] = [];
 const enginesToClose: TildeEngine[] = [];
+const spawnedPids: number[] = [];
 
 const SAMPLE_PROFILE: MachineProfile = {
   hostname: 'tilde-test-box',
@@ -147,6 +149,16 @@ function systemText(ctx: TranscriptContext): string {
 }
 
 afterEach(async () => {
+  while (spawnedPids.length > 0) {
+    const pid = spawnedPids.pop();
+    if (pid) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // Already exited
+      }
+    }
+  }
   while (enginesToClose.length > 0) {
     const engine = enginesToClose.pop();
     if (engine) {
@@ -897,6 +909,7 @@ describe('TildeEngine', () => {
       elevationMode: 'tty_sudo',
     });
     assert.equal(decideTtyRes.status, 'awaiting_elevation');
+    assert.ok(decideTtyRes.decidedAt, 'expected decidedAt on tty_sudo handoff payload');
     const handoffEvt = await handoffPromise;
     assert.equal(handoffEvt.handoff.planId, ttyEvt.plan.planId);
 
@@ -1241,5 +1254,207 @@ describe('TildeEngine', () => {
     assert.equal(afterTtyCancel.summary.status, 'idle');
     assert.equal(afterTtyCancel.pendingPlans.length, 0);
     assert.equal((await planStore.get(bgCancelPending.plan.planId))?.status, 'interrupted');
+  });
+
+  it('survives daemon engine.close() during tty_sudo awaiting_elevation and running, re-attaches watchRunningPlan on restart, settles on .exit, and still interrupts on cancelRun', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({ defaultProvider: 'faux', defaultModel: 'faux-model' });
+    const auth = createAuthManager({ paths, config, env: {} });
+    const memory = createMemoryStore(paths.memoryPath);
+
+    let factoryCalls = 0;
+    const models = buildFauxModels('faux', (ctx) => {
+      const toolResults = ctx.messages.filter((m) => m.role === 'toolResult');
+      const prompt = lastUserText(ctx);
+      if (toolResults.length === 0) {
+        return fauxAssistantMessage(
+          fauxToolCall('propose_plan', {
+            summary: `Surviving tty_sudo plan for ${prompt}`,
+            requiresRoot: true,
+            steps: [{ kind: 'shell', command: 'echo tty-survived' }],
+          }),
+          { stopReason: 'toolUse' },
+        );
+      }
+      const resultText = toolResults[0]!.content
+        .filter((c): c is { type: 'text'; text: string } => c.type === 'text')
+        .map((c) => c.text)
+        .join('\n');
+      return fauxAssistantMessage(`Completed after restart: ${resultText}`);
+    });
+
+    const engine1 = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => {
+        factoryCalls += 1;
+        return models;
+      },
+    });
+    enginesToClose.push(engine1);
+    await engine1.start();
+
+    const events1: DaemonEvent[] = [];
+    engine1.subscribe((e) => events1.push(e));
+    const planStore = new PlanStore(paths.runsDir);
+
+    // Conv 1: detached while tty_sudo is 'running' with live child PID
+    const convRunning = await engine1.createConversation({ title: 'Survive Running' });
+    const pRunning = waitForEvent(
+      events1,
+      engine1,
+      (e) => e.conversationId === convRunning.id,
+      'plan_pending',
+    );
+    const hRunning = waitForEvent(
+      events1,
+      engine1,
+      (e) => e.conversationId === convRunning.id,
+      'elevation_handoff',
+    );
+    await engine1.sendMessage(convRunning.id, 'run-survive-running');
+    const pendingRunning = await pRunning;
+    await engine1.decidePlan(pendingRunning.plan.planId, 'proceed', {
+      elevationMode: 'tty_sudo',
+    });
+    const handoffRunning = await hRunning;
+
+    const liveChild = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], {
+      stdio: 'ignore',
+    });
+    const livePid = liveChild.pid!;
+    spawnedPids.push(livePid);
+
+    await engine1.notifyClientElevationStarted(pendingRunning.plan.planId, livePid);
+    await fs.writeFile(handoffRunning.handoff.logPath, 'phase-1\n', { mode: 0o600 });
+
+    // Conv 2: detached while tty_sudo is still 'awaiting_elevation'
+    const convAwait = await engine1.createConversation({ title: 'Survive Awaiting' });
+    const pAwait = waitForEvent(
+      events1,
+      engine1,
+      (e) => e.conversationId === convAwait.id,
+      'plan_pending',
+    );
+    const hAwait = waitForEvent(
+      events1,
+      engine1,
+      (e) => e.conversationId === convAwait.id,
+      'elevation_handoff',
+    );
+    await engine1.sendMessage(convAwait.id, 'run-survive-awaiting');
+    const pendingAwait = await pAwait;
+    await engine1.decidePlan(pendingAwait.plan.planId, 'proceed', {
+      elevationMode: 'tty_sudo',
+    });
+    const handoffAwait = await hAwait;
+
+    // Conv 3: explicit cancelRun while tty_sudo is 'running' MUST still mark plan interrupted
+    const convCancelRunning = await engine1.createConversation({ title: 'Cancel Running TTY' });
+    const pCancelRun = waitForEvent(
+      events1,
+      engine1,
+      (e) => e.conversationId === convCancelRunning.id,
+      'plan_pending',
+    );
+    const cancelledRunEvt = waitForEvent(
+      events1,
+      engine1,
+      (e) => e.conversationId === convCancelRunning.id,
+      'run_cancelled',
+    );
+    await engine1.sendMessage(convCancelRunning.id, 'run-cancel-running');
+    const pendingCancelRun = await pCancelRun;
+    await engine1.decidePlan(pendingCancelRun.plan.planId, 'proceed', {
+      elevationMode: 'tty_sudo',
+    });
+    await engine1.notifyClientElevationStarted(pendingCancelRun.plan.planId, livePid);
+    await engine1.cancelRun(convCancelRunning.id);
+    await cancelledRunEvt;
+    assert.equal((await planStore.get(pendingCancelRun.plan.planId))?.status, 'interrupted');
+
+    // Now shutdown engine1 gracefully: Conv 1 ('running') & Conv 2 ('awaiting_elevation') must NOT be interrupted
+    await engine1.close();
+
+    assert.equal((await planStore.get(pendingRunning.plan.planId))?.status, 'running');
+    assert.equal((await planStore.get(pendingAwait.plan.planId))?.status, 'awaiting_elevation');
+
+    // Restart engine2 on the same SQLite + runsDir
+    factoryCalls = 0;
+    const engine2 = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => {
+        factoryCalls += 1;
+        return models;
+      },
+    });
+    enginesToClose.push(engine2);
+
+    const events2: DaemonEvent[] = [];
+    engine2.subscribe((e) => events2.push(e));
+
+    const runningPlanUpdatedP = waitForEvent(
+      events2,
+      engine2,
+      (e) => e.plan.planId === pendingRunning.plan.planId && e.plan.status === 'completed',
+      'plan_updated',
+    );
+    const runningDoneP = waitForEvent(
+      events2,
+      engine2,
+      (e) => e.conversationId === convRunning.id,
+      'run_completed',
+    );
+    const awaitPlanUpdatedP = waitForEvent(
+      events2,
+      engine2,
+      (e) => e.plan.planId === pendingAwait.plan.planId && e.plan.status === 'completed',
+      'plan_updated',
+    );
+    const awaitDoneP = waitForEvent(
+      events2,
+      engine2,
+      (e) => e.conversationId === convAwait.id,
+      'run_completed',
+    );
+
+    await engine2.start();
+    // Pre-warming deduplicated to 1 call despite 3 conversations + defaultProvider sharing 'faux'
+    assert.equal(factoryCalls, 1);
+
+    // Finish the detached scripts after engine2 restarted
+    await fs.appendFile(handoffRunning.handoff.logPath, 'phase-2\n');
+    await fs.writeFile(handoffRunning.handoff.exitPath, '0\n', { mode: 0o600 });
+
+    await engine2.notifyClientElevationStarted(pendingAwait.plan.planId, livePid);
+    await fs.writeFile(handoffAwait.handoff.logPath, 'await-done\n', { mode: 0o600 });
+    await fs.writeFile(handoffAwait.handoff.exitPath, '0\n', { mode: 0o600 });
+
+    const [runningPlanEvt, runningDone, awaitPlanEvt, awaitDone] = await Promise.all([
+      runningPlanUpdatedP,
+      runningDoneP,
+      awaitPlanUpdatedP,
+      awaitDoneP,
+    ]);
+
+    assert.equal(runningPlanEvt.plan.status, 'completed');
+    assert.equal(runningPlanEvt.plan.exitCode, 0);
+    assert.match(runningPlanEvt.plan.outputTail ?? '', /phase-1\nphase-2/);
+    assert.match(runningDone.message?.content ?? '', /Completed after restart:.*completed/);
+
+    assert.equal(awaitPlanEvt.plan.status, 'completed');
+    assert.equal(awaitPlanEvt.plan.exitCode, 0);
+    assert.match(awaitDone.message?.content ?? '', /Completed after restart:.*completed/);
+
+    assert.equal((await engine2.getConversation(convRunning.id)).summary.status, 'idle');
+    assert.equal((await engine2.getConversation(convAwait.id)).summary.status, 'idle');
   });
 });

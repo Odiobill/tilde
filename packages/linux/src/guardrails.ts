@@ -45,6 +45,27 @@ const PARTITION_EDITORS = new Set([
   'cfdisk',
 ]);
 
+const PARTITION_READ_ONLY_ARGS = new Set(['-l', '--list', 'print', '-p']);
+const PARTITION_MUTATING_ARGS = new Set([
+  '-a',
+  '--all',
+  '-Z',
+  '--zap',
+  '--zap-all',
+  '-o',
+  '--clear',
+  '-d',
+  '--delete',
+  'mklabel',
+  'mktable',
+  'mkpart',
+  'rm',
+  'resizepart',
+  '--wipe',
+  '-w',
+]);
+const PARTITION_MUTATING_SHORT_CHARS = /[aZodw]/;
+
 const BLOCK_WIPERS = new Set(['mke2fs', 'mkswap', 'blkdiscard', 'shred']);
 
 function deny(action: string): GuardrailVerdict {
@@ -60,17 +81,20 @@ function splitCommandSegments(command: string): string[] {
   let current = '';
   let quote: "'" | '"' | null = null;
   let escaped = false;
+  let prevWasUnescapedRedirect = false;
 
   for (let i = 0; i < command.length; i++) {
     const ch = command[i];
     if (escaped) {
       current += ch;
       escaped = false;
+      prevWasUnescapedRedirect = false;
       continue;
     }
     if (ch === '\\' && quote !== "'") {
       current += ch;
       escaped = true;
+      prevWasUnescapedRedirect = false;
       continue;
     }
     if (quote !== null) {
@@ -78,27 +102,47 @@ function splitCommandSegments(command: string): string[] {
         quote = null;
       }
       current += ch;
+      prevWasUnescapedRedirect = false;
       continue;
     }
     if (ch === "'" || ch === '"') {
       quote = ch;
       current += ch;
+      prevWasUnescapedRedirect = false;
       continue;
     }
 
     const next = command[i + 1];
-    if ((ch === '&' && next === '&') || (ch === '|' && next === '|')) {
+    if (
+      (ch === '&' && next === '&') ||
+      (ch === '|' && next === '|') ||
+      (ch === '|' && next === '&')
+    ) {
       if (current.trim().length > 0) segments.push(current);
       current = '';
       i += 1;
+      prevWasUnescapedRedirect = false;
       continue;
     }
-    if (ch === ';' || ch === '|' || ch === '&' || ch === '\n' || ch === '(' || ch === ')') {
+    if (ch === '&') {
+      if (prevWasUnescapedRedirect || next === '>') {
+        current += ch;
+        prevWasUnescapedRedirect = false;
+        continue;
+      }
       if (current.trim().length > 0) segments.push(current);
       current = '';
+      prevWasUnescapedRedirect = false;
+      continue;
+    }
+    if (ch === ';' || ch === '|' || ch === '\n' || ch === '(' || ch === ')') {
+      if (current.trim().length > 0) segments.push(current);
+      current = '';
+      prevWasUnescapedRedirect = false;
       continue;
     }
     current += ch;
+    prevWasUnescapedRedirect = ch === '>' || ch === '<';
   }
 
   if (current.trim().length > 0) {
@@ -316,6 +360,34 @@ function checkRmCommand(args: string[], normHome: string): GuardrailVerdict | nu
   return null;
 }
 
+function isPartitionReadOnly(args: string[]): boolean {
+  let sawReadOnly = false;
+  for (const arg of args) {
+    if (arg === '--') {
+      break;
+    }
+    if (
+      PARTITION_MUTATING_ARGS.has(arg) ||
+      arg.startsWith('--wipe=') ||
+      arg.startsWith('--delete=')
+    ) {
+      return false;
+    }
+    if (
+      arg.startsWith('-') &&
+      !arg.startsWith('--') &&
+      arg.length > 1 &&
+      PARTITION_MUTATING_SHORT_CHARS.test(arg.slice(1))
+    ) {
+      return false;
+    }
+    if (PARTITION_READ_ONLY_ARGS.has(arg)) {
+      sawReadOnly = true;
+    }
+  }
+  return sawReadOnly;
+}
+
 function checkBlockDeviceCommand(cmdName: string, args: string[]): GuardrailVerdict | null {
   if (cmdName === 'dd') {
     for (const arg of args) {
@@ -341,10 +413,7 @@ function checkBlockDeviceCommand(cmdName: string, args: string[]): GuardrailVerd
   }
 
   if (PARTITION_EDITORS.has(cmdName)) {
-    const isReadOnly = args.some(
-      (arg) => arg === '-l' || arg === '--list' || arg === 'print' || arg === '-p',
-    );
-    if (!isReadOnly) {
+    if (!isPartitionReadOnly(args)) {
       for (const arg of args) {
         if (!arg.startsWith('-') && isRawBlockDevice(arg)) {
           return deny(

@@ -182,4 +182,48 @@ describe('probeLocalEndpoints', () => {
       await new Promise<void>((resolve) => healthyServer.close(() => resolve()));
     }
   });
+
+  it('rejects HTTP 3xx redirects off loopback cleanly without following the redirect', async () => {
+    let targetHits = 0;
+    const redirectTarget = http.createServer((_req, res) => {
+      targetHits += 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ object: 'list', data: [{ id: 'should-not-follow' }] }));
+    });
+    await new Promise<void>((resolve) => redirectTarget.listen(0, '127.0.0.1', resolve));
+    const targetAddr = redirectTarget.address();
+    assert.ok(targetAddr && typeof targetAddr !== 'string');
+
+    const redirectorExternal = http.createServer((_req, res) => {
+      res.writeHead(302, { Location: 'https://example.com/v1/models' });
+      res.end();
+    });
+    const redirectorLocal = http.createServer((_req, res) => {
+      res.writeHead(302, { Location: `http://127.0.0.1:${targetAddr.port}/v1/models` });
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => redirectorExternal.listen(0, '127.0.0.1', resolve));
+    await new Promise<void>((resolve) => redirectorLocal.listen(0, '127.0.0.1', resolve));
+    const extAddr = redirectorExternal.address();
+    const locAddr = redirectorLocal.address();
+    assert.ok(extAddr && typeof extAddr !== 'string');
+    assert.ok(locAddr && typeof locAddr !== 'string');
+
+    try {
+      const candidates = await probeLocalEndpoints(
+        [
+          { name: 'ext-redirect', baseUrl: `http://127.0.0.1:${extAddr.port}/v1` },
+          { name: 'loc-redirect', baseUrl: `http://127.0.0.1:${locAddr.port}/v1` },
+        ],
+        500,
+      );
+      assert.deepEqual(candidates, []);
+      assert.equal(targetHits, 0);
+    } finally {
+      await new Promise<void>((resolve) => redirectorExternal.close(() => resolve()));
+      await new Promise<void>((resolve) => redirectorLocal.close(() => resolve()));
+      await new Promise<void>((resolve) => redirectTarget.close(() => resolve()));
+    }
+  });
 });
