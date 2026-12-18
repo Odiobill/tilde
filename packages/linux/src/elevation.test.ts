@@ -1,0 +1,296 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, it } from 'node:test';
+import type { ElevationHandoff } from '@tilde/protocol';
+import { ElevationBroker } from './elevation.js';
+import { PlanAlreadySettledError, PlanStore } from './plans.js';
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tilde-linux-elevation-'));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe('ElevationBroker', () => {
+  it('executes non-root plans verbatim in the user environment and marks completed', async () => {
+    const root = await makeTempDir();
+    const runsDir = path.join(root, 'runs');
+    const store = new PlanStore(runsDir);
+    const broker = new ElevationBroker(store);
+
+    const target = path.join(root, 'sub', 'demo.conf');
+    const plan = await store.create({
+      conversationId: 'conv-user',
+      summary: 'Create and patch user config',
+      requiresRoot: false,
+      steps: [
+        { kind: 'write_file', path: target, content: 'port=8080\nmode=dev\n' },
+        { kind: 'edit_file', path: target, oldText: 'mode=dev', newText: 'mode=prod' },
+        { kind: 'shell', command: `cat "${target}"` },
+      ],
+    });
+
+    const chunks: string[] = [];
+    const settled = await broker.executePlan(plan.planId, {
+      mode: 'pkexec',
+      onOutput: (chunk) => chunks.push(chunk),
+    });
+
+    assert.equal(settled.status, 'completed');
+    assert.equal(settled.exitCode, 0);
+    assert.equal(settled.decision, 'proceed');
+    assert.equal(await fs.readFile(target, 'utf8'), 'port=8080\nmode=prod\n');
+    assert.match(chunks.join(''), /mode=prod/);
+    assert.match(settled.outputTail ?? '', /mode=prod/);
+
+    // Re-executing an already completed plan must throw PLAN_ALREADY_SETTLED
+    await assert.rejects(
+      () => broker.executePlan(plan.planId, { mode: 'pkexec' }),
+      (err: unknown) =>
+        err instanceof PlanAlreadySettledError && err.code === 'PLAN_ALREADY_SETTLED',
+    );
+  });
+
+  it('invokes pkexecBin exactly once with /bin/sh <scriptPath> for requiresRoot plans', async () => {
+    const root = await makeTempDir();
+    const runsDir = path.join(root, 'runs');
+    const store = new PlanStore(runsDir);
+    const broker = new ElevationBroker(store);
+
+    const countFile = path.join(root, 'pkexec-count.txt');
+    const argsFile = path.join(root, 'pkexec-args.txt');
+    const fakePkexec = path.join(root, 'fake-pkexec');
+    await fs.writeFile(
+      fakePkexec,
+      [
+        '#!/bin/sh',
+        'set -eu',
+        `printf '1\\n' >> "${countFile}"`,
+        `printf '%s\\n' "$@" > "${argsFile}"`,
+        'exec "$@"',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+
+    const outputFile = path.join(root, 'root-output.txt');
+    const plan = await store.create({
+      conversationId: 'conv-pkexec',
+      summary: 'Privileged multi-step batch',
+      requiresRoot: true,
+      steps: [
+        { kind: 'write_file', path: outputFile, content: 'initial=1\n' },
+        { kind: 'edit_file', path: outputFile, oldText: 'initial=1', newText: 'elevated=1' },
+        { kind: 'shell', command: 'echo "out-line"; echo "err-line" >&2' },
+      ],
+    });
+
+    const streamed: string[] = [];
+    const settled = await broker.executePlan(plan.planId, {
+      mode: 'pkexec',
+      pkexecBin: fakePkexec,
+      onOutput: (chunk) => streamed.push(chunk),
+    });
+
+    assert.equal(settled.status, 'completed');
+    assert.equal(settled.exitCode, 0);
+    assert.ok(settled.scriptPath);
+    assert.ok(settled.logPath);
+    assert.ok(settled.exitPath);
+
+    const scriptStat = await fs.stat(settled.scriptPath);
+    assert.equal(scriptStat.mode & 0o777, 0o700);
+
+    const invocations = (await fs.readFile(countFile, 'utf8')).trim().split('\n');
+    assert.equal(invocations.length, 1);
+
+    const recordedArgs = (await fs.readFile(argsFile, 'utf8')).trim().split('\n');
+    assert.deepEqual(recordedArgs, ['/bin/sh', settled.scriptPath]);
+
+    assert.equal(await fs.readFile(outputFile, 'utf8'), 'elevated=1\n');
+    assert.match(streamed.join(''), /out-line/);
+    assert.match(streamed.join(''), /err-line/);
+    assert.equal((await fs.readFile(settled.exitPath, 'utf8')).trim(), '0');
+    assert.match(await fs.readFile(settled.logPath, 'utf8'), /out-line/);
+  });
+
+  it('handles tty_sudo handoff, incremental log streaming, and detached .exit completion', async () => {
+    const root = await makeTempDir();
+    const runsDir = path.join(root, 'runs');
+    const store = new PlanStore(runsDir);
+    const broker = new ElevationBroker(store);
+
+    const plan = await store.create({
+      conversationId: 'conv-sudo',
+      summary: 'Run pacman update via tty_sudo',
+      requiresRoot: true,
+      steps: [{ kind: 'shell', command: 'echo upgrading' }],
+    });
+
+    let capturedHandoff: ElevationHandoff | undefined;
+    const streamed: string[] = [];
+
+    const executionPromise = broker.executePlan(plan.planId, {
+      mode: 'tty_sudo',
+      onOutput: (chunk) => streamed.push(chunk),
+      onElevationHandoff: (handoff) => {
+        capturedHandoff = handoff;
+        // Simulate detached client: notify start, write incremental log chunks, then write .exit
+        void (async () => {
+          await broker.notifyClientElevationStarted(plan.planId, process.pid);
+          await fs.writeFile(handoff.logPath, 'chunk-1\n', { mode: 0o600 });
+          await new Promise((resolve) => setTimeout(resolve, 60));
+          await fs.appendFile(handoff.logPath, 'chunk-2\n');
+          await new Promise((resolve) => setTimeout(resolve, 60));
+          await fs.writeFile(handoff.exitPath, '0\n', { mode: 0o600 });
+        })();
+      },
+    });
+
+    const settled = await executionPromise;
+    assert.ok(capturedHandoff);
+    assert.equal(capturedHandoff.planId, plan.planId);
+    assert.equal(capturedHandoff.conversationId, 'conv-sudo');
+    assert.equal(capturedHandoff.summary, 'Run pacman update via tty_sudo');
+
+    const scriptStat = await fs.stat(capturedHandoff.scriptPath);
+    assert.equal(scriptStat.mode & 0o777, 0o700);
+
+    assert.equal(settled.status, 'completed');
+    assert.equal(settled.exitCode, 0);
+    assert.equal(settled.pid, process.pid);
+    assert.equal(streamed.join(''), 'chunk-1\nchunk-2\n');
+    assert.match(settled.outputTail ?? '', /chunk-1\nchunk-2/);
+  });
+
+  it('transitions cleanly to awaiting_elevation when mode is none for requiresRoot plans', async () => {
+    const root = await makeTempDir();
+    const runsDir = path.join(root, 'runs');
+    const store = new PlanStore(runsDir);
+    const broker = new ElevationBroker(store);
+
+    const plan = await store.create({
+      conversationId: 'conv-none',
+      summary: 'Needs manual elevation attach',
+      requiresRoot: true,
+      steps: [{ kind: 'shell', command: 'echo hi' }],
+    });
+
+    const paused = await broker.executePlan(plan.planId, { mode: 'none' });
+    assert.equal(paused.status, 'awaiting_elevation');
+    assert.equal(paused.elevationMode, 'none');
+    assert.ok(paused.scriptPath);
+    const scriptStat = await fs.stat(paused.scriptPath);
+    assert.equal(scriptStat.mode & 0o777, 0o700);
+
+    // Later attach with fake pkexec executes the awaiting_elevation plan cleanly
+    const fakePkexec = path.join(root, 'fake-pkexec');
+    await fs.writeFile(fakePkexec, '#!/bin/sh\nexec "$@"\n', { mode: 0o755 });
+    const resumed = await broker.executePlan(plan.planId, {
+      mode: 'pkexec',
+      pkexecBin: fakePkexec,
+    });
+    assert.equal(resumed.status, 'completed');
+    assert.equal(resumed.exitCode, 0);
+    assert.match(resumed.outputTail ?? '', /hi/);
+  });
+
+  it('stops on failed non-root step and handles pkexec failure, tty_sudo non-zero exit, and abort signal cleanly', async () => {
+    const root = await makeTempDir();
+    const runsDir = path.join(root, 'runs');
+    const store = new PlanStore(runsDir);
+    const broker = new ElevationBroker(store, { pollIntervalMs: 25 });
+
+    // Non-root failure stops before executing subsequent steps
+    const untouched = path.join(root, 'untouched.txt');
+    const failingUserPlan = await store.create({
+      conversationId: 'conv-fail',
+      summary: 'Fails mid-way',
+      requiresRoot: false,
+      steps: [
+        { kind: 'shell', command: 'echo before-fail; exit 5' },
+        { kind: 'write_file', path: untouched, content: 'should not be written' },
+      ],
+    });
+    const failedUser = await broker.executePlan(failingUserPlan.planId, { mode: 'none' });
+    assert.equal(failedUser.status, 'failed');
+    assert.equal(failedUser.exitCode, 5);
+    assert.match(failedUser.outputTail ?? '', /before-fail/);
+    await assert.rejects(() => fs.stat(untouched), { code: 'ENOENT' });
+
+    // pkexec non-zero exit settles as failed
+    const failingPkexec = path.join(root, 'fail-pkexec');
+    await fs.writeFile(failingPkexec, '#!/bin/sh\necho "denied" >&2\nexit 126\n', {
+      mode: 0o755,
+    });
+    const rootFailPlan = await store.create({
+      conversationId: 'conv-fail',
+      summary: 'Polkit dismissed',
+      requiresRoot: true,
+      steps: [{ kind: 'shell', command: 'echo never' }],
+    });
+    const failedPkexec = await broker.executePlan(rootFailPlan.planId, {
+      mode: 'pkexec',
+      pkexecBin: failingPkexec,
+    });
+    assert.equal(failedPkexec.status, 'failed');
+    assert.equal(failedPkexec.exitCode, 126);
+    assert.match(failedPkexec.outputTail ?? '', /denied/);
+
+    // tty_sudo handles split UTF-8 bytes + non-zero exit without notifyClientElevationStarted
+    const sudoFailPlan = await store.create({
+      conversationId: 'conv-fail',
+      summary: 'tty_sudo non-zero exit',
+      requiresRoot: true,
+      steps: [{ kind: 'shell', command: 'exit 2' }],
+    });
+    const streamed: string[] = [];
+    const sudoFailed = await broker.executePlan(sudoFailPlan.planId, {
+      mode: 'tty_sudo',
+      onOutput: (chunk) => streamed.push(chunk),
+      onElevationHandoff: (handoff) => {
+        void (async () => {
+          const emojiBytes = Buffer.from('ok-✓\n', 'utf8');
+          await fs.writeFile(handoff.logPath, emojiBytes.subarray(0, 4));
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          await fs.appendFile(handoff.logPath, emojiBytes.subarray(4));
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          await fs.writeFile(handoff.exitPath, '2\n');
+        })();
+      },
+    });
+    assert.equal(sudoFailed.status, 'failed');
+    assert.equal(sudoFailed.exitCode, 2);
+    assert.equal(streamed.join(''), 'ok-✓\n');
+
+    // tty_sudo aborted via AbortSignal settles as interrupted without hanging
+    const abortPlan = await store.create({
+      conversationId: 'conv-fail',
+      summary: 'Aborted handoff',
+      requiresRoot: true,
+      steps: [{ kind: 'shell', command: 'echo wait' }],
+    });
+    const controller = new AbortController();
+    const aborted = await broker.executePlan(abortPlan.planId, {
+      mode: 'tty_sudo',
+      signal: controller.signal,
+      onElevationHandoff: () => {
+        setTimeout(() => controller.abort(), 40);
+      },
+    });
+    assert.equal(aborted.status, 'interrupted');
+    assert.equal(aborted.exitCode, null);
+  });
+});

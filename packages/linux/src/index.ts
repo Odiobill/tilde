@@ -32,3 +32,23 @@ export {
   type ReadFileSliceOptions,
   type ReadFileSliceResult,
 } from './files.js';
+export {
+  DEFAULT_MAX_OUTPUT_TAIL_BYTES,
+  PlanAlreadySettledError,
+  PlanNotFoundError,
+  PlanStore,
+  isPidAlive,
+  renderPlanShellScript,
+  type CreatePlanInput,
+  type PlanStoreOptions,
+} from './plans.js';
+export {
+  ElevationBroker,
+  type ElevationBrokerOptions,
+  type ExecutePlanOptions,
+} from './elevation.js';
+export {
+  LINUX_CODEMODE_NAMESPACE,
+  createLinuxCodemodeTools,
+  type LinuxCodemodeDeps,
+} from './codemode-namespaces.js';

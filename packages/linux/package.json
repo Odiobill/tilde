@@ -19,6 +19,8 @@
     "typecheck": "tsc -b --emitDeclarationOnly"
   },
   "dependencies": {
-    "@tilde/protocol": "*"
+    "@earendil-works/pi-durable": "^1.10.0",
+    "@tilde/protocol": "*",
+    "typebox": "^1.4.10"
   }
 }
