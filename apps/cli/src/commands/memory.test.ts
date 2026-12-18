@@ -167,4 +167,97 @@ describe('tilde memory', () => {
       await cleanup();
     }
   });
+
+  it('edit preserves temp file and prints its path to stderr if post-edit memory.get fails', async () => {
+    const fake = new FakeDaemonClient();
+    let getCount = 0;
+    fake.respond('memory.get', () => {
+      getCount += 1;
+      if (getCount === 1) {
+        return { content: '- original\n' };
+      }
+      throw new Error('daemon connection lost');
+    });
+    fake.respond('memory.set', () => {
+      throw new Error('memory.set must not be called when post-edit memory.get fails');
+    });
+
+    const { root, ctx, getStderr, cleanup } = await makeCtx(fake);
+    const editorScript = path.join(root, 'append-editor.sh');
+    await fs.writeFile(
+      editorScript,
+      '#!/bin/sh\nprintf -- "- keep this draft\\n" >> "$1"\n',
+      { mode: 0o755 },
+    );
+    ctx.env.EDITOR = editorScript;
+    delete ctx.env.VISUAL;
+
+    let keptPath: string | undefined;
+    try {
+      await assert.rejects(
+        () => runMemory(ctx, { kind: 'memory', action: 'edit' }),
+        /daemon connection lost/,
+      );
+      const stderr = getStderr();
+      const match = stderr.match(/\/[^\s]+memory\.md/);
+      assert.ok(match, `Expected preserved temp file path on stderr, got:\n${stderr}`);
+      keptPath = match[0];
+      const keptContent = await fs.readFile(keptPath, 'utf8');
+      assert.equal(keptContent, '- original\n- keep this draft\n');
+      const dirStat = await fs.stat(path.dirname(keptPath));
+      assert.equal(dirStat.mode & 0o077, 0);
+      const fileStat = await fs.stat(keptPath);
+      assert.equal(fileStat.mode & 0o077, 0);
+      assert.equal(
+        fake.calls.some((c) => c.method === 'memory.set'),
+        false,
+      );
+    } finally {
+      if (keptPath) {
+        await fs.rm(path.dirname(keptPath), { recursive: true, force: true });
+      }
+      await cleanup();
+    }
+  });
+
+  it('edit preserves temp file and prints its path to stderr if memory.set fails', async () => {
+    const fake = new FakeDaemonClient();
+    fake.respond('memory.get', () => ({ content: '- original\n' }));
+    fake.respond('memory.set', () => {
+      throw new Error('MEMORY_TOO_LARGE');
+    });
+
+    const { root, ctx, getStderr, cleanup } = await makeCtx(fake);
+    const editorScript = path.join(root, 'append-editor.sh');
+    await fs.writeFile(
+      editorScript,
+      '#!/bin/sh\nprintf -- "- large note\\n" >> "$1"\n',
+      { mode: 0o755 },
+    );
+    ctx.env.EDITOR = editorScript;
+    delete ctx.env.VISUAL;
+
+    let keptPath: string | undefined;
+    try {
+      await assert.rejects(
+        () => runMemory(ctx, { kind: 'memory', action: 'edit' }),
+        /MEMORY_TOO_LARGE/,
+      );
+      const stderr = getStderr();
+      const match = stderr.match(/\/[^\s]+memory\.md/);
+      assert.ok(match, `Expected preserved temp file path on stderr, got:\n${stderr}`);
+      keptPath = match[0];
+      const keptContent = await fs.readFile(keptPath, 'utf8');
+      assert.equal(keptContent, '- original\n- large note\n');
+      const dirStat = await fs.stat(path.dirname(keptPath));
+      assert.equal(dirStat.mode & 0o077, 0);
+      const fileStat = await fs.stat(keptPath);
+      assert.equal(fileStat.mode & 0o077, 0);
+    } finally {
+      if (keptPath) {
+        await fs.rm(path.dirname(keptPath), { recursive: true, force: true });
+      }
+      await cleanup();
+    }
+  });
 });

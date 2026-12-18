@@ -68,16 +68,23 @@ export async function runMemory(
       }
 
       const edited = await fs.readFile(tempFile, 'utf8');
-      const { content: latest } = await client.call('memory.get', undefined);
-      if (latest !== original) {
-        keepTempDir = true;
+      keepTempDir = true;
+      try {
+        const { content: latest } = await client.call('memory.get', undefined);
+        if (latest !== original) {
+          ctx.stderr.write(
+            `${ctx.errStyle.accent('!')} memory.md changed while you were editing. Your draft was kept at:\n${tempFile}\n`,
+          );
+          return ExitCode.Error;
+        }
+        await client.call('memory.set', { content: edited });
+      } catch (err) {
         ctx.stderr.write(
-          `${ctx.errStyle.accent('!')} memory.md changed while you were editing. Your draft was kept at:\n${tempFile}\n`,
+          `${ctx.errStyle.accent('!')} Failed to save memory.md. Your draft was kept at:\n${tempFile}\n`,
         );
-        return ExitCode.Error;
+        throw err;
       }
-
-      await client.call('memory.set', { content: edited });
+      keepTempDir = false;
       ctx.stdout.write(`${ctx.style.sage('✓')} Saved memory.md.\n`);
       return ExitCode.Ok;
     } finally {
