@@ -1,0 +1,1111 @@
+import assert from 'node:assert/strict';
+import { PassThrough } from 'node:stream';
+import { describe, it } from 'node:test';
+import { visibleWidth, type Terminal } from '@earendil-works/pi-tui';
+import type {
+  ConversationMessage,
+  ConversationSummary,
+  PlanCheckPayload,
+  TaskSummary,
+  TildeConfig,
+  TildeEvent,
+  TildeRpcMethod,
+  TildeRpcMethods,
+} from '@tilde/protocol';
+import { createCliContext, ExitCode } from '../context.js';
+import type { DaemonClient } from '../client.js';
+import type { HandoffRequest, HandoffResult } from '../handoff.js';
+import { runTui, TildeTuiApp } from './app.js';
+import { createTuiTheme } from './theme.js';
+
+const SUDO_NOTICE =
+  'Tilde needs administrator rights for this plan. sudo will ask for your password directly — Tilde never sees it.';
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function flushTicks(count = 4): Promise<void> {
+  for (let i = 0; i < count; i++) {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+}
+
+async function waitFor(
+  predicate: () => boolean,
+  timeoutMs = 1500,
+  stepMs = 10,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) {
+      await flushTicks(2);
+      return;
+    }
+    await sleep(stepMs);
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
+}
+
+class FakeTerminal implements Terminal {
+  columns: number;
+  rows: number;
+  kittyProtocolActive = false;
+  startCount = 0;
+  stopCount = 0;
+  drainCount = 0;
+  readonly chunks: string[] = [];
+
+  private inputHandler: ((data: string) => void) | undefined;
+  private resizeHandler: (() => void) | undefined;
+
+  constructor(columns = 80, rows = 24) {
+    this.columns = columns;
+    this.rows = rows;
+  }
+
+  start(onInput: (data: string) => void, onResize: () => void): void {
+    this.startCount += 1;
+    this.inputHandler = onInput;
+    this.resizeHandler = onResize;
+  }
+
+  stop(): void {
+    this.stopCount += 1;
+    this.inputHandler = undefined;
+    this.resizeHandler = undefined;
+  }
+
+  async drainInput(): Promise<void> {
+    this.drainCount += 1;
+  }
+
+  write(data: string): void {
+    this.chunks.push(data);
+  }
+
+  moveBy(): void {}
+  hideCursor(): void {}
+  showCursor(): void {}
+  clearLine(): void {}
+  clearFromCursor(): void {}
+  clearScreen(): void {}
+  setTitle(): void {}
+  setProgress(): void {}
+  setProgramStatus(): void {}
+
+  type(data: string): void {
+    this.inputHandler?.(data);
+  }
+
+  resize(columns: number, rows: number): void {
+    this.columns = columns;
+    this.rows = rows;
+    this.resizeHandler?.();
+  }
+
+  clearOutput(): void {
+    this.chunks.length = 0;
+  }
+
+  output(): string {
+    return this.chunks.join('');
+  }
+
+  plainOutput(): string {
+    return this.output()
+      .replace(/\x1b\[\?2026[hl]/g, '')
+      .replace(/\x1b\[\?\d+[hl]/g, '')
+      .replace(/\x1b\]8;;[^\x07]*\x07/g, '')
+      .replace(/\x1b_pi:[^\x07]*\x07/g, '')
+      .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '');
+  }
+
+  renderedLinesFromRaw(): string[] {
+    const raw = this.output();
+    const cleaned = raw
+      .replace(/\x1b\[\?2026[hl]/g, '')
+      .replace(/\x1b\[2K/g, '')
+      .replace(/\x1b\[\d*[A-GHJ]/g, '')
+      .replace(/\x1b\[\?\d+[hl]/g, '')
+      .replace(/\x1b\]8;;[^\x07]*\x07/g, '')
+      .replace(/\x1b_pi:[^\x07]*\x07/g, '');
+    return cleaned.split(/\r?\n/);
+  }
+}
+
+interface RecordedCall {
+  method: TildeRpcMethod;
+  params: unknown;
+}
+
+class FakeDaemonClient implements DaemonClient {
+  readonly calls: RecordedCall[] = [];
+  closed = false;
+  private readonly eventListeners = new Set<(event: TildeEvent) => void>();
+  private readonly closeListeners = new Set<(error?: Error) => void>();
+  private readonly handler: (
+    method: TildeRpcMethod,
+    params: unknown,
+    client: FakeDaemonClient,
+  ) => Promise<unknown> | unknown;
+
+  constructor(
+    handler: (
+      method: TildeRpcMethod,
+      params: unknown,
+      client: FakeDaemonClient,
+    ) => Promise<unknown> | unknown,
+  ) {
+    this.handler = handler;
+  }
+
+  async call<M extends TildeRpcMethod>(
+    method: M,
+    params: TildeRpcMethods[M]['params'],
+  ): Promise<TildeRpcMethods[M]['result']> {
+    this.calls.push({ method, params });
+    return (await this.handler(method, params, this)) as TildeRpcMethods[M]['result'];
+  }
+
+  onEvent(listener: (event: TildeEvent) => void): () => void {
+    this.eventListeners.add(listener);
+    return () => {
+      this.eventListeners.delete(listener);
+    };
+  }
+
+  onClose(listener: (error?: Error) => void): () => void {
+    this.closeListeners.add(listener);
+    return () => {
+      this.closeListeners.delete(listener);
+    };
+  }
+
+  emit(event: TildeEvent): void {
+    for (const listener of [...this.eventListeners]) {
+      listener(event);
+    }
+  }
+
+  disconnect(err?: Error): void {
+    if (this.closed) {
+      return;
+    }
+    this.closed = true;
+    for (const listener of [...this.closeListeners]) {
+      listener(err);
+    }
+  }
+
+  close(): void {
+    this.closed = true;
+    this.eventListeners.clear();
+    this.closeListeners.clear();
+  }
+
+  callsFor<M extends TildeRpcMethod>(method: M): RecordedCall[] {
+    return this.calls.filter((call) => call.method === method);
+  }
+}
+
+function makeSummary(overrides?: Partial<ConversationSummary>): ConversationSummary {
+  return {
+    id: '1',
+    title: 'Fix audio output',
+    status: 'idle',
+    providerId: 'openai',
+    modelId: 'gpt-5',
+    createdAt: '2026-12-18T10:00:00.000Z',
+    updatedAt: '2026-12-18T10:05:00.000Z',
+    ...overrides,
+  };
+}
+
+function makeMessage(overrides?: Partial<ConversationMessage>): ConversationMessage {
+  return {
+    id: 'msg-1',
+    conversationId: '1',
+    role: 'assistant',
+    content: 'PipeWire is healthy.',
+    createdAt: '2026-12-18T10:01:00.000Z',
+    ...overrides,
+  };
+}
+
+function makePlan(overrides?: Partial<PlanCheckPayload>): PlanCheckPayload {
+  return {
+    planId: 'plan-1',
+    conversationId: '1',
+    summary: 'Restart PipeWire service',
+    requiresRoot: true,
+    steps: [{ kind: 'shell', command: 'systemctl restart pipewire' }],
+    status: 'pending',
+    createdAt: '2026-12-18T10:02:00.000Z',
+    updatedAt: '2026-12-18T10:02:00.000Z',
+    ...overrides,
+  };
+}
+
+function makeDefaultConfig(overrides?: Partial<TildeConfig>): TildeConfig {
+  return {
+    defaultProvider: 'openai',
+    defaultModel: 'gpt-5',
+    ...overrides,
+  };
+}
+
+function makeTuiHarness(options?: {
+  columns?: number;
+  rows?: number;
+  colorMode?: 'none' | 'truecolor';
+  conversations?: ConversationSummary[];
+  snapshots?: Record<
+    string,
+    {
+      summary: ConversationSummary;
+      messages: ConversationMessage[];
+      pendingPlans: PlanCheckPayload[];
+    }
+  >;
+  tasks?: TaskSummary[];
+  config?: TildeConfig;
+  initialConversationId?: string;
+  newConversation?: boolean;
+  handoff?: (request: HandoffRequest) => Promise<HandoffResult>;
+  onNeedsSetup?: () => Promise<boolean>;
+  reconnectIntervalMs?: number;
+  reconnectTimeoutMs?: number;
+  taskRefreshDebounceMs?: number;
+  cancelConfirmMs?: number;
+  rpcOverride?: (
+    method: TildeRpcMethod,
+    params: unknown,
+    client: FakeDaemonClient,
+  ) => Promise<unknown> | unknown | typeof FALLTHROUGH;
+}) {
+  const terminal = new FakeTerminal(options?.columns ?? 80, options?.rows ?? 24);
+  const theme = createTuiTheme('dark', options?.colorMode ?? 'none');
+  const conversations = options?.conversations ?? [makeSummary()];
+  const snapshots = options?.snapshots ?? {
+    '1': {
+      summary: conversations[0] ?? makeSummary(),
+      messages: [
+        makeMessage({ id: 'u1', role: 'user', content: 'Check audio' }),
+        makeMessage({ id: 'a1', role: 'assistant', content: 'PipeWire is healthy.' }),
+      ],
+      pendingPlans: [],
+    },
+  };
+  let tasks = options?.tasks ?? [];
+  const config = options?.config ?? makeDefaultConfig();
+  const handoffCalls: HandoffRequest[] = [];
+  const clients: FakeDaemonClient[] = [];
+
+  const createClient = (): FakeDaemonClient => {
+    const client = new FakeDaemonClient(async (method, params, c) => {
+      if (options?.rpcOverride) {
+        const overridden = await options.rpcOverride(method, params, c);
+        if (overridden !== FALLTHROUGH) {
+          return overridden;
+        }
+      }
+      switch (method) {
+        case 'config.get':
+          return config;
+        case 'events.subscribe':
+          return { ok: true, subscribed: true };
+        case 'tasks.list':
+          return tasks;
+        case 'conversations.list':
+          return conversations;
+        case 'conversations.get': {
+          const { conversationId } = params as { conversationId: string };
+          const snap = snapshots[conversationId];
+          if (!snap) {
+            throw new Error(`Unknown conversation ${conversationId}`);
+          }
+          return snap;
+        }
+        case 'conversations.create': {
+          const created = makeSummary({
+            id: '99',
+            title: 'New conversation',
+            status: 'idle',
+          });
+          conversations.unshift(created);
+          snapshots[created.id] = { summary: created, messages: [], pendingPlans: [] };
+          return created;
+        }
+        case 'conversations.send':
+          return { submissionId: 'sub-1' };
+        case 'conversations.cancel':
+          return { ok: true };
+        case 'plans.decide': {
+          const { planId, decision, elevationMode } = params as {
+            planId: string;
+            decision: 'proceed' | 'skip';
+            elevationMode?: 'tty_sudo' | 'pkexec' | 'none';
+          };
+          for (const snap of Object.values(snapshots)) {
+            const plan = snap.pendingPlans.find((p) => p.planId === planId);
+            if (plan) {
+              const updated: PlanCheckPayload = {
+                ...plan,
+                decision,
+                ...(elevationMode ? { elevationMode } : {}),
+                status: decision === 'skip' ? 'skipped' : 'completed',
+              };
+              return updated;
+            }
+          }
+          return makePlan({ planId, status: decision === 'skip' ? 'skipped' : 'completed' });
+        }
+        case 'plans.notifyElevationStarted':
+          return { ok: true };
+        default:
+          throw new Error(`Unexpected RPC method: ${method}`);
+      }
+    });
+    clients.push(client);
+    return client;
+  };
+
+  const app = new TildeTuiApp({
+    connect: async () => createClient(),
+    terminal,
+    theme,
+    initialConversationId: options?.initialConversationId,
+    newConversation: options?.newConversation,
+    handoff: async (request) => {
+      handoffCalls.push(request);
+      if (options?.handoff) {
+        return await options.handoff(request);
+      }
+      return { status: 'started', pid: 123 };
+    },
+    onNeedsSetup: options?.onNeedsSetup,
+    reconnectIntervalMs: options?.reconnectIntervalMs,
+    reconnectTimeoutMs: options?.reconnectTimeoutMs,
+    taskRefreshDebounceMs: options?.taskRefreshDebounceMs,
+    cancelConfirmMs: options?.cancelConfirmMs,
+  });
+
+  return {
+    app,
+    terminal,
+    clients,
+    handoffCalls,
+    setTasks(next: TaskSummary[]) {
+      tasks = next;
+    },
+  };
+}
+
+const FALLTHROUGH = Symbol('FALLTHROUGH');
+
+describe('TildeTuiApp', () => {
+  it('subscribes before loading and renders history', async () => {
+    const h = makeTuiHarness();
+    const runPromise = h.app.run();
+    await waitFor(() => h.terminal.plainOutput().includes('PipeWire is healthy.'));
+
+    const client = h.clients[0]!;
+    const subIdx = client.calls.findIndex((c) => c.method === 'events.subscribe');
+    const tasksIdx = client.calls.findIndex((c) => c.method === 'tasks.list');
+    const listIdx = client.calls.findIndex((c) => c.method === 'conversations.list');
+    const getIdx = client.calls.findIndex((c) => c.method === 'conversations.get');
+
+    assert.ok(subIdx >= 0, 'events.subscribe must be called');
+    assert.ok(subIdx < tasksIdx, 'events.subscribe must happen before tasks.list');
+    assert.ok(subIdx < listIdx, 'events.subscribe must happen before conversations.list');
+    assert.ok(subIdx < getIdx, 'events.subscribe must happen before conversations.get');
+    assert.deepEqual(client.calls[subIdx]!.params, undefined);
+
+    const out = h.terminal.plainOutput();
+    assert.match(out, /~ tilde · Fix audio output · openai\/gpt-5/);
+    assert.match(out, /Check audio/);
+    assert.match(out, /PipeWire is healthy\./);
+    assert.match(
+      out,
+      /enter send · ctrl\+t switch · ctrl\+n new · ctrl\+o details · ctrl\+d leave/,
+    );
+
+    h.terminal.type('\x04');
+    assert.equal(await runPromise, ExitCode.Ok);
+  });
+
+  it('submitting text creates a conversation when needed and sends it', async () => {
+    const h = makeTuiHarness({ newConversation: true });
+    const runPromise = h.app.run();
+    await waitFor(() => h.terminal.startCount === 1 && h.terminal.plainOutput().includes('~ tilde'));
+
+    h.terminal.type('hello world');
+    h.terminal.type('\r');
+
+    await waitFor(() => h.clients[0]!.callsFor('conversations.send').length === 1);
+    const client = h.clients[0]!;
+    const createIdx = client.calls.findIndex((c) => c.method === 'conversations.create');
+    const sendIdx = client.calls.findIndex((c) => c.method === 'conversations.send');
+
+    assert.ok(createIdx >= 0, 'conversations.create must be called');
+    assert.ok(createIdx < sendIdx, 'conversations.create must precede conversations.send');
+    assert.deepEqual(client.calls[sendIdx]!.params, {
+      conversationId: '99',
+      content: 'hello world',
+    });
+
+    h.terminal.type('\x04');
+    assert.equal(await runPromise, ExitCode.Ok);
+  });
+
+  it('deltas for another conversation only refresh the task bar', async () => {
+    const h = makeTuiHarness({ taskRefreshDebounceMs: 250 });
+    const runPromise = h.app.run();
+    await waitFor(() => h.terminal.plainOutput().includes('PipeWire is healthy.'));
+
+    const client = h.clients[0]!;
+    assert.equal(client.callsFor('tasks.list').length, 1);
+
+    h.setTasks([
+      {
+        conversationId: '2',
+        title: 'Kernel update',
+        status: 'running',
+        updatedAt: '2026-12-18T10:06:00.000Z',
+      },
+    ]);
+
+    const ts = '2026-12-18T10:06:00.000Z';
+    client.emit({ type: 'run_started', conversationId: '2', submissionId: 's2', timestamp: ts });
+    client.emit({
+      type: 'text_delta',
+      conversationId: '2',
+      delta: 'OTHER_CONV_SECRET',
+      timestamp: ts,
+    });
+    client.emit({
+      type: 'conversation_updated',
+      conversation: makeSummary({ id: '2', title: 'Kernel update', status: 'running' }),
+      timestamp: ts,
+    });
+    client.emit({
+      type: 'plan_pending',
+      conversationId: '2',
+      plan: makePlan({ planId: 'p2', conversationId: '2' }),
+      timestamp: ts,
+    });
+    client.emit({
+      type: 'plan_updated',
+      conversationId: '2',
+      plan: makePlan({ planId: 'p2', conversationId: '2', status: 'running' }),
+      timestamp: ts,
+    });
+    client.emit({ type: 'run_completed', conversationId: '2', timestamp: ts });
+
+    await sleep(60);
+    assert.equal(client.callsFor('tasks.list').length, 1, 'must debounce rapid events');
+    assert.ok(!h.terminal.plainOutput().includes('OTHER_CONV_SECRET'));
+
+    await waitFor(() => client.callsFor('tasks.list').length === 2, 1000);
+    await sleep(40);
+    assert.equal(client.callsFor('tasks.list').length, 2, '5 rapid events must trigger one refresh');
+    assert.match(h.terminal.plainOutput(), /#2 Kernel update/);
+    assert.ok(!h.terminal.plainOutput().includes('OTHER_CONV_SECRET'));
+
+    h.terminal.type('\x04');
+    assert.equal(await runPromise, ExitCode.Ok);
+  });
+
+  it('proceeding a root plan stops the TUI, runs the handoff, resumes, and notifies', async () => {
+    const plan = makePlan({ planId: 'plan-root', requiresRoot: true, status: 'pending' });
+    const elevatedPlan: PlanCheckPayload = {
+      ...plan,
+      status: 'awaiting_elevation',
+      elevationMode: 'tty_sudo',
+      scriptPath: '/tmp/runs/plan-root.sh',
+      logPath: '/tmp/runs/plan-root.log',
+      exitPath: '/tmp/runs/plan-root.exit',
+    };
+    let stopCountDuringHandoff = -1;
+
+    const h = makeTuiHarness({
+      snapshots: {
+        '1': {
+          summary: makeSummary(),
+          messages: [makeMessage()],
+          pendingPlans: [plan],
+        },
+      },
+      rpcOverride: (method) => {
+        if (method === 'plans.decide') {
+          return elevatedPlan;
+        }
+        return FALLTHROUGH;
+      },
+      handoff: async () => {
+        stopCountDuringHandoff = h.terminal.stopCount;
+        return { status: 'started', pid: 77 };
+      },
+    });
+
+    const runPromise = h.app.run();
+    await waitFor(() => h.terminal.plainOutput().includes('Restart PipeWire service'));
+
+    h.terminal.type('p');
+    await waitFor(() => h.clients[0]!.callsFor('plans.notifyElevationStarted').length === 1);
+
+    assert.equal(stopCountDuringHandoff, 1, 'TUI must be stopped before running handoff');
+    assert.equal(h.terminal.startCount, 2, 'TUI must restart after handoff');
+    assert.ok(h.terminal.plainOutput().includes(SUDO_NOTICE));
+    assert.deepEqual(h.clients[0]!.callsFor('plans.decide')[0]!.params, {
+      planId: 'plan-root',
+      decision: 'proceed',
+      elevationMode: 'tty_sudo',
+    });
+    assert.deepEqual(h.clients[0]!.callsFor('plans.notifyElevationStarted')[0]!.params, {
+      planId: 'plan-root',
+      pid: 77,
+    });
+
+    h.terminal.type('\x04');
+    assert.equal(await runPromise, ExitCode.Ok);
+  });
+
+  it('auth_failed offers retry/leave/skip', async () => {
+    const plan = makePlan({ planId: 'plan-auth', requiresRoot: true, status: 'pending' });
+    const elevatedPlan: PlanCheckPayload = {
+      ...plan,
+      status: 'awaiting_elevation',
+      elevationMode: 'tty_sudo',
+      scriptPath: '/tmp/runs/plan-auth.sh',
+      logPath: '/tmp/runs/plan-auth.log',
+      exitPath: '/tmp/runs/plan-auth.exit',
+    };
+    let handoffAttempt = 0;
+
+    const h = makeTuiHarness({
+      snapshots: {
+        '1': {
+          summary: makeSummary(),
+          messages: [makeMessage()],
+          pendingPlans: [plan],
+        },
+      },
+      rpcOverride: (method, params) => {
+        if (method === 'plans.decide') {
+          const { decision } = params as { decision: 'proceed' | 'skip' };
+          return decision === 'proceed'
+            ? elevatedPlan
+            : { ...elevatedPlan, status: 'skipped', decision: 'skip' };
+        }
+        return FALLTHROUGH;
+      },
+      handoff: async () => {
+        handoffAttempt += 1;
+        return { status: 'auth_failed', exitCode: 1 };
+      },
+    });
+
+    const runPromise = h.app.run();
+    await waitFor(() => h.terminal.plainOutput().includes('Restart PipeWire service'));
+
+    h.terminal.type('p');
+    await waitFor(() =>
+      h.terminal.plainOutput().includes('sudo did not authorize this plan.  [r] Retry   [l] Leave paused   [s] Skip'),
+    );
+    assert.equal(handoffAttempt, 1);
+    assert.equal(h.terminal.startCount, 2);
+    assert.equal(h.terminal.stopCount, 1);
+
+    h.terminal.type('r');
+    await waitFor(() => handoffAttempt === 2);
+    assert.equal(h.terminal.startCount, 3);
+    assert.equal(h.terminal.stopCount, 2);
+
+    h.terminal.type('s');
+    await waitFor(() => h.clients[0]!.callsFor('plans.decide').length === 2);
+    assert.deepEqual(h.clients[0]!.callsFor('plans.decide')[1]!.params, {
+      planId: 'plan-auth',
+      decision: 'skip',
+    });
+    assert.ok(h.terminal.startCount > h.terminal.stopCount, 'TUI must remain started after skip');
+
+    h.terminal.type('\x04');
+    assert.equal(await runPromise, ExitCode.Ok);
+  });
+
+  it('a broadcast elevation_handoff never triggers sudo in another client', async () => {
+    const h = makeTuiHarness();
+    const runPromise = h.app.run();
+    await waitFor(() => h.terminal.plainOutput().includes('PipeWire is healthy.'));
+
+    const client = h.clients[0]!;
+    const elevatedPlan = makePlan({
+      planId: 'plan-other',
+      status: 'awaiting_elevation',
+      elevationMode: 'tty_sudo',
+      scriptPath: '/tmp/runs/plan-other.sh',
+      logPath: '/tmp/runs/plan-other.log',
+      exitPath: '/tmp/runs/plan-other.exit',
+    });
+    client.emit({
+      type: 'plan_updated',
+      conversationId: '1',
+      plan: elevatedPlan,
+      timestamp: '2026-12-18T10:03:00.000Z',
+    });
+    client.emit({
+      type: 'elevation_handoff',
+      conversationId: '1',
+      handoff: {
+        planId: 'plan-other',
+        conversationId: '1',
+        summary: elevatedPlan.summary,
+        scriptPath: elevatedPlan.scriptPath!,
+        logPath: elevatedPlan.logPath!,
+        exitPath: elevatedPlan.exitPath!,
+      },
+      timestamp: '2026-12-18T10:03:00.000Z',
+    });
+
+    await waitFor(() =>
+      h.terminal.plainOutput().includes('Waiting for sudo in another terminal'),
+    );
+    assert.equal(h.handoffCalls.length, 0, 'broadcast must never trigger sudo');
+    assert.match(h.terminal.plainOutput(), /\[r\] Run sudo here/);
+
+    h.terminal.type('\x04');
+    assert.equal(await runPromise, ExitCode.Ok);
+  });
+
+  it('ctrl+d leaves without cancelling', async () => {
+    const summary = makeSummary({ status: 'running' });
+    const h = makeTuiHarness({
+      conversations: [summary],
+      snapshots: {
+        '1': { summary, messages: [makeMessage()], pendingPlans: [] },
+      },
+      tasks: [
+        {
+          conversationId: '1',
+          title: summary.title,
+          status: 'running',
+          updatedAt: summary.updatedAt,
+        },
+      ],
+    });
+
+    const runPromise = h.app.run();
+    await waitFor(() => h.terminal.startCount === 1);
+
+    h.terminal.type('\x04');
+    assert.equal(await runPromise, ExitCode.Ok);
+    assert.equal(h.clients[0]!.callsFor('conversations.cancel').length, 0);
+    assert.match(
+      h.terminal.plainOutput(),
+      /Tasks keep running in the background · tilde tasks/,
+    );
+  });
+
+  it('double ctrl+c cancels the running conversation', async () => {
+    const summary = makeSummary({ status: 'running' });
+    const h = makeTuiHarness({
+      conversations: [summary],
+      snapshots: {
+        '1': { summary, messages: [makeMessage()], pendingPlans: [] },
+      },
+    });
+
+    const runPromise = h.app.run();
+    await waitFor(() => h.terminal.startCount === 1);
+
+    h.terminal.type('draft');
+    h.terminal.type('\x03');
+    await flushTicks();
+    assert.equal(h.clients[0]!.callsFor('conversations.cancel').length, 0);
+
+    h.terminal.type('\x03');
+    await waitFor(() =>
+      h.terminal.plainOutput().includes('Press ctrl+c again to cancel this task'),
+    );
+    assert.equal(h.clients[0]!.callsFor('conversations.cancel').length, 0);
+
+    h.terminal.type('\x03');
+    await waitFor(() => h.clients[0]!.callsFor('conversations.cancel').length === 1);
+    assert.deepEqual(h.clients[0]!.callsFor('conversations.cancel')[0]!.params, {
+      conversationId: '1',
+    });
+
+    h.terminal.type('\x04');
+    assert.equal(await runPromise, ExitCode.Ok);
+  });
+
+  it('reconnects after the daemon restarts', async () => {
+    const h = makeTuiHarness({
+      reconnectIntervalMs: 20,
+      reconnectTimeoutMs: 500,
+    });
+
+    const runPromise = h.app.run();
+    await waitFor(() => h.terminal.plainOutput().includes('PipeWire is healthy.'));
+    assert.equal(h.clients.length, 1);
+
+    h.clients[0]!.disconnect();
+    await waitFor(() =>
+      h.terminal.plainOutput().includes('Lost connection to tilde-agentd — reconnecting…'),
+    );
+
+    await waitFor(() => h.clients.length === 2, 1000);
+    await waitFor(
+      () =>
+        h.clients[1]!.callsFor('events.subscribe').length === 1 &&
+        h.clients[1]!.callsFor('conversations.get').length === 1 &&
+        h.clients[1]!.callsFor('tasks.list').length === 1,
+      1000,
+    );
+
+    h.terminal.type('\x04');
+    assert.equal(await runPromise, ExitCode.Ok);
+  });
+
+  it('exits 4 when reconnect times out', async () => {
+    const firstClient = new FakeDaemonClient(async (method) => {
+      switch (method) {
+        case 'config.get':
+          return makeDefaultConfig();
+        case 'events.subscribe':
+          return { ok: true, subscribed: true };
+        case 'tasks.list':
+          return [];
+        case 'conversations.list':
+          return [makeSummary()];
+        case 'conversations.get':
+          return { summary: makeSummary(), messages: [makeMessage()], pendingPlans: [] };
+        default:
+          return undefined;
+      }
+    });
+    let attempts = 0;
+    const terminal = new FakeTerminal();
+    const app = new TildeTuiApp({
+      connect: async () => {
+        attempts += 1;
+        if (attempts === 1) {
+          return firstClient;
+        }
+        throw new Error('ECONNREFUSED');
+      },
+      terminal,
+      theme: createTuiTheme('dark', 'none'),
+      handoff: async () => ({ status: 'started' }),
+      reconnectIntervalMs: 15,
+      reconnectTimeoutMs: 60,
+    });
+
+    const runPromise = app.run();
+    await waitFor(() => terminal.startCount === 1);
+    firstClient.disconnect();
+
+    assert.equal(await runPromise, ExitCode.DaemonUnavailable);
+  });
+
+  it('ctrl+t switcher loads the selected conversation', async () => {
+    const c1 = makeSummary({ id: '1', title: 'First task', updatedAt: '2026-12-18T10:10:00.000Z' });
+    const c2 = makeSummary({ id: '2', title: 'Second task', updatedAt: '2026-12-18T10:05:00.000Z' });
+    const h = makeTuiHarness({
+      conversations: [c1, c2],
+      snapshots: {
+        '1': {
+          summary: c1,
+          messages: [makeMessage({ id: 'm1', content: 'Content of one' })],
+          pendingPlans: [],
+        },
+        '2': {
+          summary: c2,
+          messages: [makeMessage({ id: 'm2', conversationId: '2', content: 'Content of two' })],
+          pendingPlans: [],
+        },
+      },
+    });
+
+    const runPromise = h.app.run();
+    await waitFor(() => h.terminal.plainOutput().includes('Content of one'));
+
+    h.terminal.type('\x14');
+    await waitFor(() => h.terminal.plainOutput().includes('#2 Second task'));
+
+    h.terminal.type('\x1b[B');
+    h.terminal.type('\x1b[B');
+    h.terminal.type('\r');
+
+    await waitFor(() => h.terminal.plainOutput().includes('Content of two'));
+    const getCalls = h.clients[0]!.callsFor('conversations.get');
+    assert.deepEqual(getCalls[getCalls.length - 1]!.params, { conversationId: '2' });
+
+    h.terminal.type('\x04');
+    assert.equal(await runPromise, ExitCode.Ok);
+  });
+
+  it('supports attach on paused awaiting_elevation plan with elevationMode none', async () => {
+    const pausedPlan = makePlan({
+      planId: 'plan-paused',
+      requiresRoot: true,
+      status: 'awaiting_elevation',
+      elevationMode: 'none',
+    });
+    const elevatedPlan: PlanCheckPayload = {
+      ...pausedPlan,
+      elevationMode: 'tty_sudo',
+      scriptPath: '/tmp/runs/plan-paused.sh',
+      logPath: '/tmp/runs/plan-paused.log',
+      exitPath: '/tmp/runs/plan-paused.exit',
+    };
+    const h = makeTuiHarness({
+      initialConversationId: '1',
+      snapshots: {
+        '1': {
+          summary: makeSummary({ status: 'awaiting_elevation' }),
+          messages: [makeMessage()],
+          pendingPlans: [pausedPlan],
+        },
+      },
+      rpcOverride: (method) => {
+        if (method === 'plans.decide') {
+          return elevatedPlan;
+        }
+        return FALLTHROUGH;
+      },
+    });
+
+    const runPromise = h.app.run();
+    await waitFor(() =>
+      h.terminal.plainOutput().includes('[p] Proceed   [i] Inspect   [s] Skip   [esc] Later'),
+    );
+
+    h.terminal.type('p');
+    await waitFor(() => h.clients[0]!.callsFor('plans.decide').length === 1);
+    assert.deepEqual(h.clients[0]!.callsFor('plans.decide')[0]!.params, {
+      planId: 'plan-paused',
+      decision: 'proceed',
+      elevationMode: 'tty_sudo',
+    });
+
+    h.terminal.type('\x04');
+    assert.equal(await runPromise, ExitCode.Ok);
+  });
+
+  it('calls onNeedsSetup when defaultProvider is missing and exits 1 if false', async () => {
+    let setupCalled = 0;
+    const h = makeTuiHarness({
+      config: {},
+      onNeedsSetup: async () => {
+        setupCalled += 1;
+        return false;
+      },
+    });
+
+    const code = await h.app.run();
+    assert.equal(code, ExitCode.Error);
+    assert.equal(setupCalled, 1);
+    assert.equal(h.terminal.startCount, 0);
+  });
+
+  it('handles /help and /quit slash commands', async () => {
+    const h = makeTuiHarness();
+    const runPromise = h.app.run();
+    await waitFor(() => h.terminal.plainOutput().includes('PipeWire is healthy.'));
+
+    h.terminal.type('/help');
+    h.terminal.type('\r');
+    await waitFor(() => h.terminal.plainOutput().includes('/switch'));
+
+    h.terminal.type('/quit');
+    h.terminal.type('\r');
+    assert.equal(await runPromise, ExitCode.Ok);
+  });
+
+  it('shows unavailable reason notice and leaves paused', async () => {
+    const plan = makePlan({ planId: 'plan-unavail', requiresRoot: true, status: 'pending' });
+    const elevatedPlan: PlanCheckPayload = {
+      ...plan,
+      status: 'awaiting_elevation',
+      elevationMode: 'tty_sudo',
+      scriptPath: '/tmp/runs/plan-unavail.sh',
+      logPath: '/tmp/runs/plan-unavail.log',
+      exitPath: '/tmp/runs/plan-unavail.exit',
+    };
+    const h = makeTuiHarness({
+      snapshots: {
+        '1': { summary: makeSummary(), messages: [makeMessage()], pendingPlans: [plan] },
+      },
+      rpcOverride: (method) => (method === 'plans.decide' ? elevatedPlan : FALLTHROUGH),
+      handoff: async () => ({ status: 'unavailable', reason: 'sudo binary not found' }),
+    });
+
+    const runPromise = h.app.run();
+    await waitFor(() => h.terminal.plainOutput().includes('Restart PipeWire service'));
+
+    h.terminal.type('p');
+    await waitFor(() => h.terminal.plainOutput().includes('sudo binary not found'));
+    assert.equal(h.clients[0]!.callsFor('plans.notifyElevationStarted').length, 0);
+
+    h.terminal.type('\x04');
+    assert.equal(await runPromise, ExitCode.Ok);
+  });
+
+  it('clamps rendered lines within viewport width across sizes including overlay and reconnect notice', async () => {
+    const longTitle = '日本語の非常に長いタイトル'.repeat(8);
+    const summary = makeSummary({
+      id: '1',
+      title: longTitle,
+      providerId: 'very-long-provider-name',
+      modelId: 'very-long-model-identifier-v123',
+    });
+    for (const width of [20, 40, 80, 200]) {
+      const h = makeTuiHarness({
+        columns: width,
+        rows: 24,
+        reconnectIntervalMs: 500,
+        reconnectTimeoutMs: 1000,
+        conversations: [
+          summary,
+          makeSummary({ id: '2', title: longTitle, updatedAt: '2026-12-18T10:00:00.000Z' }),
+        ],
+        snapshots: {
+          '1': {
+            summary,
+            messages: [makeMessage({ content: 'hello '.repeat(30) })],
+            pendingPlans: [],
+          },
+        },
+        tasks: [
+          {
+            conversationId: '2',
+            title: longTitle,
+            status: 'running',
+            updatedAt: '2026-12-18T10:06:00.000Z',
+          },
+        ],
+      });
+      const runPromise = h.app.run();
+      await waitFor(() => h.terminal.chunks.length > 0);
+      await sleep(30);
+
+      for (const line of h.terminal.renderedLinesFromRaw()) {
+        const w = visibleWidth(line);
+        assert.ok(
+          w <= width,
+          `initial frame line exceeded width ${width} (${w}): ${JSON.stringify(line)}`,
+        );
+      }
+
+      h.terminal.clearOutput();
+      h.terminal.type('\x14');
+      await waitFor(() => h.terminal.chunks.length > 0);
+      await sleep(30);
+      for (const line of h.terminal.renderedLinesFromRaw()) {
+        const w = visibleWidth(line);
+        assert.ok(
+          w <= width,
+          `overlay frame line exceeded width ${width} (${w}): ${JSON.stringify(line)}`,
+        );
+      }
+
+      h.terminal.type('\x1b');
+      await sleep(20);
+      h.terminal.clearOutput();
+      h.clients[0]!.disconnect();
+      await waitFor(() => h.terminal.plainOutput().includes('Lost connection'));
+      await sleep(20);
+      for (const line of h.terminal.renderedLinesFromRaw()) {
+        const w = visibleWidth(line);
+        assert.ok(
+          w <= width,
+          `reconnect frame line exceeded width ${width} (${w}): ${JSON.stringify(line)}`,
+        );
+      }
+
+      h.terminal.type('\x04');
+      assert.equal(await runPromise, ExitCode.Ok);
+    }
+  });
+
+  it('toggles activity disclosures with ctrl+o and resets with ctrl+n', async () => {
+    const h = makeTuiHarness({
+      snapshots: {
+        '1': {
+          summary: makeSummary(),
+          messages: [
+            makeMessage({
+              id: 'm1',
+              activities: [
+                {
+                  id: 'act-1',
+                  conversationId: '1',
+                  kind: 'shell',
+                  name: 'shell_run',
+                  title: 'uname -a',
+                  status: 'completed',
+                  exitCode: 0,
+                  output: 'UNIQUE_DISCLOSURE_OUTPUT',
+                  startedAt: '2026-12-18T10:00:00.000Z',
+                  completedAt: '2026-12-18T10:00:01.000Z',
+                },
+              ],
+            }),
+          ],
+          pendingPlans: [],
+        },
+      },
+    });
+
+    const runPromise = h.app.run();
+    await waitFor(() => h.terminal.plainOutput().includes('uname -a'));
+    assert.ok(!h.terminal.plainOutput().includes('UNIQUE_DISCLOSURE_OUTPUT'));
+
+    h.terminal.type('\x0f');
+    await waitFor(() => h.terminal.plainOutput().includes('UNIQUE_DISCLOSURE_OUTPUT'));
+
+    h.terminal.type('\x0e');
+    await waitFor(() => h.terminal.plainOutput().includes('new conversation'));
+
+    h.terminal.type('\x04');
+    assert.equal(await runPromise, ExitCode.Ok);
+  });
+
+  it('emits only foreground ANSI codes when colorMode is truecolor', async () => {
+    const h = makeTuiHarness({ colorMode: 'truecolor' });
+    const runPromise = h.app.run();
+    await waitFor(() => h.terminal.plainOutput().includes('PipeWire is healthy.'));
+
+    const raw = h.terminal.output();
+    assert.ok(!/\x1b\[(?:48;|4[0-7]m|10[0-7]m)/.test(raw), 'must never paint terminal background');
+
+    h.terminal.type('\x04');
+    assert.equal(await runPromise, ExitCode.Ok);
+  });
+
+  it('runTui rejects attach without a TTY with exit code 2', async () => {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    let errText = '';
+    stderr.on('data', (chunk) => {
+      errText += chunk.toString('utf8');
+    });
+
+    const ctx = createCliContext({
+      stdin,
+      stdout,
+      stderr,
+      connect: async () => {
+        throw new Error('connect must not be called');
+      },
+    });
+
+    const code = await runTui(ctx, { kind: 'attach', conversationId: '42' });
+    assert.equal(code, ExitCode.Usage);
+    assert.equal(errText, 'attach needs a terminal; try: tilde logs 42 --follow\n');
+  });
+});

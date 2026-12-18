@@ -1,0 +1,1233 @@
+import {
+  CombinedAutocompleteProvider,
+  Editor,
+  getTerminalColorMode,
+  Key,
+  matchesKey,
+  ProcessTerminal,
+  TuiMainScreen,
+  type Component,
+  type OverlayHandle,
+  type SelectList,
+  type SlashCommand,
+  type Terminal,
+  type TuiMouseEvent,
+  type TuiMouseEventResult,
+} from '@earendil-works/pi-tui';
+import type {
+  ConversationSummary,
+  PlanCheckPayload,
+  TaskSummary,
+  TildeConfig,
+  TildeEvent,
+} from '@tilde/protocol';
+import type { CliCommand } from '../args.js';
+import { DaemonRpcError, type DaemonClient } from '../client.js';
+import { ExitCode, type CliContext } from '../context.js';
+import { detectThemeName, shouldUseColor } from '../format.js';
+import {
+  handoffFromPlan,
+  runSudoHandoff,
+  type HandoffRequest,
+  type HandoffResult,
+} from '../handoff.js';
+import { ConversationView } from './conversation-view.js';
+import { initConversationState, reduceEvent, type ConversationState } from './state.js';
+import { buildSwitcherItems, createSwitcher } from './switcher.js';
+import { TaskBar } from './task-bar.js';
+import {
+  clampToWidth,
+  createTuiTheme,
+  sanitizeMultiline,
+  sanitizeSingleLine,
+  wrapAndClamp,
+  type TuiTheme,
+} from './theme.js';
+
+const HINT_LINE =
+  'enter send · ctrl+t switch · ctrl+n new · ctrl+o details · ctrl+d leave';
+const SUDO_NOTICE =
+  'Tilde needs administrator rights for this plan. sudo will ask for your password directly — Tilde never sees it.';
+const AUTH_FAILED_NOTICE =
+  'sudo did not authorize this plan.  [r] Retry   [l] Leave paused   [s] Skip';
+const RECONNECT_NOTICE = 'Lost connection to tilde-agentd — reconnecting…';
+const CANCEL_CONFIRM_NOTICE = 'Press ctrl+c again to cancel this task';
+const BACKGROUND_TASKS_EXIT_NOTICE =
+  'Tasks keep running in the background · tilde tasks';
+const HELP_NOTICE =
+  'Commands: /new · /switch · /cancel · /help · /quit  |  Keys: ctrl+t switch · ctrl+n new · ctrl+o details · ctrl+c cancel · ctrl+d leave';
+
+const DEFAULT_RECONNECT_INTERVAL_MS = 1000;
+const DEFAULT_RECONNECT_TIMEOUT_MS = 30_000;
+const DEFAULT_TASK_REFRESH_DEBOUNCE_MS = 250;
+const DEFAULT_CANCEL_CONFIRM_MS = 2000;
+
+const SLASH_COMMANDS: SlashCommand[] = [
+  { name: 'new', description: 'Start a new conversation' },
+  { name: 'switch', description: 'Switch conversation' },
+  { name: 'cancel', description: 'Cancel the running task' },
+  { name: 'help', description: 'Show shortcuts and commands' },
+  { name: 'quit', description: 'Leave without cancelling tasks' },
+];
+
+export interface TuiAppOptions {
+  connect: () => Promise<DaemonClient>;
+  terminal: Terminal;
+  theme: TuiTheme;
+  initialConversationId?: string;
+  newConversation?: boolean;
+  handoff: (request: HandoffRequest) => Promise<HandoffResult>;
+  onNeedsSetup?: () => Promise<boolean>;
+  cwd?: string;
+  reconnectIntervalMs?: number;
+  reconnectTimeoutMs?: number;
+  taskRefreshDebounceMs?: number;
+  cancelConfirmMs?: number;
+}
+
+class HeaderLine implements Component {
+  private readonly theme: TuiTheme;
+  private title = 'new conversation';
+  private modelLabel: string | undefined;
+
+  constructor(theme: TuiTheme) {
+    this.theme = theme;
+  }
+
+  setContext(title: string, modelLabel?: string): void {
+    this.title = sanitizeSingleLine(title || '(untitled)');
+    this.modelLabel = modelLabel ? sanitizeSingleLine(modelLabel) : undefined;
+  }
+
+  invalidate(): void {
+    // No cached render state.
+  }
+
+  render(width: number): string[] {
+    if (width <= 0) {
+      return [];
+    }
+    const brand = `${this.theme.italic(this.theme.fg.accent('~'))}${this.theme.fg.ink(' tilde')}`;
+    const meta = this.modelLabel
+      ? ` · ${this.title} · ${this.modelLabel}`
+      : ` · ${this.title}`;
+    return [clampToWidth(`${brand}${this.theme.fg.muted(meta)}`, width)];
+  }
+}
+
+class FooterLine implements Component {
+  private readonly theme: TuiTheme;
+  private notice: string | undefined;
+
+  constructor(theme: TuiTheme) {
+    this.theme = theme;
+  }
+
+  setNotice(notice: string | undefined): void {
+    this.notice = notice;
+  }
+
+  invalidate(): void {
+    // No cached render state.
+  }
+
+  render(width: number): string[] {
+    if (width <= 0) {
+      return [];
+    }
+    const lines: string[] = [];
+    if (this.notice && this.notice.length > 0) {
+      for (const line of sanitizeMultiline(this.notice)) {
+        for (const wrapped of wrapAndClamp(line, width)) {
+          lines.push(this.theme.fg.muted(wrapped));
+        }
+      }
+    }
+    lines.push(this.theme.fg.muted(clampToWidth(HINT_LINE, width)));
+    return lines;
+  }
+}
+
+class SwitcherOverlay implements Component {
+  private readonly list: SelectList;
+  private readonly theme: TuiTheme;
+
+  constructor(list: SelectList, theme: TuiTheme) {
+    this.list = list;
+    this.theme = theme;
+  }
+
+  invalidate(): void {
+    this.list.invalidate();
+  }
+
+  handleInput(data: string): void {
+    this.list.handleInput?.(data);
+  }
+
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    return this.list.handleMouse?.(event);
+  }
+
+  render(width: number): string[] {
+    if (width <= 0) {
+      return [];
+    }
+    const lines: string[] = [
+      this.theme.fg.muted(clampToWidth('Switch conversation', width)),
+    ];
+    for (const line of this.list.render(width)) {
+      lines.push(clampToWidth(line, width));
+    }
+    lines.push(
+      this.theme.fg.muted(clampToWidth('enter select · esc close', width)),
+    );
+    return lines;
+  }
+}
+
+function compareUpdatedDesc(a: ConversationSummary, b: ConversationSummary): number {
+  const aMs = Date.parse(a.updatedAt);
+  const bMs = Date.parse(b.updatedAt);
+  if (Number.isFinite(aMs) && Number.isFinite(bMs) && aMs !== bMs) {
+    return bMs - aMs;
+  }
+  return b.updatedAt.localeCompare(a.updatedAt);
+}
+
+function formatModelLabel(
+  providerId?: string,
+  modelId?: string,
+): string | undefined {
+  if (providerId && modelId) {
+    return `${providerId}/${modelId}`;
+  }
+  return providerId ?? modelId;
+}
+
+function shouldRefreshTasks(event: TildeEvent): boolean {
+  return (
+    event.type === 'conversation_updated' ||
+    event.type === 'run_started' ||
+    event.type === 'run_completed' ||
+    event.type === 'run_failed' ||
+    event.type === 'run_cancelled' ||
+    event.type === 'plan_pending' ||
+    event.type === 'plan_updated'
+  );
+}
+
+function planFocusKey(plan: PlanCheckPayload, hasNotice: boolean): string {
+  return `${plan.status}:${plan.elevationMode ?? ''}:${hasNotice ? '1' : '0'}`;
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function isTtyStream(stream: NodeJS.ReadableStream | NodeJS.WritableStream): boolean {
+  return Boolean((stream as { isTTY?: boolean }).isTTY);
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export class TildeTuiApp {
+  private readonly options: TuiAppOptions;
+  private readonly terminal: Terminal;
+  private readonly theme: TuiTheme;
+  private readonly tui: TuiMainScreen;
+  private readonly header: HeaderLine;
+  private readonly view: ConversationView;
+  private readonly taskBar: TaskBar;
+  private readonly editor: Editor;
+  private readonly footer: FooterLine;
+  private readonly reconnectIntervalMs: number;
+  private readonly reconnectTimeoutMs: number;
+  private readonly taskRefreshDebounceMs: number;
+  private readonly cancelConfirmMs: number;
+
+  private client: DaemonClient | undefined;
+  private unsubEvent: (() => void) | undefined;
+  private unsubClose: (() => void) | undefined;
+  private removeInputListener: (() => void) | undefined;
+
+  private config: TildeConfig = {};
+  private state: ConversationState | undefined;
+  private tasks: TaskSummary[] = [];
+  private allExpanded = false;
+
+  private readonly ownedElevationPlanIds = new Set<string>();
+  private readonly handoffRequests = new Map<string, HandoffRequest>();
+  private readonly deferredKeys = new Map<string, string>();
+  private readonly bufferedEvents: TildeEvent[] = [];
+
+  private loadingConversation = false;
+  private loadToken = 0;
+  private handoffInFlight = false;
+  private reconnecting = false;
+  private exiting = false;
+  private tuiStarted = false;
+
+  private switcherOverlay: OverlayHandle | undefined;
+  private switcherOpenSeq = 0;
+  private taskRefreshTimer: NodeJS.Timeout | undefined;
+  private reconnectTimer: NodeJS.Timeout | undefined;
+  private cancelConfirmTimer: NodeJS.Timeout | undefined;
+  private cancelConfirmUntil: number | undefined;
+  private resolveRun: ((code: number) => void) | undefined;
+
+  constructor(options: TuiAppOptions) {
+    this.options = options;
+    this.terminal = options.terminal;
+    this.theme = options.theme;
+    this.reconnectIntervalMs = options.reconnectIntervalMs ?? DEFAULT_RECONNECT_INTERVAL_MS;
+    this.reconnectTimeoutMs = options.reconnectTimeoutMs ?? DEFAULT_RECONNECT_TIMEOUT_MS;
+    this.taskRefreshDebounceMs =
+      options.taskRefreshDebounceMs ?? DEFAULT_TASK_REFRESH_DEBOUNCE_MS;
+    this.cancelConfirmMs = options.cancelConfirmMs ?? DEFAULT_CANCEL_CONFIRM_MS;
+
+    this.tui = new TuiMainScreen(this.terminal);
+    this.header = new HeaderLine(this.theme);
+    this.view = new ConversationView(this.theme);
+    this.taskBar = new TaskBar(this.theme);
+    this.editor = new Editor(this.tui, this.theme.editor);
+    this.editor.setAutocompleteProvider(
+      new CombinedAutocompleteProvider(SLASH_COMMANDS, options.cwd ?? process.cwd()),
+    );
+    this.editor.onSubmit = (text) => {
+      void this.handleSubmit(text);
+    };
+    this.footer = new FooterLine(this.theme);
+
+    this.tui.addChild(this.header);
+    this.tui.addChild(this.view);
+    this.tui.addChild(this.taskBar);
+    this.tui.addChild(this.editor);
+    this.tui.addChild(this.footer);
+    this.tui.setFocus(this.editor);
+  }
+
+  async run(): Promise<number> {
+    let initialClient: DaemonClient | undefined;
+    try {
+      initialClient = await this.options.connect();
+      this.config = await initialClient.call('config.get', undefined);
+      if (!this.config.defaultProvider) {
+        if (!this.options.onNeedsSetup) {
+          initialClient.close();
+          return ExitCode.Error;
+        }
+        const configured = await this.options.onNeedsSetup();
+        if (!configured) {
+          initialClient.close();
+          return ExitCode.Error;
+        }
+        this.config = await initialClient.call('config.get', undefined);
+        if (!this.config.defaultProvider) {
+          initialClient.close();
+          return ExitCode.Error;
+        }
+      }
+
+      this.attachClient(initialClient);
+      this.loadingConversation = true;
+      this.bufferedEvents.length = 0;
+
+      // Subscribe to all conversations before loading snapshots so no event is missed.
+      await initialClient.call('events.subscribe', undefined);
+      this.tasks = await initialClient.call('tasks.list', undefined);
+
+      if (this.options.initialConversationId) {
+        const snapshot = await initialClient.call('conversations.get', {
+          conversationId: this.options.initialConversationId,
+        });
+        this.state = initConversationState(snapshot);
+      } else if (this.options.newConversation) {
+        this.state = undefined;
+      } else {
+        const conversations = await initialClient.call('conversations.list', undefined);
+        const latest = [...conversations].sort(compareUpdatedDesc)[0];
+        if (latest) {
+          const snapshot = await initialClient.call('conversations.get', {
+            conversationId: latest.id,
+          });
+          this.state = initConversationState(snapshot);
+        }
+      }
+
+      this.loadingConversation = false;
+      this.replayBufferedEvents();
+      this.syncHeader();
+      this.syncView();
+      this.syncFocus();
+    } catch (err) {
+      this.loadingConversation = false;
+      this.bufferedEvents.length = 0;
+      this.detachClient();
+      initialClient?.close();
+      throw err;
+    }
+
+    const done = new Promise<number>((resolve) => {
+      this.resolveRun = resolve;
+    });
+
+    this.removeInputListener = this.tui.addInputListener((data) =>
+      this.handleGlobalInput(data),
+    );
+    this.tuiStarted = true;
+    this.tui.start();
+    return await done;
+  }
+
+  private attachClient(client: DaemonClient): void {
+    this.detachClient();
+    this.client = client;
+    this.unsubEvent = client.onEvent((event) => {
+      if (this.client !== client || this.exiting) {
+        return;
+      }
+      this.handleEvent(event);
+    });
+    this.unsubClose = client.onClose(() => {
+      if (this.client !== client || this.exiting || this.reconnecting) {
+        return;
+      }
+      this.handleDisconnect(client);
+    });
+  }
+
+  private detachClient(): void {
+    this.unsubEvent?.();
+    this.unsubEvent = undefined;
+    this.unsubClose?.();
+    this.unsubClose = undefined;
+    this.client = undefined;
+  }
+
+  private handleGlobalInput(data: string): { consume?: boolean } | undefined {
+    if (this.exiting) {
+      return { consume: true };
+    }
+
+    if (matchesKey(data, Key.ctrl('t'))) {
+      if (this.switcherOverlay) {
+        this.closeSwitcher();
+        this.tui.requestRender();
+      } else {
+        void this.openSwitcher();
+      }
+      return { consume: true };
+    }
+
+    if (matchesKey(data, Key.ctrl('n'))) {
+      this.closeSwitcher();
+      this.startNewConversation();
+      return { consume: true };
+    }
+
+    if (matchesKey(data, Key.ctrl('o'))) {
+      this.allExpanded = !this.allExpanded;
+      this.view.setAllExpanded(this.allExpanded);
+      this.tui.requestRender();
+      return { consume: true };
+    }
+
+    if (matchesKey(data, Key.ctrl('c'))) {
+      if (this.switcherOverlay) {
+        this.closeSwitcher();
+        this.tui.requestRender();
+        return { consume: true };
+      }
+      if (this.editor.getText().length > 0) {
+        this.editor.setText('');
+        this.clearCancelConfirm();
+        this.tui.requestRender();
+        return { consume: true };
+      }
+      if (this.state?.running) {
+        this.handleCancelKeypress();
+        return { consume: true };
+      }
+      this.clearCancelConfirm();
+      return { consume: true };
+    }
+
+    if (matchesKey(data, Key.ctrl('d'))) {
+      if (!this.switcherOverlay && this.editor.getText().length === 0) {
+        this.exit(ExitCode.Ok);
+        return { consume: true };
+      }
+    }
+
+    return undefined;
+  }
+
+  private handleCancelKeypress(): void {
+    const now = Date.now();
+    if (this.cancelConfirmUntil !== undefined && now <= this.cancelConfirmUntil) {
+      this.clearCancelConfirm();
+      void this.cancelCurrentConversation();
+      return;
+    }
+
+    this.cancelConfirmUntil = now + this.cancelConfirmMs;
+    this.footer.setNotice(CANCEL_CONFIRM_NOTICE);
+    this.requestRender();
+
+    if (this.cancelConfirmTimer !== undefined) {
+      clearTimeout(this.cancelConfirmTimer);
+    }
+    this.cancelConfirmTimer = setTimeout(() => {
+      this.cancelConfirmTimer = undefined;
+      if (this.cancelConfirmUntil !== undefined && Date.now() >= this.cancelConfirmUntil) {
+        this.cancelConfirmUntil = undefined;
+        if (!this.reconnecting) {
+          this.footer.setNotice(undefined);
+          this.requestRender();
+        }
+      }
+    }, this.cancelConfirmMs);
+  }
+
+  private clearCancelConfirm(): void {
+    this.cancelConfirmUntil = undefined;
+    if (this.cancelConfirmTimer !== undefined) {
+      clearTimeout(this.cancelConfirmTimer);
+      this.cancelConfirmTimer = undefined;
+    }
+    if (!this.reconnecting) {
+      this.footer.setNotice(undefined);
+    }
+  }
+
+  private async cancelCurrentConversation(): Promise<void> {
+    const client = this.client;
+    const conversationId = this.state?.summary.id;
+    if (!client || !conversationId) {
+      return;
+    }
+    try {
+      await client.call('conversations.cancel', { conversationId });
+    } catch (err) {
+      if (!this.exiting && !this.reconnecting) {
+        this.footer.setNotice(`Could not cancel task: ${errorMessage(err)}`);
+        this.requestRender();
+      }
+    }
+  }
+
+  private async handleSubmit(rawText: string): Promise<void> {
+    const text = rawText.trim();
+    if (text.length === 0 || this.exiting) {
+      return;
+    }
+
+    if (text === '/new') {
+      this.startNewConversation();
+      return;
+    }
+    if (text === '/switch') {
+      await this.openSwitcher();
+      return;
+    }
+    if (text === '/cancel') {
+      await this.cancelCurrentConversation();
+      return;
+    }
+    if (text === '/help') {
+      this.footer.setNotice(HELP_NOTICE);
+      this.requestRender();
+      return;
+    }
+    if (text === '/quit') {
+      this.exit(ExitCode.Ok);
+      return;
+    }
+
+    const client = this.client;
+    if (!client || this.reconnecting) {
+      this.footer.setNotice(RECONNECT_NOTICE);
+      this.requestRender();
+      return;
+    }
+
+    this.clearCancelConfirm();
+    const token = this.loadToken;
+    try {
+      let conversationId = this.state?.summary.id;
+      if (!conversationId) {
+        const created = await client.call('conversations.create', undefined);
+        if (this.exiting || token !== this.loadToken) {
+          return;
+        }
+        this.state = initConversationState({
+          summary: created,
+          messages: [],
+          pendingPlans: [],
+        });
+        conversationId = created.id;
+        this.syncHeader();
+        this.syncView();
+        this.requestRender();
+      }
+
+      await client.call('conversations.send', {
+        conversationId,
+        content: text,
+      });
+    } catch (err) {
+      if (!this.exiting && !this.reconnecting) {
+        this.footer.setNotice(`Could not send message: ${errorMessage(err)}`);
+        this.requestRender();
+      }
+    }
+  }
+
+  private handleEvent(event: TildeEvent): void {
+    if (shouldRefreshTasks(event)) {
+      this.scheduleTaskRefresh();
+    }
+
+    if (this.loadingConversation) {
+      this.bufferedEvents.push(event);
+      return;
+    }
+
+    this.applyEvent(event);
+  }
+
+  private replayBufferedEvents(): void {
+    if (this.bufferedEvents.length === 0) {
+      return;
+    }
+    const events = this.bufferedEvents.splice(0);
+    for (const event of events) {
+      this.applyEvent(event);
+    }
+  }
+
+  private applyEvent(event: TildeEvent): void {
+    if (!this.state) {
+      return;
+    }
+
+    // Avoid duplicating a completed message already present in a fetched snapshot.
+    if (
+      event.type === 'run_completed' &&
+      event.conversationId === this.state.summary.id &&
+      event.message &&
+      this.state.messages.some((message) => message.id === event.message!.id)
+    ) {
+      this.state = {
+        ...this.state,
+        streamingText: '',
+        running: false,
+      };
+      this.syncView();
+      this.syncFocus();
+      this.requestRender();
+      return;
+    }
+
+    // Broadcast elevation_handoff never triggers sudo automatically in this client.
+    const next = reduceEvent(this.state, event);
+    if (next === this.state) {
+      return;
+    }
+
+    this.state = next;
+    this.syncHeader();
+    this.syncView();
+    this.syncFocus();
+    this.requestRender();
+  }
+
+  private scheduleTaskRefresh(): void {
+    if (this.exiting || !this.client || this.reconnecting) {
+      return;
+    }
+    if (this.taskRefreshTimer !== undefined) {
+      clearTimeout(this.taskRefreshTimer);
+    }
+    this.taskRefreshTimer = setTimeout(() => {
+      this.taskRefreshTimer = undefined;
+      void this.refreshTasks();
+    }, this.taskRefreshDebounceMs);
+  }
+
+  private async refreshTasks(): Promise<void> {
+    const client = this.client;
+    if (!client || this.exiting || this.reconnecting) {
+      return;
+    }
+    try {
+      const tasks = await client.call('tasks.list', undefined);
+      if (this.exiting || this.client !== client) {
+        return;
+      }
+      this.tasks = tasks;
+      this.taskBar.setTasks(this.tasks, this.state?.summary.id);
+      this.requestRender();
+    } catch {
+      // Transient refresh failures will be handled by disconnect/reconnect.
+    }
+  }
+
+  private startNewConversation(): void {
+    this.loadToken += 1;
+    this.loadingConversation = false;
+    this.bufferedEvents.length = 0;
+    this.deferredKeys.clear();
+    this.clearCancelConfirm();
+    this.state = undefined;
+    this.syncHeader();
+    this.syncView();
+    this.syncFocus();
+    this.requestRender();
+  }
+
+  private async loadConversation(conversationId: string): Promise<void> {
+    const client = this.client;
+    if (!client || this.exiting || this.reconnecting) {
+      return;
+    }
+    const token = ++this.loadToken;
+    this.loadingConversation = true;
+    this.bufferedEvents.length = 0;
+    this.deferredKeys.clear();
+    this.clearCancelConfirm();
+
+    try {
+      const snapshot = await client.call('conversations.get', { conversationId });
+      if (this.exiting || token !== this.loadToken || this.client !== client) {
+        return;
+      }
+      this.state = initConversationState(snapshot);
+      this.loadingConversation = false;
+      this.replayBufferedEvents();
+      this.syncHeader();
+      this.syncView();
+      this.syncFocus();
+      this.requestRender();
+    } catch (err) {
+      if (token === this.loadToken) {
+        this.loadingConversation = false;
+        this.bufferedEvents.length = 0;
+      }
+      if (!this.exiting && !this.reconnecting) {
+        this.footer.setNotice(`Could not load conversation #${conversationId}: ${errorMessage(err)}`);
+        this.requestRender();
+      }
+    }
+  }
+
+  private async openSwitcher(): Promise<void> {
+    const client = this.client;
+    if (!client || this.exiting || this.reconnecting) {
+      return;
+    }
+    const seq = ++this.switcherOpenSeq;
+    try {
+      const [tasks, conversations] = await Promise.all([
+        client.call('tasks.list', undefined),
+        client.call('conversations.list', undefined),
+      ]);
+      if (this.exiting || seq !== this.switcherOpenSeq || this.client !== client) {
+        return;
+      }
+      this.tasks = tasks;
+      this.taskBar.setTasks(this.tasks, this.state?.summary.id);
+      const items = buildSwitcherItems(tasks, conversations);
+      this.closeSwitcher();
+      const list = createSwitcher(
+        items,
+        this.theme,
+        (value) => {
+          this.closeSwitcher();
+          if (value === 'new') {
+            this.startNewConversation();
+          } else {
+            void this.loadConversation(value);
+          }
+        },
+        () => {
+          this.closeSwitcher();
+          this.requestRender();
+        },
+      );
+      const overlay = new SwitcherOverlay(list, this.theme);
+      this.switcherOverlay = this.tui.showOverlay(overlay, {
+        width: '80%',
+        maxHeight: '60%',
+      });
+      this.requestRender();
+    } catch (err) {
+      if (!this.exiting && !this.reconnecting && seq === this.switcherOpenSeq) {
+        this.footer.setNotice(`Could not open switcher: ${errorMessage(err)}`);
+        this.requestRender();
+      }
+    }
+  }
+
+  private closeSwitcher(): void {
+    this.switcherOpenSeq += 1;
+    if (!this.switcherOverlay) {
+      return;
+    }
+    const handle = this.switcherOverlay;
+    this.switcherOverlay = undefined;
+    handle.hide();
+  }
+
+  private syncHeader(): void {
+    if (!this.state) {
+      this.header.setContext(
+        'new conversation',
+        formatModelLabel(this.config.defaultProvider, this.config.defaultModel),
+      );
+      return;
+    }
+    const providerId = this.state.summary.providerId ?? this.config.defaultProvider;
+    const modelId = this.state.summary.modelId ?? this.config.defaultModel;
+    this.header.setContext(
+      this.state.summary.title || '(untitled)',
+      formatModelLabel(providerId, modelId),
+    );
+  }
+
+  private syncView(): void {
+    if (this.state) {
+      this.view.sync(this.state);
+      this.bindPlanViews();
+    } else {
+      this.view.clear();
+      this.view.invalidate();
+    }
+    this.taskBar.setTasks(this.tasks, this.state?.summary.id);
+  }
+
+  private bindPlanViews(): void {
+    if (!this.state) {
+      return;
+    }
+    for (const plan of this.state.plans.values()) {
+      const planView = this.view.getPlanView(plan.planId);
+      if (!planView) {
+        continue;
+      }
+
+      if (plan.status !== 'awaiting_elevation') {
+        this.ownedElevationPlanIds.delete(plan.planId);
+        this.handoffRequests.delete(plan.planId);
+        this.deferredKeys.delete(plan.planId);
+        planView.setElevationOwner(false);
+        planView.setNotice(undefined);
+      } else {
+        planView.setElevationOwner(this.ownedElevationPlanIds.has(plan.planId));
+      }
+
+      planView.onDecision = (decision) => {
+        void this.handlePlanDecision(plan.planId, decision);
+      };
+      planView.onDefer = () => {
+        const currentPlan = planView.getPlan();
+        this.deferredKeys.set(
+          currentPlan.planId,
+          planFocusKey(currentPlan, planView.hasNotice()),
+        );
+        this.syncFocus();
+        this.requestRender();
+      };
+      planView.onRetry = () => {
+        void this.handlePlanRetry(plan.planId);
+      };
+    }
+  }
+
+  private syncFocus(): void {
+    if (this.exiting || this.handoffInFlight || this.switcherOverlay) {
+      return;
+    }
+    const focusable = this.view.getFocusablePlan();
+    if (focusable) {
+      const plan = focusable.getPlan();
+      const key = planFocusKey(plan, focusable.hasNotice());
+      if (this.deferredKeys.get(plan.planId) !== key) {
+        this.tui.setFocus(focusable);
+        return;
+      }
+    }
+    this.tui.setFocus(this.editor);
+  }
+
+  private async handlePlanDecision(
+    planId: string,
+    decision: 'proceed' | 'skip',
+  ): Promise<void> {
+    const client = this.client;
+    const plan = this.state?.plans.get(planId);
+    if (!client || !plan || this.exiting || this.reconnecting) {
+      return;
+    }
+
+    try {
+      const updated = await client.call(
+        'plans.decide',
+        decision === 'proceed' && plan.requiresRoot
+          ? { planId, decision: 'proceed', elevationMode: 'tty_sudo' }
+          : { planId, decision },
+      );
+
+      if (this.state) {
+        const plans = new Map(this.state.plans);
+        plans.set(updated.planId, updated);
+        this.state = { ...this.state, plans };
+      }
+
+      if (decision === 'skip') {
+        this.ownedElevationPlanIds.delete(planId);
+        this.handoffRequests.delete(planId);
+        this.deferredKeys.delete(planId);
+        this.view.getPlanView(planId)?.setNotice(undefined);
+        this.syncView();
+        this.syncFocus();
+        this.requestRender();
+        return;
+      }
+
+      // Only the client whose own plans.decide returned the handoff runs sudo.
+      const request = handoffFromPlan(updated);
+      if (!request) {
+        this.deferredKeys.delete(planId);
+        this.syncView();
+        this.syncFocus();
+        this.requestRender();
+        return;
+      }
+
+      this.ownedElevationPlanIds.add(planId);
+      this.handoffRequests.set(planId, request);
+      this.deferredKeys.delete(planId);
+      this.syncView();
+      const planView = this.view.getPlanView(planId);
+      planView?.setElevationOwner(true);
+      planView?.setNotice(undefined);
+      await this.runHandoff(planId, request);
+    } catch (err) {
+      if (!this.exiting && !this.reconnecting) {
+        const planView = this.view.getPlanView(planId);
+        if (planView) {
+          planView.setNotice(`Plan decision failed: ${errorMessage(err)}`);
+        } else {
+          this.footer.setNotice(`Plan decision failed: ${errorMessage(err)}`);
+        }
+        this.syncFocus();
+        this.requestRender();
+      }
+    }
+  }
+
+  private async handlePlanRetry(planId: string): Promise<void> {
+    const planView = this.view.getPlanView(planId);
+    const plan = this.state?.plans.get(planId) ?? planView?.getPlan();
+    if (!plan || this.exiting) {
+      return;
+    }
+
+    const request = this.ownedElevationPlanIds.has(planId)
+      ? (this.handoffRequests.get(planId) ?? handoffFromPlan(plan))
+      : handoffFromPlan(plan);
+    if (!request) {
+      if (planView) {
+        planView.setNotice('Cannot run sudo handoff: missing handoff artifacts.');
+        this.deferredKeys.set(planId, planFocusKey(planView.getPlan(), true));
+      }
+      this.syncFocus();
+      this.requestRender();
+      return;
+    }
+
+    this.ownedElevationPlanIds.add(planId);
+    this.handoffRequests.set(planId, request);
+    this.deferredKeys.delete(planId);
+    planView?.setElevationOwner(true);
+    planView?.setNotice(undefined);
+    await this.runHandoff(planId, request);
+  }
+
+  private async runHandoff(planId: string, request: HandoffRequest): Promise<void> {
+    if (this.handoffInFlight || this.exiting) {
+      return;
+    }
+    this.handoffInFlight = true;
+
+    let result: HandoffResult;
+    try {
+      await this.terminal.drainInput(200, 50);
+      this.tui.stop();
+      this.terminal.write(`${SUDO_NOTICE}\n`);
+      result = await this.options.handoff(request);
+    } catch (err) {
+      result = {
+        status: 'unavailable',
+        reason: errorMessage(err),
+      };
+    } finally {
+      this.handoffInFlight = false;
+      if (!this.exiting && this.tuiStarted) {
+        this.tui.start();
+        this.tui.requestRender(true);
+      }
+    }
+
+    if (this.exiting) {
+      return;
+    }
+
+    const planView = this.view.getPlanView(planId);
+    if (result.status === 'started') {
+      this.deferredKeys.delete(planId);
+      planView?.setNotice(undefined);
+      const client = this.client;
+      if (client && !this.reconnecting) {
+        try {
+          await client.call(
+            'plans.notifyElevationStarted',
+            result.pid !== undefined ? { planId, pid: result.pid } : { planId },
+          );
+        } catch (err) {
+          this.footer.setNotice(
+            `Could not notify daemon that sudo started: ${errorMessage(err)}`,
+          );
+        }
+      }
+      this.syncFocus();
+      this.requestRender();
+      return;
+    }
+
+    if (result.status === 'auth_failed') {
+      if (planView) {
+        planView.setElevationOwner(true);
+        planView.setNotice(AUTH_FAILED_NOTICE);
+      }
+      this.deferredKeys.delete(planId);
+      this.syncFocus();
+      this.requestRender();
+      return;
+    }
+
+    if (planView) {
+      planView.setElevationOwner(true);
+      planView.setNotice(`Cannot run sudo handoff: ${result.reason}`);
+      this.deferredKeys.set(planId, planFocusKey(planView.getPlan(), true));
+    } else {
+      this.footer.setNotice(`Cannot run sudo handoff: ${result.reason}`);
+    }
+    this.syncFocus();
+    this.requestRender();
+  }
+
+  private handleDisconnect(closedClient: DaemonClient): void {
+    if (this.client !== closedClient || this.exiting || this.reconnecting) {
+      return;
+    }
+    if (this.taskRefreshTimer !== undefined) {
+      clearTimeout(this.taskRefreshTimer);
+      this.taskRefreshTimer = undefined;
+    }
+    this.clearCancelConfirm();
+    this.detachClient();
+    this.reconnecting = true;
+    this.footer.setNotice(RECONNECT_NOTICE);
+    this.requestRender();
+    void this.reconnectLoop();
+  }
+
+  private waitForReconnectDelay(ms: number): Promise<void> {
+    if (ms <= 0) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = undefined;
+        resolve();
+      }, ms);
+    });
+  }
+
+  private async reconnectLoop(): Promise<void> {
+    const deadline = Date.now() + this.reconnectTimeoutMs;
+    const targetConversationId = this.state?.summary.id;
+
+    while (!this.exiting) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        this.exit(ExitCode.DaemonUnavailable);
+        return;
+      }
+
+      await this.waitForReconnectDelay(Math.min(this.reconnectIntervalMs, remaining));
+      if (this.exiting) {
+        return;
+      }
+
+      let candidate: DaemonClient | undefined;
+      try {
+        candidate = await this.options.connect();
+        if (this.exiting) {
+          candidate.close();
+          return;
+        }
+
+        this.attachClient(candidate);
+        this.loadingConversation = true;
+        this.bufferedEvents.length = 0;
+
+        await candidate.call('events.subscribe', undefined);
+        const tasks = await candidate.call('tasks.list', undefined);
+
+        if (targetConversationId) {
+          try {
+            const snapshot = await candidate.call('conversations.get', {
+              conversationId: targetConversationId,
+            });
+            this.state = initConversationState(snapshot);
+          } catch (err) {
+            if (err instanceof DaemonRpcError) {
+              this.state = undefined;
+            } else {
+              throw err;
+            }
+          }
+        }
+
+        if (this.exiting) {
+          return;
+        }
+
+        this.tasks = tasks;
+        this.loadingConversation = false;
+        this.reconnecting = false;
+        this.footer.setNotice(undefined);
+        this.replayBufferedEvents();
+        this.syncHeader();
+        this.syncView();
+        this.syncFocus();
+        this.requestRender();
+        return;
+      } catch {
+        this.loadingConversation = false;
+        this.bufferedEvents.length = 0;
+        if (candidate && this.client === candidate) {
+          this.detachClient();
+        }
+        candidate?.close();
+        if (Date.now() >= deadline) {
+          this.exit(ExitCode.DaemonUnavailable);
+          return;
+        }
+      }
+    }
+  }
+
+  private hasActiveTasks(): boolean {
+    if (this.state?.running) {
+      return true;
+    }
+    return this.tasks.some(
+      (task) =>
+        task.status === 'running' ||
+        task.status === 'awaiting_plan' ||
+        task.status === 'awaiting_elevation',
+    );
+  }
+
+  private requestRender(): void {
+    if (!this.exiting && !this.handoffInFlight && this.tuiStarted) {
+      this.tui.requestRender();
+    }
+  }
+
+  private exit(code: number): void {
+    if (this.exiting) {
+      return;
+    }
+    this.exiting = true;
+
+    if (this.taskRefreshTimer !== undefined) {
+      clearTimeout(this.taskRefreshTimer);
+      this.taskRefreshTimer = undefined;
+    }
+    if (this.reconnectTimer !== undefined) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = undefined;
+    }
+    if (this.cancelConfirmTimer !== undefined) {
+      clearTimeout(this.cancelConfirmTimer);
+      this.cancelConfirmTimer = undefined;
+    }
+
+    this.closeSwitcher();
+    this.removeInputListener?.();
+    this.removeInputListener = undefined;
+
+    const client = this.client;
+    this.detachClient();
+    client?.close();
+
+    if (this.tuiStarted) {
+      this.tui.stop();
+    }
+
+    if (code === ExitCode.Ok && this.hasActiveTasks()) {
+      this.terminal.write(`${BACKGROUND_TASKS_EXIT_NOTICE}\n`);
+    }
+
+    this.resolveRun?.(code);
+  }
+}
+
+export async function runTui(
+  ctx: CliContext,
+  cmd: Extract<CliCommand, { kind: 'tui' | 'attach' }>,
+): Promise<number> {
+  if (
+    cmd.kind === 'attach' &&
+    (!isTtyStream(ctx.stdin) || !isTtyStream(ctx.stdout))
+  ) {
+    ctx.stderr.write(
+      `attach needs a terminal; try: tilde logs ${cmd.conversationId} --follow\n`,
+    );
+    return ExitCode.Usage;
+  }
+
+  const colorMode = shouldUseColor(ctx.stdout, ctx.env)
+    ? getTerminalColorMode()
+    : 'none';
+  const theme = createTuiTheme(detectThemeName(ctx.env), colorMode);
+  const terminal = new ProcessTerminal();
+
+  const app = new TildeTuiApp({
+    connect: () => ctx.connect({ autostart: true }),
+    terminal,
+    theme,
+    initialConversationId: cmd.conversationId,
+    newConversation: cmd.kind === 'tui' ? cmd.newConversation : false,
+    handoff: (request) =>
+      runSudoHandoff(request, {
+        runsDir: ctx.paths.runsDir,
+        env: ctx.env,
+        hasTty: true,
+      }),
+    onNeedsSetup: async () => {
+      ctx.stderr.write('No model is set up yet. Run: tilde setup\n');
+      return false;
+    },
+  });
+
+  return await app.run();
+}
