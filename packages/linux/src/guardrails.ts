@@ -47,11 +47,11 @@ const PARTITION_EDITORS = new Set([
 
 const BLOCK_WIPERS = new Set(['mke2fs', 'mkswap', 'blkdiscard', 'shred']);
 
-function deny(reason: string): GuardrailVerdict {
+function deny(action: string): GuardrailVerdict {
   return {
     allowed: false,
     code: 'GUARDRAIL_REQUIRES_PLAN',
-    reason,
+    reason: `${action} Call propose_plan to request explicit user approval first.`,
   };
 }
 
@@ -230,10 +230,10 @@ function unwrapCommandTokens(tokens: string[]): string[] {
 
 function isCatastrophicRmTarget(normalizedTarget: string, normHome: string): string | null {
   if (normalizedTarget === '/' || normalizedTarget === '/*') {
-    return `Refusing recursive deletion of root path "${normalizedTarget}" without an explicit plan.`;
+    return `Refusing recursive deletion of root path "${normalizedTarget}".`;
   }
   if (normHome && (normalizedTarget === normHome || normalizedTarget === `${normHome}/*`)) {
-    return `Refusing recursive deletion of home directory "${normalizedTarget}" without an explicit plan.`;
+    return `Refusing recursive deletion of home directory "${normalizedTarget}".`;
   }
   if (
     (normHome &&
@@ -243,12 +243,12 @@ function isCatastrophicRmTarget(normalizedTarget: string, normHome: string): str
         normalizedTarget === `${normHome}/.gnupg/*`)) ||
     /^\/home\/[^/]+\/\.(ssh|gnupg)(?:\/\*)?$/.test(normalizedTarget)
   ) {
-    return `Refusing recursive deletion of key directory "${normalizedTarget}" without an explicit plan.`;
+    return `Refusing recursive deletion of key directory "${normalizedTarget}".`;
   }
 
   for (const sysDir of CRITICAL_SYSTEM_DIRS) {
     if (normalizedTarget === sysDir || normalizedTarget === `${sysDir}/*`) {
-      return `Refusing recursive deletion of system directory "${normalizedTarget}" without an explicit plan.`;
+      return `Refusing recursive deletion of system directory "${normalizedTarget}".`;
     }
   }
 
@@ -261,15 +261,13 @@ function checkSegmentRedirections(tokens: string[]): GuardrailVerdict | null {
     if (/^(?:[012&]?>>?)$/.test(tok)) {
       const target = tokens[i + 1];
       if (target && isRawBlockDevice(target)) {
-        return deny(`Refusing raw block-device redirection to "${target}" without an explicit plan.`);
+        return deny(`Refusing raw block-device redirection to "${target}".`);
       }
       continue;
     }
     const inlineMatch = tok.match(/^(?:[012&]?>>?)(.+)$/);
     if (inlineMatch && isRawBlockDevice(inlineMatch[1])) {
-      return deny(
-        `Refusing raw block-device redirection to "${inlineMatch[1]}" without an explicit plan.`,
-      );
+      return deny(`Refusing raw block-device redirection to "${inlineMatch[1]}".`);
     }
   }
   return null;
@@ -299,7 +297,7 @@ function checkRmCommand(args: string[], normHome: string): GuardrailVerdict | nu
   if (!recursive) {
     for (const target of targets) {
       if (isRawBlockDevice(target)) {
-        return deny(`Refusing rm targeting raw block device "${target}" without an explicit plan.`);
+        return deny(`Refusing rm targeting raw block device "${target}".`);
       }
     }
     return null;
@@ -312,7 +310,7 @@ function checkRmCommand(args: string[], normHome: string): GuardrailVerdict | nu
       return deny(reason);
     }
     if (isRawBlockDevice(normalized)) {
-      return deny(`Refusing recursive rm targeting raw block device "${target}" without an explicit plan.`);
+      return deny(`Refusing recursive rm targeting raw block device "${target}".`);
     }
   }
   return null;
@@ -324,7 +322,7 @@ function checkBlockDeviceCommand(cmdName: string, args: string[]): GuardrailVerd
       if (arg.startsWith('of=')) {
         const dest = arg.slice(3);
         if (isRawBlockDevice(dest)) {
-          return deny(`Refusing dd write to raw block device "${dest}" without an explicit plan.`);
+          return deny(`Refusing dd write to raw block device "${dest}".`);
         }
       }
     }
@@ -335,7 +333,7 @@ function checkBlockDeviceCommand(cmdName: string, args: string[]): GuardrailVerd
     for (const arg of args) {
       if (!arg.startsWith('-') && isRawBlockDevice(arg)) {
         return deny(
-          `Refusing destructive command "${cmdName}" targeting raw block device "${arg}" without an explicit plan.`,
+          `Refusing destructive command "${cmdName}" targeting raw block device "${arg}".`,
         );
       }
     }
@@ -350,7 +348,7 @@ function checkBlockDeviceCommand(cmdName: string, args: string[]): GuardrailVerd
       for (const arg of args) {
         if (!arg.startsWith('-') && isRawBlockDevice(arg)) {
           return deny(
-            `Refusing partition/wipe command "${cmdName}" targeting raw block device "${arg}" without an explicit plan.`,
+            `Refusing partition/wipe command "${cmdName}" targeting raw block device "${arg}".`,
           );
         }
       }
@@ -361,7 +359,7 @@ function checkBlockDeviceCommand(cmdName: string, args: string[]): GuardrailVerd
   if (cmdName === 'tee') {
     for (const arg of args) {
       if (!arg.startsWith('-') && isRawBlockDevice(arg)) {
-        return deny(`Refusing tee write to raw block device "${arg}" without an explicit plan.`);
+        return deny(`Refusing tee write to raw block device "${arg}".`);
       }
     }
   }

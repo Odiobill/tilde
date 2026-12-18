@@ -24,7 +24,7 @@ describe('checkCommandGuardrails', () => {
       assert.equal(verdict.allowed, false, `Expected rejection for: ${command}`);
       if (!verdict.allowed) {
         assert.equal(verdict.code, 'GUARDRAIL_REQUIRES_PLAN');
-        assert.ok(verdict.reason.length > 0);
+        assert.match(verdict.reason, /\bpropose_plan\b/);
       }
     }
   });
@@ -45,6 +45,7 @@ describe('checkCommandGuardrails', () => {
       assert.equal(verdict.allowed, false, `Expected rejection for: ${command}`);
       if (!verdict.allowed) {
         assert.equal(verdict.code, 'GUARDRAIL_REQUIRES_PLAN');
+        assert.match(verdict.reason, /\bpropose_plan\b/);
       }
     }
   });
@@ -65,6 +66,7 @@ describe('checkCommandGuardrails', () => {
       assert.equal(verdict.allowed, false, `Expected rejection for: ${command}`);
       if (!verdict.allowed) {
         assert.equal(verdict.code, 'GUARDRAIL_REQUIRES_PLAN');
+        assert.match(verdict.reason, /\bpropose_plan\b/);
       }
     }
   });
@@ -86,6 +88,7 @@ describe('checkCommandGuardrails', () => {
       assert.equal(verdict.allowed, false, `Expected rejection for: ${command}`);
       if (!verdict.allowed) {
         assert.equal(verdict.code, 'GUARDRAIL_REQUIRES_PLAN');
+        assert.match(verdict.reason, /\bpropose_plan\b/);
       }
     }
   });
