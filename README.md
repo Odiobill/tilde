@@ -1,44 +1,29 @@
-# Tilde
+# Tilde v2
 
-**Make yourself at home on Linux.** Tilde is a native Qt/QML assistant for
-understanding your system and getting useful work done, with a separate durable
-daemon that keeps work independent of the window.
+**Make yourself at home on Linux.** Tilde is a strictly local, durable personal assistant for Linux.
 
-[Explore Tilde](https://odiobill.github.io/tilde/) ·
-[Download 0.1.1](https://github.com/Odiobill/tilde/releases/tag/v0.1.1) ·
-[Get started](docs/public/getting-started.md) ·
-[What we tested](docs/public/qualification.md)
+> **Note:** Tilde v2 (`2.0.0-alpha.1`) is actively under development on the `v2` branch.
 
-Ask about a confusing error, inspect project files or review a proposed shell
-action. Return to retained conversations, drafts and task state. After an
-interruption, uncertain effects pause for inspection instead of being blindly
-replayed. Tilde runs under your ordinary account; typed roots do not sandbox
-an unrestricted shell.
+## Architecture
 
-## Try the early preview
+- **Pure-TypeScript Core & Daemon (`tilde-agentd`):** Runs on Node.js `>=22.0.0` with zero custom C++ native addons, backed by `@earendil-works/pi-durable`, `@earendil-works/pi-ai`, `@earendil-works/pi-codemode`, and `@earendil-works/chord` over a user-private local Unix domain socket.
+- **CLI & Interactive TUI (`tilde`, `tilde tui`):** Headless-friendly terminal client requiring only Node.js 22+ and zero GUI dependencies.
+- **Optional Desktop UI (`tilde-desktop`):** Tauri v2 + Warm Paper & Ink desktop application with global summon, tray, and desktop notifications.
 
-The first binary is for **Arch Linux x86_64**, with system Node >=22.19.0 and
-Qt >=6.12.0. Source builds support Qt >=6.8 with the
-[documented toolchain](docs/public/source-build.md). Bring a supported provider
-or existing compatible local model endpoint; Tilde does not bundle a model or
-runtime. Starting the user daemon is explicit, and background login startup is optional.
+See the [Tilde v2 Design Specification](docs/superpowers/specs/2026-12-18-tilde-v2-design.md) for architectural details.
 
-Read [installation](docs/public/installation.md), [configuration](docs/public/configuration.md)
-and [limitations](docs/public/limitations.md). Local qualification has 16 passes
-and five accepted exceptions; Plasma sessions, real native assistive technology,
-the real local-model trial and remaining owner walkthrough are deferred.
-Storage-loss evidence covers a calibrated guest model, not every hardware failure.
+## Development
 
-## Source and contributions
+Requires **Node.js >= 22.0.0**.
 
-Source is available here and through GitHub's built-in archives. Use tag
-[v0.1.1](https://github.com/Odiobill/tilde/tree/v0.1.1) at commit
-`db9ef522d4c7385b6c249fb694d61a9bf4d507ef` for the qualified application.
-Main includes subsequent website/docs work. No duplicate source archive is uploaded.
+```bash
+npm install
+npm run typecheck
+npm run build
+npm test
+```
 
-See [contributing](docs/public/contributing.md) and
-[issues](https://github.com/Odiobill/tilde/issues).
-Report vulnerabilities through [SECURITY.md](SECURITY.md), not public transcripts.
-Original Tilde code is [MIT licensed](LICENSE). Dependency licenses remain
-separate: [application notices](THIRD_PARTY_NOTICES.md) and
-[site-build notices](docs/site/BUILD_NOTICES.md).
+## Security & License
+
+- Report security issues privately following [SECURITY.md](SECURITY.md).
+- Original Tilde code is [MIT licensed](LICENSE).
