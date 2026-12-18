@@ -2,6 +2,7 @@
   "include": [],
   "references": [
     { "path": "./packages/protocol" },
-    { "path": "./packages/linux" }
+    { "path": "./packages/linux" },
+    { "path": "./packages/core" }
   ]
 }

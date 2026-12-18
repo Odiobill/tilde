@@ -1,0 +1,635 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  createModels,
+  createProvider,
+  type AuthContext,
+  type AuthEvent,
+  type AuthInteraction,
+  type AuthPrompt,
+  type Credential,
+  type CredentialInfo,
+  type CredentialStore,
+  type Model,
+  type Models,
+  type Provider,
+} from '@earendil-works/pi-ai';
+import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy';
+import { openAIResponsesApi } from '@earendil-works/pi-ai/api/openai-responses.lazy';
+import { builtinProviders } from '@earendil-works/pi-ai/providers/all';
+import type { CustomProviderConfig, ProviderAuthStatus, RuntimePaths } from '@tilde/protocol';
+import type { ConfigStore } from './config.js';
+import { isPlainObject, writePrivateFileAtomically } from './private-file.js';
+
+const FORBIDDEN_PROVIDER_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MIN_REDACT_SECRET_LENGTH = 6;
+
+export class InvalidAuthFileError extends Error {
+  readonly code = 'INVALID_AUTH_FILE';
+
+  constructor(authPath: string) {
+    super(`INVALID_AUTH_FILE: invalid auth.json at ${authPath}`);
+    this.name = 'InvalidAuthFileError';
+  }
+}
+
+export interface PiAuthDetection {
+  found: boolean;
+  path: string;
+  providers: string[];
+  error?: string;
+}
+
+export interface OAuthLoginSession {
+  sessionId: string;
+  authUrl?: string;
+  deviceCode?: string;
+  instructions: string;
+  completion: Promise<void>;
+}
+
+export interface AuthManagerOptions {
+  paths: RuntimePaths;
+  config: ConfigStore;
+  env?: NodeJS.ProcessEnv;
+  authContext?: AuthContext;
+  providersFactory?: () => Provider[];
+  deviceId?: string;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Replaces known secret tokens (non-whitespace length >= 6) with `[REDACTED]`.
+ */
+export function redactSecrets(text: string, secrets: Iterable<string>): string {
+  if (!text) {
+    return text;
+  }
+
+  const unique = new Set<string>();
+  for (const secret of secrets) {
+    if (
+      typeof secret === 'string' &&
+      secret.length >= MIN_REDACT_SECRET_LENGTH &&
+      secret.trim().length >= MIN_REDACT_SECRET_LENGTH
+    ) {
+      unique.add(secret);
+    }
+  }
+
+  if (unique.size === 0) {
+    return text;
+  }
+
+  const ordered = Array.from(unique).sort((a, b) => b.length - a.length);
+  const pattern = new RegExp(ordered.map(escapeRegExp).join('|'), 'g');
+  return text.replace(pattern, () => '[REDACTED]');
+}
+
+function expandHomePath(filePath: string, homeDir: string): string {
+  if (filePath === '~') {
+    return homeDir;
+  }
+  if (filePath.startsWith('~/')) {
+    return path.join(homeDir, filePath.slice(2));
+  }
+  return path.resolve(filePath);
+}
+
+function createEnvAuthContext(env: NodeJS.ProcessEnv, homeDir: string): AuthContext {
+  return {
+    env: async (name: string) => {
+      const value = env[name];
+      return typeof value === 'string' && value.length > 0 ? value : undefined;
+    },
+    fileExists: async (targetPath: string) => {
+      const resolved = expandHomePath(targetPath, homeDir);
+      try {
+        await fs.access(resolved);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+  };
+}
+
+function isStoredCredential(value: unknown): value is Credential {
+  if (!isPlainObject(value)) {
+    return false;
+  }
+  if (value.type === 'api_key') {
+    return value.key === undefined || typeof value.key === 'string';
+  }
+  if (value.type === 'oauth') {
+    return (
+      typeof value.access === 'string' &&
+      typeof value.refresh === 'string' &&
+      typeof value.expires === 'number'
+    );
+  }
+  return false;
+}
+
+function assertValidProviderId(providerId: string): void {
+  const trimmed = providerId.trim();
+  if (trimmed.length === 0 || trimmed !== providerId || FORBIDDEN_PROVIDER_KEYS.has(providerId)) {
+    throw new RangeError(`Invalid providerId: ${JSON.stringify(providerId)}`);
+  }
+}
+
+function createCustomProvider(custom: CustomProviderConfig): Provider {
+  const apiId = custom.api ?? 'openai-completions';
+  const api = apiId === 'openai-responses' ? openAIResponsesApi() : openAICompletionsApi();
+
+  const uniqueModels = Array.from(new Set(custom.models));
+  const models: Model<'openai-completions' | 'openai-responses'>[] = uniqueModels.map((modelId) => ({
+    id: modelId,
+    name: modelId,
+    api: apiId,
+    provider: custom.id,
+    baseUrl: custom.baseUrl,
+    reasoning: false,
+    input: ['text'],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 128_000,
+    maxTokens: 32_768,
+  }));
+
+  return createProvider({
+    id: custom.id,
+    name: custom.name,
+    baseUrl: custom.baseUrl,
+    auth: {
+      apiKey: {
+        name: custom.name,
+        resolve: async ({ credential, signal }) => {
+          signal.throwIfAborted();
+          if (credential?.key) {
+            return {
+              auth: { apiKey: credential.key },
+              env: credential.env,
+              source: 'stored credential',
+            };
+          }
+          if (custom.keyless) {
+            return {
+              auth: { apiKey: 'unused' },
+              source: 'keyless',
+            };
+          }
+          return undefined;
+        },
+      },
+    },
+    models,
+    api,
+  });
+}
+
+async function readAuthMapStrict(
+  authPath: string,
+): Promise<{ exists: boolean; data: Record<string, unknown> }> {
+  let raw: string;
+  try {
+    raw = await fs.readFile(authPath, 'utf8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { exists: false, data: {} };
+    }
+    throw err;
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new InvalidAuthFileError(authPath);
+  }
+
+  if (!isPlainObject(parsed)) {
+    throw new InvalidAuthFileError(authPath);
+  }
+
+  return { exists: true, data: parsed };
+}
+
+async function readAuthMapTolerant(authPath: string): Promise<Record<string, unknown> | undefined> {
+  try {
+    const { exists, data } = await readAuthMapStrict(authPath);
+    return exists ? data : {};
+  } catch {
+    return undefined;
+  }
+}
+
+interface ActiveOAuthSession {
+  controller: AbortController;
+  submitCode?: (code: string) => void;
+}
+
+/**
+ * Pi-compatible multi-provider auth manager backed by `~/.pi/agent/auth.json` (or configured `authFile`).
+ */
+export class AuthManager {
+  private readonly paths: RuntimePaths;
+  private readonly config: ConfigStore;
+  private readonly authContext: AuthContext;
+  private readonly homeDir: string;
+  private readonly providersFactory: () => Provider[];
+  private readonly deviceId: string;
+  private mutationQueue: Promise<unknown> = Promise.resolve();
+  private readonly activeOAuthSessions = new Map<string, ActiveOAuthSession>();
+
+  constructor(options: AuthManagerOptions) {
+    this.paths = options.paths;
+    this.config = options.config;
+    const env = options.env ?? process.env;
+    this.homeDir = env.HOME && path.isAbsolute(env.HOME) ? path.normalize(env.HOME) : os.homedir();
+    this.authContext = options.authContext ?? createEnvAuthContext(env, this.homeDir);
+    this.providersFactory = options.providersFactory ?? builtinProviders;
+    this.deviceId = options.deviceId ?? crypto.randomUUID();
+  }
+
+  private enqueueMutation<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.mutationQueue.then(task, task);
+    this.mutationQueue = run.catch(() => undefined);
+    return run;
+  }
+
+  private async resolveAuthPath(): Promise<string> {
+    const cfg = await this.config.load();
+    if (cfg.authFile && cfg.authFile.trim().length > 0) {
+      return expandHomePath(cfg.authFile.trim(), this.homeDir);
+    }
+    return this.paths.defaultPiAuthPath;
+  }
+
+  private createCredentialStore(): CredentialStore {
+    return {
+      read: async (providerId, options) => {
+        options?.signal?.throwIfAborted();
+        const authPath = await this.resolveAuthPath();
+        const { data } = await readAuthMapStrict(authPath);
+        const entry = Object.hasOwn(data, providerId) ? data[providerId] : undefined;
+        return isStoredCredential(entry) ? structuredClone(entry) : undefined;
+      },
+      list: async (options): Promise<readonly CredentialInfo[]> => {
+        options?.signal?.throwIfAborted();
+        const authPath = await this.resolveAuthPath();
+        const { data } = await readAuthMapStrict(authPath);
+        const entries: CredentialInfo[] = [];
+        for (const [providerId, entry] of Object.entries(data)) {
+          if (isStoredCredential(entry)) {
+            entries.push({ providerId, type: entry.type });
+          }
+        }
+        return entries;
+      },
+      modify: (providerId, fn, options) => {
+        return this.enqueueMutation(async () => {
+          options?.signal?.throwIfAborted();
+          assertValidProviderId(providerId);
+          const authPath = await this.resolveAuthPath();
+          const { data } = await readAuthMapStrict(authPath);
+          const currentRaw = Object.hasOwn(data, providerId) ? data[providerId] : undefined;
+          const current = isStoredCredential(currentRaw) ? structuredClone(currentRaw) : undefined;
+          const next = await fn(current);
+          options?.signal?.throwIfAborted();
+          if (next !== undefined) {
+            const updated: Record<string, unknown> = { ...data, [providerId]: next };
+            await writePrivateFileAtomically(authPath, `${JSON.stringify(updated, null, 2)}\n`, 0o600);
+            return structuredClone(next);
+          }
+          return current;
+        });
+      },
+      delete: (providerId, options) => {
+        return this.enqueueMutation(async () => {
+          options?.signal?.throwIfAborted();
+          assertValidProviderId(providerId);
+          const authPath = await this.resolveAuthPath();
+          const { exists, data } = await readAuthMapStrict(authPath);
+          if (!exists || !Object.hasOwn(data, providerId)) {
+            return;
+          }
+          const updated: Record<string, unknown> = { ...data };
+          delete updated[providerId];
+          await writePrivateFileAtomically(authPath, `${JSON.stringify(updated, null, 2)}\n`, 0o600);
+        });
+      },
+    };
+  }
+
+  private async resolveProviderDefinitions(): Promise<
+    Array<{ provider: Provider; kind: 'builtin' | 'custom'; custom?: CustomProviderConfig }>
+  > {
+    const cfg = await this.config.load();
+    const customById = new Map<string, CustomProviderConfig>();
+    for (const custom of cfg.customProviders ?? []) {
+      customById.set(custom.id, custom);
+    }
+
+    const result: Array<{
+      provider: Provider;
+      kind: 'builtin' | 'custom';
+      custom?: CustomProviderConfig;
+    }> = [];
+
+    for (const provider of this.providersFactory()) {
+      if (!customById.has(provider.id)) {
+        result.push({ provider, kind: 'builtin' });
+      }
+    }
+    for (const custom of customById.values()) {
+      result.push({
+        provider: createCustomProvider(custom),
+        kind: 'custom',
+        custom,
+      });
+    }
+    return result;
+  }
+
+  async detectPiAuth(): Promise<PiAuthDetection> {
+    const authPath = await this.resolveAuthPath();
+    try {
+      const { exists, data } = await readAuthMapStrict(authPath);
+      if (!exists) {
+        return { found: false, path: authPath, providers: [] };
+      }
+      const providers = Object.entries(data)
+        .filter(([, entry]) => isStoredCredential(entry))
+        .map(([providerId]) => providerId);
+      return { found: true, path: authPath, providers };
+    } catch (err) {
+      if (err instanceof InvalidAuthFileError) {
+        return { found: false, path: authPath, providers: [], error: 'INVALID_AUTH_FILE' };
+      }
+      return {
+        found: false,
+        path: authPath,
+        providers: [],
+        error: (err as NodeJS.ErrnoException).code ?? 'UNREADABLE_AUTH_FILE',
+      };
+    }
+  }
+
+  async listProviders(): Promise<ProviderAuthStatus[]> {
+    const cfg = await this.config.load();
+    const authPath = await this.resolveAuthPath();
+    const authMap = (await readAuthMapTolerant(authPath)) ?? {};
+    const definitions = await this.resolveProviderDefinitions();
+
+    const signal = new AbortController().signal;
+    const statuses: ProviderAuthStatus[] = [];
+
+    for (const { provider, kind, custom } of definitions) {
+      const rawEntry = Object.hasOwn(authMap, provider.id) ? authMap[provider.id] : undefined;
+      const stored = isStoredCredential(rawEntry) ? rawEntry : undefined;
+
+      let configured = false;
+      let authType: ProviderAuthStatus['authType'];
+
+      try {
+        if (kind === 'custom' && custom?.keyless) {
+          configured = true;
+          if (stored?.type === 'oauth' && provider.auth.oauth) {
+            authType = 'oauth';
+          } else if (stored?.type === 'api_key' && stored.key) {
+            authType = 'api_key';
+          } else {
+            authType = 'none';
+          }
+        } else if (stored?.type === 'oauth') {
+          if (provider.auth.oauth) {
+            configured = true;
+            authType = 'oauth';
+          }
+        } else if (stored?.type === 'api_key') {
+          const apiKeyAuth = provider.auth.apiKey;
+          if (apiKeyAuth) {
+            const check = apiKeyAuth.check
+              ? await apiKeyAuth.check({ ctx: this.authContext, credential: stored, signal })
+              : await apiKeyAuth.resolve({ ctx: this.authContext, credential: stored, signal });
+            if (check) {
+              configured = true;
+              authType = stored.key || stored.env ? 'api_key' : 'env';
+            }
+          }
+        } else if (provider.auth.apiKey) {
+          const apiKeyAuth = provider.auth.apiKey;
+          const check = apiKeyAuth.check
+            ? await apiKeyAuth.check({ ctx: this.authContext, credential: undefined, signal })
+            : await apiKeyAuth.resolve({ ctx: this.authContext, credential: undefined, signal });
+          if (check) {
+            configured = true;
+            authType = 'env';
+          }
+        }
+      } catch {
+        configured = false;
+        authType = undefined;
+      }
+
+      const modelIds = provider.getModels().map((model) => model.id);
+      const defaultModel =
+        cfg.defaultProvider === provider.id && cfg.defaultModel ? cfg.defaultModel : undefined;
+
+      statuses.push({
+        providerId: provider.id,
+        name: provider.name,
+        kind,
+        configured,
+        ...(authType ? { authType } : {}),
+        supportsOAuth: Boolean(provider.auth.oauth),
+        ...(provider.baseUrl ? { baseUrl: provider.baseUrl } : {}),
+        models: modelIds,
+        ...(defaultModel ? { defaultModel } : {}),
+      });
+    }
+
+    return statuses;
+  }
+
+  async setApiKey(providerId: string, apiKey: string): Promise<void> {
+    assertValidProviderId(providerId);
+    if (apiKey.trim().length === 0) {
+      throw new RangeError('API key must not be empty');
+    }
+    const store = this.createCredentialStore();
+    await store.modify(providerId, async () => ({ type: 'api_key', key: apiKey }));
+  }
+
+  async removeCredential(providerId: string): Promise<void> {
+    assertValidProviderId(providerId);
+    const store = this.createCredentialStore();
+    await store.delete(providerId);
+  }
+
+  async createModelsForProvider(providerId: string): Promise<Models> {
+    assertValidProviderId(providerId);
+    const definitions = await this.resolveProviderDefinitions();
+    const match = definitions.find((entry) => entry.provider.id === providerId);
+    if (!match) {
+      throw new Error(`Unknown provider: ${providerId}`);
+    }
+
+    const models = createModels({
+      credentials: this.createCredentialStore(),
+      authContext: this.authContext,
+    });
+    models.setProvider(match.provider);
+    return models;
+  }
+
+  async startOAuthLogin(providerId: string): Promise<OAuthLoginSession> {
+    const models = await this.createModelsForProvider(providerId);
+    const provider = models.getProvider(providerId);
+    if (!provider?.auth.oauth) {
+      throw new Error(`Provider "${providerId}" does not support OAuth login`);
+    }
+
+    const sessionId = crypto.randomUUID();
+    const controller = new AbortController();
+    const sessionState: ActiveOAuthSession = { controller };
+    this.activeOAuthSessions.set(sessionId, sessionState);
+
+    let authUrl: string | undefined;
+    let deviceCode: string | undefined;
+    let instructions = '';
+    let settled = false;
+    let resolveReady!: () => void;
+    let rejectReady!: (err: unknown) => void;
+
+    const readyPromise = new Promise<void>((resolve, reject) => {
+      resolveReady = resolve;
+      rejectReady = reject;
+    });
+
+    const markReady = (): void => {
+      if (!settled) {
+        settled = true;
+        resolveReady();
+      }
+    };
+
+    const interaction: AuthInteraction = {
+      signal: controller.signal,
+      notify: (event: AuthEvent) => {
+        if (event.type === 'auth_url') {
+          authUrl = event.url;
+          instructions =
+            event.instructions ?? (instructions || 'Complete sign-in in your browser.');
+          markReady();
+          return;
+        }
+        if (event.type === 'device_code') {
+          deviceCode = event.userCode;
+          authUrl = event.verificationUri;
+          instructions = `Open ${event.verificationUri} and enter code ${event.userCode}`;
+          markReady();
+          return;
+        }
+        if (!instructions && (event.type === 'info' || event.type === 'progress')) {
+          instructions = event.message;
+        }
+      },
+      prompt: (authPrompt: AuthPrompt): Promise<string> => {
+        if (authPrompt.type === 'select') {
+          return Promise.resolve(authPrompt.options[0]?.id ?? '');
+        }
+        if (authPrompt.type === 'text') {
+          return Promise.resolve('');
+        }
+        if (authPrompt.type === 'manual_code') {
+          return new Promise<string>((resolve, reject) => {
+            const combinedSignal = authPrompt.signal
+              ? AbortSignal.any([controller.signal, authPrompt.signal])
+              : controller.signal;
+
+            if (combinedSignal.aborted) {
+              reject(new Error('Login cancelled'));
+              return;
+            }
+
+            const onAbort = (): void => {
+              sessionState.submitCode = undefined;
+              reject(new Error('Login cancelled'));
+            };
+
+            combinedSignal.addEventListener('abort', onAbort, { once: true });
+            sessionState.submitCode = (code: string): void => {
+              combinedSignal.removeEventListener('abort', onAbort);
+              sessionState.submitCode = undefined;
+              resolve(code);
+            };
+          });
+        }
+        return Promise.reject(new Error(`Unsupported OAuth prompt type: ${authPrompt.type}`));
+      },
+    };
+
+    const loginPromise = models
+      .login(providerId, 'oauth', interaction, {
+        getDeviceId: () => this.deviceId,
+        agentName: 'Tilde',
+      })
+      .then(
+        () => {
+          this.activeOAuthSessions.delete(sessionId);
+          markReady();
+        },
+        (err: unknown) => {
+          this.activeOAuthSessions.delete(sessionId);
+          if (!settled) {
+            settled = true;
+            rejectReady(err);
+          }
+          throw err;
+        },
+      );
+
+    // Attach a no-op rejection observer so async failures before `session.completion`
+    // is awaited (or when `readyPromise` rejects first) never trigger unhandledRejection.
+    loginPromise.catch(() => undefined);
+
+    await readyPromise;
+
+    return {
+      sessionId,
+      ...(authUrl !== undefined ? { authUrl } : {}),
+      ...(deviceCode !== undefined ? { deviceCode } : {}),
+      instructions: instructions || 'Complete OAuth login to finish authentication.',
+      completion: loginPromise,
+    };
+  }
+
+  submitOAuthCode(sessionId: string, code: string): boolean {
+    const session = this.activeOAuthSessions.get(sessionId);
+    if (!session?.submitCode) {
+      return false;
+    }
+    session.submitCode(code);
+    return true;
+  }
+
+  cancelOAuthLogin(sessionId: string): boolean {
+    const session = this.activeOAuthSessions.get(sessionId);
+    if (!session) {
+      return false;
+    }
+    session.controller.abort(new Error('Login cancelled'));
+    this.activeOAuthSessions.delete(sessionId);
+    return true;
+  }
+}
+
+export function createAuthManager(options: AuthManagerOptions): AuthManager {
+  return new AuthManager(options);
+}
