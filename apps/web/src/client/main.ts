@@ -7,7 +7,7 @@ import type {
 import { clearElement, el } from './dom.js';
 import { createAppStore, type ThemePreference, type WebAction, type WebAppState } from './state.js';
 import { createWebSocketTransport, type TildeTransport } from './transport.js';
-import { renderConversationView } from './views/conversation.js';
+import { renderConversationView, renderLiveResponse } from './views/conversation.js';
 import {
   renderOnboarding,
   type OnboardingAuthMode,
@@ -480,9 +480,9 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
   };
 
   const handleNewConversation = async (): Promise<void> => {
-    const state = store.getState();
-    const providerId = state.selectedProviderId ?? state.config?.defaultProvider;
-    const modelId = state.selectedModelId ?? state.config?.defaultModel;
+    const { config } = store.getState();
+    const providerId = config?.defaultProvider;
+    const modelId = config?.defaultModel;
     try {
       const summary = await transport.call('conversations.create', {
         providerId,
@@ -552,8 +552,8 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
       await transport.call('conversations.send', {
         conversationId,
         content,
-        providerId,
-        modelId,
+        // Existing conversations keep the daemon's saved model unless explicitly changed here.
+        ...(state.modelOverride ? { providerId, modelId } : {}),
       });
     } catch (err) {
       if (!destroyed) {
@@ -615,7 +615,6 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
         return;
       }
       store.dispatch({ type: 'config_updated', config: updated });
-      store.dispatch({ type: 'model_selected', providerId: defaultProvider, modelId: defaultModel });
       // `config_updated` closes onboarding automatically when defaultProvider is set; keep Step 2 visible.
       onboardingStep = 2;
       store.dispatch({ type: 'onboarding_set', open: true });
@@ -707,11 +706,40 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
     });
   };
 
-  const renderWorkspaceSlot = (state: WebAppState): void => {
+  const activityCallbacks = {
+    expandedActivityIds,
+    onToggleActivity(activityId: string) {
+      if (expandedActivityIds.has(activityId)) expandedActivityIds.delete(activityId);
+      else expandedActivityIds.add(activityId);
+    },
+  };
+
+  let renderedConversationId: string | undefined;
+  const renderWorkspaceSlot = (state: WebAppState, action?: WebAction): void => {
+    const scroll = workspaceSlot.querySelector<HTMLElement>('.conversation-scroll');
+    const followEnd = !scroll || renderedConversationId !== state.activeConversationId ||
+      scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 24;
+    const top = scroll?.scrollTop ?? 0;
+    renderedConversationId = state.activeConversationId;
+
+    if (scroll && action?.type === 'event' && (
+      action.event.type === 'text_delta' || action.event.type === 'activity_output' ||
+      action.event.type === 'activity_started' || action.event.type === 'activity_completed'
+    )) {
+      const live = scroll.querySelector('.message--streaming');
+      if (live?.parentNode) {
+        const parent = live.parentNode;
+        parent.insertBefore(renderLiveResponse(doc, state, activityCallbacks), live);
+        parent.removeChild(live);
+        scroll.scrollTop = followEnd ? scroll.scrollHeight : top;
+        return;
+      }
+    }
+
     const focusSnapshot = captureFocusState(workspaceSlot, doc);
     const conversationView = renderConversationView(doc, state, {
       expandedPlanIds,
-      expandedActivityIds,
+      ...activityCallbacks,
       composerDraft,
       onComposerDraftChange: (value) => {
         composerDraft = value;
@@ -743,13 +771,6 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
         void handlePlanDecision(planId, 'skip');
       },
       onCopyAttach: (cmd) => copyText(cmd),
-      onToggleActivity: (activityId) => {
-        if (expandedActivityIds.has(activityId)) {
-          expandedActivityIds.delete(activityId);
-        } else {
-          expandedActivityIds.add(activityId);
-        }
-      },
     });
     const connectionBanner = renderConnectionBanner(state);
     if (connectionBanner) {
@@ -781,6 +802,8 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
     clearElement(workspaceSlot);
     workspaceSlot.appendChild(workspace);
     restoreFocusState(workspaceSlot, focusSnapshot);
+    const nextScroll = conversationView.querySelector<HTMLElement>('.conversation-scroll');
+    if (nextScroll) nextScroll.scrollTop = followEnd ? nextScroll.scrollHeight : top;
   };
 
   const renderSettingsSlot = (state: WebAppState): void => {
@@ -860,7 +883,6 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
                   return;
                 }
                 store.dispatch({ type: 'config_updated', config: updated });
-                store.dispatch({ type: 'model_selected', providerId, modelId });
               })
               .catch(() => undefined);
           },
@@ -1145,7 +1167,7 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
     if (destroyed) {
       return;
     }
-    renderWorkspaceSlot(next);
+    renderWorkspaceSlot(next, action);
     if (shouldUpdateSettingsForAction(action, prev, next)) {
       renderSettingsSlot(next);
     }

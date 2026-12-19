@@ -632,6 +632,7 @@ export async function runSetup(
     style: ctx.style,
   };
 
+  writeLine(promptIo, 'A cloud provider receives chat history, tool results, your machine profile and memory notes. Choose a local model to keep inference on this machine. Shell commands run as your user account without a sandbox.');
   const client = await ctx.connect();
   try {
     const piAuth = await client.call('auth.detectPi', undefined);

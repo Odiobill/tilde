@@ -184,7 +184,12 @@ function renderStep1(
     preferredModelId,
   );
 
-  const children: Array<Node | null> = [];
+  const children: Array<Node | null> = [
+    el(doc, 'p', {
+      className: 'section-hint',
+      text: 'A cloud provider receives chat history, tool results, your machine profile and memory notes. Choose a local model to keep inference on this machine. Shell commands run as your user account without a sandbox.',
+    }),
+  ];
 
   if (callbacks.piAuth?.found && callbacks.piAuth.providers.length > 0) {
     children.push(

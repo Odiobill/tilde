@@ -1,3 +1,4 @@
+import { collectModelOptions, decodeModelValue, encodeModelValue } from './model-options.js';
 import { el } from '../dom.js';
 import type { ThemePreference, WebAppState } from '../state.js';
 
@@ -18,68 +19,6 @@ export interface SettingsCallbacks {
   onSelectTheme(theme: ThemePreference): void;
   onEnableNotifications(): void;
   onClose(): void;
-}
-
-interface ModelOption {
-  providerId: string;
-  modelId: string;
-  label: string;
-  value: string;
-}
-
-function encodeModelValue(providerId: string, modelId: string): string {
-  return JSON.stringify([providerId, modelId]);
-}
-
-function decodeModelValue(raw: string): { providerId: string; modelId: string } | undefined {
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (
-      Array.isArray(parsed) &&
-      parsed.length === 2 &&
-      typeof parsed[0] === 'string' &&
-      typeof parsed[1] === 'string' &&
-      parsed[0].length > 0 &&
-      parsed[1].length > 0
-    ) {
-      return { providerId: parsed[0], modelId: parsed[1] };
-    }
-  } catch {
-    return undefined;
-  }
-  return undefined;
-}
-
-function collectModelOptions(state: WebAppState): ModelOption[] {
-  const options: ModelOption[] = [];
-  const seen = new Set<string>();
-
-  const push = (providerId: string, modelId: string, labelPrefix: string): void => {
-    const value = encodeModelValue(providerId, modelId);
-    if (seen.has(value)) {
-      return;
-    }
-    seen.add(value);
-    options.push({ providerId, modelId, label: `${labelPrefix} · ${modelId}`, value });
-  };
-
-  for (const provider of state.providers) {
-    const models = provider.models ?? (provider.defaultModel ? [provider.defaultModel] : []);
-    for (const modelId of models) {
-      push(provider.providerId, modelId, provider.name);
-    }
-  }
-
-  if (state.config?.defaultProvider && state.config.defaultModel) {
-    const match = state.providers.find((p) => p.providerId === state.config?.defaultProvider);
-    push(
-      state.config.defaultProvider,
-      state.config.defaultModel,
-      match?.name ?? state.config.defaultProvider,
-    );
-  }
-
-  return options;
 }
 
 function formatNotificationStatus(permission: NotificationPermissionState): string {
@@ -150,7 +89,7 @@ export function renderSettingsDrawer(
     callbacks.onMemoryDraftChange(memoryTextarea.value);
   });
 
-  const modelOptions = collectModelOptions(state);
+  const modelOptions = collectModelOptions(state.providers, state.config?.defaultProvider, state.config?.defaultModel);
   const selectedModelValue =
     state.config?.defaultProvider && state.config.defaultModel
       ? encodeModelValue(state.config.defaultProvider, state.config.defaultModel)

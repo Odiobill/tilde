@@ -56,6 +56,7 @@ export interface WebAppState {
   runError?: string;
   selectedProviderId?: string;
   selectedModelId?: string;
+  modelOverride?: boolean;
   oauth?: ActiveOAuthState;
 }
 
@@ -512,6 +513,15 @@ function reduceEvent(state: WebAppState, event: TildeEvent): WebAppState {
           ...(event.conversation.status === 'idle' ? { clearActivePlanId: true } : {}),
         },
       );
+      const { id, providerId, modelId } = event.conversation;
+      const selectionConfirmed = providerId === state.selectedProviderId && modelId === state.selectedModelId;
+      if (id === state.activeConversationId && providerId && modelId &&
+          (!state.modelOverride || selectionConfirmed)) {
+        return {
+          ...state, conversations, tasks, selectedProviderId: providerId,
+          selectedModelId: modelId, modelOverride: false,
+        };
+      }
       return { ...state, conversations, tasks };
     }
 
@@ -599,6 +609,9 @@ export function reduceState(state: WebAppState, action: WebAction): WebAppState 
         conversations,
         tasks,
         activeConversationId: action.summary.id,
+        selectedProviderId: action.summary.providerId ?? state.config?.defaultProvider,
+        selectedModelId: action.summary.modelId ?? state.config?.defaultModel,
+        modelOverride: false,
         messages: [...action.messages],
         pendingPlans: [...action.pendingPlans],
         streamingText: '',
@@ -614,6 +627,9 @@ export function reduceState(state: WebAppState, action: WebAction): WebAppState 
       return {
         ...state,
         activeConversationId: action.conversationId,
+        selectedProviderId: undefined,
+        selectedModelId: undefined,
+        modelOverride: false,
         messages: [],
         pendingPlans: [],
         streamingText: '',
@@ -650,8 +666,8 @@ export function reduceState(state: WebAppState, action: WebAction): WebAppState 
         ...state,
         config: action.config,
         onboardingOpen: !action.config.defaultProvider,
-        selectedProviderId: state.selectedProviderId ?? action.config.defaultProvider,
-        selectedModelId: state.selectedModelId ?? action.config.defaultModel,
+        selectedProviderId: state.activeConversationId ? state.selectedProviderId : action.config.defaultProvider,
+        selectedModelId: state.activeConversationId ? state.selectedModelId : action.config.defaultModel,
       };
     }
 
@@ -670,6 +686,7 @@ export function reduceState(state: WebAppState, action: WebAction): WebAppState 
     case 'model_selected': {
       return {
         ...state,
+        modelOverride: true,
         selectedProviderId: action.providerId,
         selectedModelId: action.modelId,
       };

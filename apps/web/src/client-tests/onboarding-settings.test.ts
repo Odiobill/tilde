@@ -261,6 +261,8 @@ describe('renderOnboarding', () => {
       }),
     ) as unknown as FakeElement;
 
+    assert.match(oauthView.textContent, /cloud provider.*machine profile.*memory/i);
+    assert.match(oauthView.textContent, /shell commands.*your user account/i);
     const piButton = findButtonByText(oauthView, /Continue with detected Pi auth/i);
     assert.ok(piButton);
     click(piButton);
@@ -531,6 +533,7 @@ describe('renderSettingsDrawer', () => {
       }),
     ) as unknown as FakeElement;
 
+    assert.equal(drawer.querySelector('[data-field="settings-model"]')!.children.length, 1);
     const dirtyIndicator = drawer.querySelector('[data-dirty="true"]');
     assert.ok(dirtyIndicator);
     assert.match(dirtyIndicator.textContent, /Unsaved/i);
@@ -580,6 +583,90 @@ describe('renderSettingsDrawer', () => {
 });
 
 describe('mountTildeWebApp', () => {
+  it('keeps the reading position and composer during streaming, then follows the bottom', async (t) => {
+    const doc = createFakeDocument();
+    const root = doc.createElement('div');
+    root.setAttribute('id', 'app');
+    doc.body.appendChild(root);
+    const fake = createFakeTransport();
+    const call = fake.transport.call.bind(fake.transport);
+    const timestamp = '2026-12-19T08:00:00Z';
+    const summary = { id: '1', title: 'Logs', status: 'running' as const, createdAt: timestamp, updatedAt: timestamp };
+    fake.transport.call = async (method, params) => {
+      if (method === 'conversations.list') return [summary] as never;
+      if (method === 'conversations.get') return { summary, messages: [], pendingPlans: [] } as never;
+      return call(method, params);
+    };
+    const app = mountTildeWebApp({ doc: doc.asDocument(), transport: fake.transport });
+    t.after(() => app.destroy());
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const scroll = () => root.querySelector('.conversation-scroll')! as unknown as HTMLElement;
+    const input = root.querySelector('.composer-input');
+    Object.assign(scroll(), { scrollTop: 140, scrollHeight: 950, clientHeight: 300 });
+    const delta = () => fake.emitEvent({ type: 'text_delta', conversationId: '1', delta: 'more ', timestamp });
+    delta();
+    assert.equal(scroll().scrollTop, 140);
+    assert.ok(input === root.querySelector('.composer-input'));
+    assert.match(scroll().textContent ?? '', /more/);
+    fake.emitEvent({ type: 'conversation_updated', conversation: summary, timestamp });
+    assert.equal(scroll().scrollTop, 140);
+    Object.assign(scroll(), { scrollTop: 650, scrollHeight: 950, clientHeight: 300 });
+    delta();
+    // Fake DOM does not clamp scrollTop to the maximum as browsers do.
+    assert.equal(scroll().scrollTop, 950);
+    assert.match(scroll().textContent ?? '', /more more/);
+  });
+
+  it('keeps the saved provider on follow-up until the user selects a different model', async (t) => {
+    const doc = createFakeDocument();
+    const root = doc.createElement('div');
+    root.setAttribute('id', 'app');
+    doc.body.appendChild(root);
+    const fake = createFakeTransport();
+    const call = fake.transport.call.bind(fake.transport);
+    const summary = {
+      id: 'local-chat', title: 'Private', status: 'idle', providerId: 'local', modelId: 'llama',
+      createdAt: '2026-12-19T08:00:00Z', updatedAt: '2026-12-19T08:00:00Z',
+    };
+    fake.transport.call = async (method, params) => {
+      if (method === 'conversations.list') return [summary] as never;
+      if (method === 'conversations.get') return { summary, messages: [], pendingPlans: [] } as never;
+      if (method === 'auth.listProviders') return [
+        ...makeProviders().map(p => ({ ...p, configured: p.providerId === 'anthropic' })),
+        { providerId: 'local', name: 'Local', configured: true, models: ['llama'] },
+      ] as never;
+      return call(method, params);
+    };
+    const app = mountTildeWebApp({ doc: doc.asDocument(), transport: fake.transport });
+    t.after(() => app.destroy());
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const select = () => root.querySelector('.composer-model-select')!;
+    const send = () => {
+      root.querySelector('.composer-input')!.value = 'follow up';
+      root.querySelector('.composer')!.dispatchEvent(new FakeEvent('submit', { cancelable: true }));
+      return fake.rpcCalls.filter(c => c.method === 'conversations.send').at(-1)?.params;
+    };
+    assert.equal(select().value, '["local","llama"]');
+    assert.deepEqual(select().children.map(option => option.value), [
+      '["anthropic","claude-sonnet-4-5"]', '["anthropic","claude-opus-4-1"]', '["local","llama"]',
+    ]);
+    assert.deepEqual(send(), { conversationId: 'local-chat', content: 'follow up' });
+    select().value = '["anthropic","claude-sonnet-4-5"]';
+    select().dispatchEvent(new FakeEvent('change'));
+    assert.deepEqual(send(), {
+      conversationId: 'local-chat', content: 'follow up', providerId: 'anthropic', modelId: 'claude-sonnet-4-5',
+    });
+    fake.emitEvent({
+      type: 'conversation_updated', timestamp: summary.updatedAt,
+      conversation: { ...summary, status: 'idle', providerId: 'anthropic', modelId: 'claude-sonnet-4-5' },
+    });
+    assert.deepEqual(send(), { conversationId: 'local-chat', content: 'follow up' });
+    fake.emitEvent({
+      type: 'conversation_updated', timestamp: summary.updatedAt, conversation: { ...summary, status: 'idle' },
+    });
+    assert.equal(select().value, '["local","llama"]');
+  });
+
   it('Main app shell shows connection status banner on reconnecting/disconnected and toggles rail on Ctrl+B', async () => {
     const doc = createFakeDocument();
     const root = doc.createElement('div');

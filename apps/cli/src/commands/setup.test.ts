@@ -158,6 +158,8 @@ describe('tilde setup', () => {
       });
 
       const out = getOutput();
+      assert.match(out, /cloud provider.*machine profile.*memory/i);
+      assert.match(out, /shell commands.*your user account/i);
       assert.ok(out.includes(`Found your Pi sign-ins at ${paths.defaultPiAuthPath} (anthropic). Use them?`));
       assert.ok(out.includes('CachyOS · Hyprland (Wayland) · pacman, paru · 64 GB'));
       assert.ok(out.includes('You\'re all set. Try: tilde ask "what is using my disk?"'));

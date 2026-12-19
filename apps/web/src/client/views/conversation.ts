@@ -1,3 +1,4 @@
+import { collectModelOptions, decodeModelValue, encodeModelValue } from './model-options.js';
 import type { ActivityItem, ConversationMessage, PlanCheckPayload } from '@tilde/protocol';
 import { el } from '../dom.js';
 import { renderMarkdown } from '../markdown.js';
@@ -17,82 +18,6 @@ export interface ConversationCallbacks {
   onToggleActivity?(activityId: string): void;
   composerDraft?: string;
   onComposerDraftChange?(value: string): void;
-}
-
-interface ModelOption {
-  providerId: string;
-  modelId: string;
-  label: string;
-  value: string;
-}
-
-function encodeModelValue(providerId: string, modelId: string): string {
-  return JSON.stringify([providerId, modelId]);
-}
-
-function decodeModelValue(raw: string): { providerId: string; modelId: string } | undefined {
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (
-      Array.isArray(parsed) &&
-      parsed.length === 2 &&
-      typeof parsed[0] === 'string' &&
-      typeof parsed[1] === 'string' &&
-      parsed[0].length > 0 &&
-      parsed[1].length > 0
-    ) {
-      return { providerId: parsed[0], modelId: parsed[1] };
-    }
-  } catch {
-    return undefined;
-  }
-  return undefined;
-}
-
-function collectModelOptions(state: WebAppState): ModelOption[] {
-  const options: ModelOption[] = [];
-  const seen = new Set<string>();
-
-  const pushOption = (providerId: string, modelId: string, providerLabel: string): void => {
-    const value = encodeModelValue(providerId, modelId);
-    if (seen.has(value)) {
-      return;
-    }
-    seen.add(value);
-    options.push({
-      providerId,
-      modelId,
-      label: `${providerLabel} · ${modelId}`,
-      value,
-    });
-  };
-
-  const orderedProviders = [...state.providers].sort((a, b) => {
-    if (a.configured === b.configured) {
-      return a.name.localeCompare(b.name);
-    }
-    return a.configured ? -1 : 1;
-  });
-
-  for (const provider of orderedProviders) {
-    const models = provider.models ?? (provider.defaultModel ? [provider.defaultModel] : []);
-    for (const modelId of models) {
-      pushOption(provider.providerId, modelId, provider.name);
-    }
-  }
-
-  if (state.selectedProviderId && state.selectedModelId) {
-    const matchingProvider = state.providers.find(
-      (provider) => provider.providerId === state.selectedProviderId,
-    );
-    pushOption(
-      state.selectedProviderId,
-      state.selectedModelId,
-      matchingProvider?.name ?? state.selectedProviderId,
-    );
-  }
-
-  return options;
 }
 
 function formatActivityStatus(activity: ActivityItem): string {
@@ -278,6 +203,46 @@ function isConversationRunning(state: WebAppState): boolean {
   );
 }
 
+export function renderLiveResponse(
+  doc: Document,
+  state: WebAppState,
+  callbacks: Pick<ConversationCallbacks, 'expandedActivityIds' | 'onToggleActivity'>,
+): HTMLElement {
+  const streamingProse =
+    state.streamingText.length > 0 ? el(doc, 'div', { className: 'message-prose' }) : null;
+  if (streamingProse) {
+    streamingProse.appendChild(renderMarkdown(doc, state.streamingText));
+    streamingProse.appendChild(
+      el(doc, 'span', {
+        className: 'streaming-cursor',
+        attrs: { 'aria-hidden': 'true' },
+      }),
+    );
+  }
+
+  return el(
+    doc,
+    'article',
+    {
+      className: 'message message--assistant message--streaming',
+      dataset: { streaming: 'true' },
+      attrs: { 'aria-live': 'polite' },
+    },
+    state.liveActivities.length > 0
+      ? renderActivityList(
+          doc,
+          state.liveActivities,
+          callbacks.expandedActivityIds,
+          callbacks.onToggleActivity,
+        )
+      : null,
+    streamingProse ??
+      (state.liveActivities.length === 0
+        ? el(doc, 'p', { className: 'streaming-thinking', text: 'Thinking…' })
+        : null),
+  );
+}
+
 /**
  * Renders the single-column conversation stream, quiet activity disclosures,
  * inline Plan Check cards, streaming assistant response, and bottom composer.
@@ -331,41 +296,7 @@ export function renderConversationView(
   }
 
   if (state.liveActivities.length > 0 || state.streamingText.length > 0 || running) {
-    const streamingProse =
-      state.streamingText.length > 0 ? el(doc, 'div', { className: 'message-prose' }) : null;
-    if (streamingProse) {
-      streamingProse.appendChild(renderMarkdown(doc, state.streamingText));
-      streamingProse.appendChild(
-        el(doc, 'span', {
-          className: 'streaming-cursor',
-          attrs: { 'aria-hidden': 'true' },
-        }),
-      );
-    }
-
-    streamChildren.push(
-      el(
-        doc,
-        'article',
-        {
-          className: 'message message--assistant message--streaming',
-          dataset: { streaming: 'true' },
-          attrs: { 'aria-live': 'polite' },
-        },
-        state.liveActivities.length > 0
-          ? renderActivityList(
-              doc,
-              state.liveActivities,
-              callbacks.expandedActivityIds,
-              callbacks.onToggleActivity,
-            )
-          : null,
-        streamingProse ??
-          (state.liveActivities.length === 0
-            ? el(doc, 'p', { className: 'streaming-thinking', text: 'Thinking…' })
-            : null),
-      ),
-    );
+    streamChildren.push(renderLiveResponse(doc, state, callbacks));
   }
 
   if (state.runError) {
@@ -435,7 +366,7 @@ export function renderConversationView(
     }
   });
 
-  const modelOptions = collectModelOptions(state);
+  const modelOptions = collectModelOptions(state.providers, state.selectedProviderId, state.selectedModelId);
   const selectedValue =
     state.selectedProviderId && state.selectedModelId
       ? encodeModelValue(state.selectedProviderId, state.selectedModelId)
