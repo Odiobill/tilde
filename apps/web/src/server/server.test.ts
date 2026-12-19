@@ -70,7 +70,7 @@ function createFakeDaemonFactory(
           return (await handler(conn, method, params)) as TildeRpcMethods[M]['result'];
         }
         if (method === 'health') {
-          return { ok: true, pid: 100, version: '0.2.0-alpha.1' } as TildeRpcMethods[M]['result'];
+          return { ok: true, pid: 100, version: '0.2.0' } as TildeRpcMethods[M]['result'];
         }
         return { ok: true } as TildeRpcMethods[M]['result'];
       },
@@ -528,7 +528,7 @@ describe('createWebBridgeServer', () => {
     assert.deepEqual(healthResp, {
       jsonrpc: '2.0',
       id: 1,
-      result: { ok: true, pid: 100, version: '0.2.0-alpha.1' },
+      result: { ok: true, pid: 100, version: '0.2.0' },
     });
 
     // Disallowed RPC method is blocked by allowlist.

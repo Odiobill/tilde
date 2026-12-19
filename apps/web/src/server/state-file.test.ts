@@ -26,7 +26,7 @@ function sampleState(overrides: Partial<WebRuntimeState> = {}): WebRuntimeState 
     port: 43210,
     adminSecret: 'secret-token-value',
     startedAt: '2026-12-19T00:00:00.000Z',
-    version: '0.2.0-alpha.1',
+    version: '0.2.0',
     ...overrides,
   };
 }

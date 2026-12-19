@@ -40,8 +40,9 @@
     <article>
       <section id="install">
         <h2>Install Tilde</h2>
-        <p>Use a regular Linux account with Git and internet access. This builds the current <code>main</code> branch. If you already have the candidate checkout, start in its root directory and skip the first two lines.</p>
-        <pre><code>git clone https://github.com/Odiobill/tilde.git
+        <p>Use a regular Linux account with Git and internet access. These commands install the stable <code>v0.2.0</code> tag. If you already have the 0.2.0 source, start in its root directory and skip the first two lines.</p>
+        <aside>Upgrading from 0.1.x? Read the <a href="https://github.com/Odiobill/tilde/releases/tag/v0.2.0">release notes</a> before you install. Back up your old settings and history. Tilde 0.2.0 does not automatically migrate them.</aside>
+        <pre><code>git clone -b v0.2.0 https://github.com/Odiobill/tilde.git
 cd tilde
 ./scripts/install.sh
 export PATH="$HOME/.local/bin:$PATH"

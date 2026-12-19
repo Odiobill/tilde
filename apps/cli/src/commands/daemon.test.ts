@@ -7,7 +7,7 @@ import { afterEach, describe, it } from 'node:test';
 import type { RuntimePaths } from '@tilde/protocol';
 import { resolveDaemonEntry, stopDaemon } from '../autostart.js';
 import { SYSTEMD_UNIT } from '../system.js';
-import { createCliContext, ExitCode, type CliContext } from '../context.js';
+import { CLI_VERSION, createCliContext, ExitCode, type CliContext } from '../context.js';
 import { runCli } from '../main.js';
 import { makeTempPaths } from '../test-helpers.js';
 import { runDaemonCommand } from './daemon.js';
@@ -115,7 +115,8 @@ describe('tilde daemon commands', () => {
     const statusCode = await runCli(['daemon', 'status'], runningCtx);
     assert.equal(statusCode, ExitCode.Ok);
     const statusText = getRunningOut();
-    assert.match(statusText, /tilde-agentd 0\.2\.0-alpha\.1 · running · pid \d+ · on demand/);
+    assert.ok(statusText.startsWith(`tilde-agentd ${CLI_VERSION} · running · pid `));
+    assert.match(statusText, /pid \d+ · on demand/);
     assert.ok(statusText.includes(paths.socketPath));
   });
 
@@ -166,7 +167,9 @@ esac
     const getStatusOut = captureOutput(statusOut);
     const statusCtx = createCliContext({ env, paths, stdout: statusOut, stderr: new PassThrough() });
     assert.equal(await runCli(['daemon', 'status'], statusCtx), ExitCode.Ok);
-    assert.match(getStatusOut(), /tilde-agentd 0\.2\.0-alpha\.1 · running · pid \d+ · systemd/);
+    const statusText = getStatusOut();
+    assert.ok(statusText.startsWith(`tilde-agentd ${CLI_VERSION} · running · pid `));
+    assert.match(statusText, /pid \d+ · systemd/);
     assert.ok(getStatusOut().includes(paths.socketPath));
   });
 

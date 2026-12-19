@@ -255,7 +255,7 @@ describe('tilde web command', () => {
       port: 49123,
       adminSecret: staleSecret,
       startedAt: new Date().toISOString(),
-      version: '0.2.0-alpha.1',
+      version: '0.2.0',
     });
 
     // status cleans stale web.json and never prints adminSecret
@@ -272,7 +272,7 @@ describe('tilde web command', () => {
       port: 49124,
       adminSecret: staleSecret,
       startedAt: new Date().toISOString(),
-      version: '0.2.0-alpha.1',
+      version: '0.2.0',
     });
 
     const start = makeCtx(env, paths);
@@ -305,7 +305,7 @@ describe('tilde web command', () => {
         port: 49125,
         adminSecret: 'unreachable-secret',
         startedAt: new Date().toISOString(),
-        version: '0.2.0-alpha.1',
+        version: '0.2.0',
       });
 
       const start = makeCtx(env, paths);

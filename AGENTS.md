@@ -6,7 +6,7 @@ Guidance for coding agents and ADEs working in the **Tilde** repository.
 
 Tilde is a strictly local, durable Linux personal assistant written in **100% pure TypeScript/ESM** on **Node.js `>=22.19.0`**.
 
-- **Current version / status:** `0.2.0-alpha.1` (targeting `0.2.0`). Milestones 1, 2, and 3 are merged on `main`:
+- **Current version / status:** `0.2.0` (stable). Milestones 1, 2, and 3 are merged on `main`:
   - **Milestone 1:** Core durable engine (`@earendil-works/pi-durable`, `pi-ai`, `pi-codemode`), Linux tools/profiler/memory/elevation broker, and Unix-socket `tilde-agentd`.
   - **Milestone 2:** `tilde` CLI + `@earendil-works/pi-tui` TUI, client-hosted TTY `sudo` handoff, `tilde setup`/`doctor`/`daemon`, portable installer, CI.
   - **Milestone 3:** Pure-TS local Web UI gateway (`apps/web`, `tilde web` on `127.0.0.1`), shared `DaemonClient` in `@tilde/protocol`, Warm Paper & Ink native-ESM frontend, unified installer with portable Node 22 LTS fallback.

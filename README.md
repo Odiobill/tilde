@@ -10,7 +10,7 @@
 
 Tilde uses a pure-TypeScript background daemon (`tilde-agentd`) over a user-private Unix socket, paired with a first-class terminal CLI and interactive TUI (`tilde`) plus an optional local Web UI (`tilde web`). There are no GUI toolkit, Rust or C++ build requirements.
 
-> The 0.2.0 release candidate currently reports `0.2.0-alpha.1`.
+> **[Tilde 0.2.0 release notes](docs/releases/0.2.0.md)** · Upgrading from 0.1.x? Back up your configuration and state first. There is no automatic migration of earlier conversations or settings.
 
 ## Privacy and permissions
 
@@ -20,10 +20,10 @@ Ordinary shell and file tools run with your account’s permissions, without a s
 
 ## Install
 
-To build the current source, use Git and an internet connection as a regular Linux user. If you already have this checkout, skip the first two commands. The installer uses your system **Node.js `>=22.19.0`** and `npm` when available, or automatically downloads a checksum-verified portable Node.js 22 LTS runtime into `~/.local/lib/tilde-node` (leaving system Node, e.g. Debian 13's Node 20, untouched):
+To install Tilde 0.2.0, use Git and an internet connection as a regular Linux user. If you already have this checkout, skip the first two commands. The installer uses your system **Node.js `>=22.19.0`** and `npm` when available, or automatically downloads a checksum-verified portable Node.js 22 LTS runtime into `~/.local/lib/tilde-node` (leaving system Node, e.g. Debian 13's Node 20, untouched):
 
 ```sh
-git clone https://github.com/Odiobill/tilde.git
+git clone -b v0.2.0 https://github.com/Odiobill/tilde.git
 cd tilde
 ./scripts/install.sh
 export PATH="$HOME/.local/bin:$PATH"

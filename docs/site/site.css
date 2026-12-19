@@ -129,7 +129,7 @@ pre code { display: block; font-size: 14px; white-space: pre; overflow-x: auto; 
 .privacy { background: var(--panel) }
 .explain p + h3 { margin-top: 30px }
 footer { border-top: 1px solid var(--line); color: var(--muted); gap: 24px; padding-block: 34px; font-size: 14px; flex-wrap: wrap }
-footer nav { font-size: inherit; gap: 24px }
+footer nav { font-size: inherit; gap: 12px 24px; flex-wrap: wrap }
 dialog { background: var(--paper); color: var(--ink); padding: 0; border: 0; border-radius: 12px; max-height: 95dvh; max-width: 96vw }
 dialog::backdrop { background: rgb(20 16 13/.76) }
 dialog form { display: flex; justify-content: flex-end }

@@ -80,7 +80,7 @@ async function startTestDaemonServer(paths: RuntimePaths): Promise<TestDaemonSer
 
         switch (req.method) {
           case 'health':
-            result = { ok: true, pid: process.pid, version: '0.2.0-alpha.1' };
+            result = { ok: true, pid: process.pid, version: '0.2.0' };
             break;
           case 'config.get':
             result = config;
