@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Getting started with Tilde — Linux guide</title>
+  <meta name="description" content="Install Tilde, choose a local or cloud model, attach to a task over SSH, review privileged plans and troubleshoot your Linux setup.">
+  <link rel="icon" href="assets/tilde.svg">
+  <link rel="stylesheet" href="site.css">
+  <script defer src="site.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="wrap mast">
+    <a class="brand" href="index.html" aria-label="Tilde home">
+      <svg viewBox="0 0 42 24" aria-hidden="true"><path d="M3 16C6 3 13 3 21 12S36 21 39 8"/></svg>tilde
+    </a>
+    <nav aria-label="Main">
+      <a href="index.html#tour">How it works</a>
+      <a href="index.html#privacy">Privacy</a>
+      <a href="index.html">Home</a>
+      <a class="github" href="https://github.com/Odiobill/tilde">GitHub <span aria-hidden="true">↗</span></a>
+    </nav>
+  </header>
+  <main id="main" class="wrap guide">
+    <header>
+      <p class="label">Tilde 0.2.0 · Linux guide</p>
+      <h1>Getting <em>started.</em></h1>
+      <p class="lead">From a fresh checkout to a conversation you can leave running.</p>
+    </header>
+    <nav aria-label="Guide contents">
+      <a href="#install">01 · Install</a>
+      <a href="#models">02 · Choose a model</a>
+      <a href="#first">03 · First conversation</a>
+      <a href="#tasks">04 · Tasks &amp; SSH</a>
+      <a href="#permissions">05 · Plans &amp; privacy</a>
+      <a href="#troubleshooting">06 · Troubleshooting</a>
+    </nav>
+    <article>
+      <section id="install">
+        <h2>Install Tilde</h2>
+        <p>Use a regular Linux account with Git and internet access. This builds the current <code>main</code> branch. If you already have the candidate checkout, start in its root directory and skip the first two lines.</p>
+        <pre><code>git clone https://github.com/Odiobill/tilde.git
+cd tilde
+./scripts/install.sh
+export PATH="$HOME/.local/bin:$PATH"
+tilde --version</code></pre>
+        <p>The installer places the launchers in <code>~/.local/bin</code>. Add the export line to your shell profile if that directory is missing from your PATH in new terminals.</p>
+        <h3>Runtime and startup options</h3>
+        <p>The installer uses Node.js 22.19.0 or newer with npm. If needed, it downloads a checksum-verified Node.js 22 runtime into <code>~/.local/lib/tilde-node</code> on Linux x64 and arm64. For the download you need curl or wget, tar, xz or gzip, and sha256sum or shasum.</p>
+        <ul>
+          <li><code>--portable-node</code> always uses the private runtime.</li>
+          <li><code>--system-node</code> requires a compatible Node.js and npm on your PATH.</li>
+          <li><code>--no-systemd</code> skips the user service. Otherwise the installer enables it when available. Without the service, Tilde starts the daemon on demand.</li>
+        </ul>
+        <p>Pass options to the installer, for example <code>./scripts/install.sh --no-systemd</code>.</p>
+      </section>
+      <section id="models">
+        <h2>Choose a model</h2>
+        <pre><code>tilde setup</code></pre>
+        <p>Tilde offers existing Pi sign-ins when it finds them. You can also sign in to a supported provider, enter an API key at the prompt or choose a local model. Select the model you want for new conversations.</p>
+        <h3>Keep inference on this machine</h3>
+        <p>Start your local model server with a model available, then select <strong>Use a local model</strong>. Tilde checks Ollama on port 11434 and llama.cpp on port 8080. If discovery finds nothing, enter a loopback URL such as <code>http://127.0.0.1:1234/v1</code>. The server must list models at <code>/v1/models</code> and accept OpenAI-compatible chat completions.</p>
+        <p>With a cloud provider, your conversation context goes off the machine. Provider charges and data policies depend on your account. <a href="#permissions">Check what the model receives</a> before your first prompt.</p>
+      </section>
+      <section id="first">
+        <h2>Ask your first question</h2>
+        <p>Try a read-only request in a new conversation. The answer streams into your terminal.</p>
+        <pre><code>tilde ask -n "Which Linux distribution am I using? Explain how you know."</code></pre>
+        <h3>Interactive terminal</h3>
+        <p>Run <code>tilde</code> to chat. Press <kbd>Ctrl</kbd> + <kbd>N</kbd> for a new conversation, <kbd>Ctrl</kbd> + <kbd>T</kbd> to switch tasks or <kbd>Ctrl</kbd> + <kbd>D</kbd> to leave.</p>
+        <h3>Browser</h3>
+        <pre><code>tilde web</code></pre>
+        <p>Open the printed <code>http://127.0.0.1:…</code> URL on the same machine. The browser and terminal share conversations. Use <code>tilde web status</code> to find the URL again and <code>tilde web stop</code> to stop serving it.</p>
+        <aside>Use the Web UI only on a single-user machine. Other local accounts can reach its loopback port. On shared hosts, use the terminal over the private Unix socket.</aside>
+      </section>
+      <section id="tasks">
+        <h2>Return to work over SSH</h2>
+        <p>Connect to the machine where Tilde is installed. Start an independent task and note the conversation ID it prints.</p>
+        <pre><code>tilde ask -n --bg "Summarize failed systemd units without making changes."</code></pre>
+        <p>After reconnecting as the same user, list all conversations, including finished ones.</p>
+        <pre><code>tilde tasks --all</code></pre>
+        <p>For conversation <code>1</code>, read the transcript with <code>tilde logs 1</code> or rejoin with <code>tilde attach 1</code>. Substitute the actual ID. Use <code>tilde cancel 1</code> to request cancellation. Already completed changes remain in place.</p>
+        <p>Closing the client leaves the daemon working. A server may stop user processes on logout. On systems with a user service, ask your administrator whether lingering is enabled for your account. A reboot or service stop can interrupt work. Inspect the logs and machine state before retrying.</p>
+      </section>
+      <section id="permissions">
+        <h2>Review a Plan Check</h2>
+        <p>Ordinary shell and file tools run as your Linux user without a sandbox. They can read and modify files your account can access. Guardrails cover some destructive operations. Keep sensitive data out of prompts and tool output.</p>
+        <p>For a proposed privileged action, choose <strong>Inspect</strong>. Read the exact commands, target paths and warnings, then choose <strong>Proceed</strong> or <strong>Skip</strong>. In this example, deleting older logs could erase evidence you still need.</p>
+        <figure>
+          <a href="assets/plan-check.png"><img src="assets/plan-check.png" loading="lazy" width="1864" height="1212" alt="An expanded Plan Check warns that journal entries older than 14 days would be deleted."></a>
+          <figcaption class="small">A sample plan shown before authorization. Select the screenshot to enlarge it.</figcaption>
+        </figure>
+        <p>In the terminal, enter your password only at the system <code>sudo</code> prompt. The desktop Web UI uses a polkit prompt through <code>pkexec</code>. On a headless machine, attach from a terminal to authorize a paused plan. Never type credentials into a chat.</p>
+        <h3>What goes to the model?</h3>
+        <p>The selected provider receives conversation context, tool results, the machine profile and memory notes. Switching providers in an existing conversation can share earlier messages. Start a new conversation for separate history. Review shared notes with <code>tilde memory print</code> and change them with <code>tilde memory edit</code>.</p>
+      </section>
+      <section id="troubleshooting">
+        <h2>Troubleshooting</h2>
+        <pre><code>tilde daemon status
+tilde doctor</code></pre>
+        <p>Check the reported daemon version, model configuration and privilege tools. Review diagnostics for personal information before sharing them.</p>
+        <h3>Command not found</h3>
+        <p>Check <code>~/.local/bin/tilde --version</code>. If that works, update your <a href="#install">shell PATH</a>. A custom <code>--prefix</code> places launchers in that directory’s <code>bin</code> subdirectory.</p>
+        <h3>No model available</h3>
+        <p>Run <code>tilde setup</code> again. For a local endpoint, check that a model is loaded and the server is listening on the <a href="#models">expected loopback port</a> on the same host as the daemon.</p>
+        <h3>Authorization failed</h3>
+        <p>Check for an interactive terminal, <code>sudo</code> and <code>setsid</code> over SSH, or a working desktop polkit agent and <code>pkexec</code>. A restricted process may forbid elevation. Inspect the plan status and logs before retrying in a session where you have permission.</p>
+        <h3>Need more detail?</h3>
+        <p>Use <code>tilde help</code> or <code>tilde help ask</code>. See the <a href="https://github.com/Odiobill/tilde#command-reference">command reference</a> and <a href="https://github.com/Odiobill/tilde/issues">issue tracker</a>. Follow the <a href="https://github.com/Odiobill/tilde/blob/main/SECURITY.md">security policy</a> for private reports.</p>
+      </section>
+    </article>
+  </main>
+  <footer class="wrap">
+    <a href="index.html">← Tilde home</a>
+    <nav aria-label="Footer"><a href="#main">Back to top ↑</a><a href="https://github.com/Odiobill/tilde/blob/main/LICENSE">MIT License</a></nav>
+  </footer>
+</body>
+</html>

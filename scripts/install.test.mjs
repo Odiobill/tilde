@@ -88,6 +88,17 @@ test('--help exits 0 and documents unified installer flags only', () => {
   assert.doesNotMatch(result.stdout, /--print-desktop/);
 });
 
+test('the website quickstart uses an accepted installer invocation', async () => {
+  const page = await fs.readFile(path.join(SCRIPT_DIR, '..', 'docs', 'site', 'index.html'), 'utf8');
+  const block = page.match(/<pre[^>]*><code>([^<]*?\.\/scripts\/install\.sh[^<]*)<\/code>/);
+  assert.ok(block, 'missing quickstart code block');
+  const line = block[1].match(/^\.\/scripts\/install\.sh(.*)$/m);
+  assert.ok(line, 'missing quickstart install command');
+  const flags = line[1].trim().split(/\s+/).filter(Boolean);
+  const result = runInstall([...flags, '--print-unit', '--prefix', '/opt/tilde-test']);
+  assert.equal(result.status, 0, result.stderr);
+});
+
 test('unknown flags exit 2', () => {
   for (const flag of ['--bogus', '--headless', '--desktop', '--print-desktop']) {
     const result = runInstall([flag]);

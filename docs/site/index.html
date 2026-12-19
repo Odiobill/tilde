@@ -3,284 +3,121 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>~ tilde — Calm, local Linux assistance</title>
-  <meta name="description" content="Tilde is a strictly local, durable Linux personal assistant with a pure-TypeScript daemon, CLI/TUI, and an optional Tauri desktop app.">
   <meta name="color-scheme" content="light dark">
-  <style>
-    :root {
-      --paper: #f8f5ef;
-      --paper-elevated: #f1ece2;
-      --ink: #1f1c18;
-      --muted: #5e574e;
-      --accent: #c2643a;
-      --line: #ded6c8;
-      --serif: Georgia, "Iowan Old Style", "Palatino Linotype", "Times New Roman", serif;
-      --sans: system-ui, -apple-system, "Segoe UI", Roboto, Ubuntu, Cantarell, sans-serif;
-      --mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
-    }
-
-    @media (prefers-color-scheme: dark) {
-      :root {
-        --paper: #191715;
-        --paper-elevated: #221f1c;
-        --ink: #efe9df;
-        --muted: #a99f93;
-        --accent: #df8c66;
-        --line: #332e29;
-      }
-    }
-
-    * {
-      box-sizing: border-box;
-    }
-
-    body {
-      margin: 0;
-      background: var(--paper);
-      color: var(--ink);
-      font-family: var(--sans);
-      font-size: 16px;
-      line-height: 1.65;
-      -webkit-font-smoothing: antialiased;
-    }
-
-    a {
-      color: inherit;
-      text-underline-offset: 4px;
-      text-decoration-color: var(--accent);
-    }
-
-    a:hover {
-      color: var(--accent);
-    }
-
-    .wrap {
-      max-width: 820px;
-      margin: 0 auto;
-      padding: 48px 24px 72px;
-    }
-
-    header {
-      display: flex;
-      justify-content: space-between;
-      align-items: baseline;
-      gap: 16px;
-      padding-bottom: 32px;
-      border-bottom: 1px solid var(--line);
-    }
-
-    .wordmark {
-      display: inline-flex;
-      align-items: baseline;
-      gap: 10px;
-      text-decoration: none;
-      font-family: var(--serif);
-      font-size: 24px;
-      letter-spacing: -0.02em;
-    }
-
-    .tilde-glyph {
-      color: var(--accent);
-      font-family: var(--serif);
-      font-size: 34px;
-      line-height: 1;
-    }
-
-    .eyebrow {
-      font-family: var(--mono);
-      font-size: 12px;
-      letter-spacing: 0.08em;
-      text-transform: uppercase;
-      color: var(--accent);
-      margin: 0 0 12px;
-    }
-
-    main {
-      padding-top: 56px;
-    }
-
-    h1 {
-      font-family: var(--serif);
-      font-weight: 400;
-      font-size: clamp(38px, 6vw, 60px);
-      line-height: 1.08;
-      letter-spacing: -0.03em;
-      margin: 0 0 22px;
-    }
-
-    h1 em {
-      font-style: italic;
-      color: var(--accent);
-    }
-
-    .lead {
-      font-size: 18px;
-      color: var(--muted);
-      max-width: 620px;
-      margin: 0 0 36px;
-    }
-
-    .grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
-      gap: 18px;
-      margin: 40px 0;
-    }
-
-    .card {
-      background: var(--paper-elevated);
-      border: 1px solid var(--line);
-      border-radius: 10px;
-      padding: 20px 22px;
-    }
-
-    .card h2 {
-      font-family: var(--serif);
-      font-weight: 400;
-      font-size: 21px;
-      margin: 0 0 8px;
-    }
-
-    .card p {
-      margin: 0;
-      font-size: 14px;
-      color: var(--muted);
-    }
-
-    .status-note {
-      border-left: 3px solid var(--accent);
-      padding: 4px 0 4px 18px;
-      margin: 40px 0 0;
-      color: var(--muted);
-      font-size: 14px;
-    }
-
-    .quickstart {
-      background: var(--paper-elevated);
-      border: 1px solid var(--line);
-      border-radius: 10px;
-      padding: 24px 26px;
-      margin: 40px 0;
-    }
-
-    .quickstart h2 {
-      font-family: var(--serif);
-      font-weight: 400;
-      font-size: 24px;
-      margin: 0 0 8px;
-    }
-
-    .quickstart p {
-      margin: 0 0 16px;
-      font-size: 14px;
-      color: var(--muted);
-    }
-
-    .quickstart pre {
-      margin: 0 0 16px;
-      padding: 14px 16px;
-      background: var(--paper);
-      border: 1px solid var(--line);
-      border-radius: 8px;
-      overflow-x: auto;
-      font-family: var(--mono);
-      font-size: 13px;
-      line-height: 1.6;
-      color: var(--ink);
-    }
-
-    .quickstart .command-note {
-      margin: 0;
-      font-size: 13px;
-      color: var(--muted);
-    }
-
-    .quickstart code {
-      font-family: var(--mono);
-      font-size: 0.92em;
-    }
-
-    footer {
-      margin-top: 64px;
-      padding-top: 24px;
-      border-top: 1px solid var(--line);
-      display: flex;
-      flex-wrap: wrap;
-      justify-content: space-between;
-      gap: 12px 24px;
-      font-size: 13px;
-      color: var(--muted);
-    }
-
-    footer nav {
-      display: flex;
-      gap: 20px;
-    }
-  </style>
+  <title>Tilde — Make yourself at home on Linux</title>
+  <meta name="description" content="Meet Tilde, a personal AI assistant for Linux. Investigate your system, run tasks in the background and review proposed changes from your browser or terminal.">
+  <link rel="icon" href="assets/tilde.svg">
+  <link rel="stylesheet" href="site.css">
+  <script defer src="site.js"></script>
 </head>
 <body>
-  <div class="wrap">
-    <header>
-      <a class="wordmark" href="./">
-        <span class="tilde-glyph" aria-hidden="true">~</span>
-        <span>tilde</span>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="wrap mast">
+    <a class="brand" href="index.html" aria-label="Tilde home">
+      <svg viewBox="0 0 42 24" aria-hidden="true"><path d="M3 16C6 3 13 3 21 12S36 21 39 8"/></svg>tilde
+    </a>
+    <nav aria-label="Main">
+      <a href="#tour">How it works</a>
+      <a href="#privacy">Privacy</a>
+      <a href="guide.html">Guide</a>
+      <a class="github" href="https://github.com/Odiobill/tilde">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .7a11.6 11.6 0 0 0-3.66 22.6c.58.1.8-.25.8-.56v-2.16c-3.24.71-3.93-1.37-3.93-1.37-.52-1.34-1.29-1.7-1.29-1.7-1.06-.72.08-.71.08-.71 1.17.08 1.78 1.2 1.78 1.2 1.05 1.79 2.73 1.28 3.4.98.11-.76.41-1.28.74-1.57-2.59-.3-5.31-1.3-5.31-5.75 0-1.27.45-2.3 1.2-3.12-.12-.3-.52-1.48.12-3.08 0 0 .98-.31 3.2 1.19a11.1 11.1 0 0 1 5.84 0c2.22-1.5 3.2-1.19 3.2-1.19.64 1.6.24 2.78.12 3.08a4.5 4.5 0 0 1 1.2 3.12c0 4.46-2.72 5.45-5.32 5.74.42.36.79 1.07.79 2.16v3.18c0 .31.21.67.8.56A11.6 11.6 0 0 0 12 .7Z"/></svg>GitHub <span aria-hidden="true">↗</span>
       </a>
-      <a href="https://github.com/Odiobill/tilde">GitHub</a>
-    </header>
-
-    <main>
-      <p class="eyebrow">Tilde 0.2 · In Development</p>
-      <h1>Make yourself<br><em>at home</em> on Linux.</h1>
-      <p class="lead">
-        A strictly local, durable personal assistant for Linux. Powered by a pure-TypeScript
-        background daemon, first-class CLI and TUI, and an optional Tauri desktop app.
-      </p>
-
-      <div class="grid">
-        <article class="card">
-          <h2>Durable &amp; parallel</h2>
-          <p>Multiple conversations run independently in a local background daemon and survive UI closes and restarts.</p>
-        </article>
-        <article class="card">
-          <h2>Terminal &amp; desktop</h2>
-          <p>Run headless on Node.js 22+ with zero native addons via CLI and TUI, or summon the Warm Paper &amp; Ink desktop window.</p>
-        </article>
-        <article class="card">
-          <h2>Prudent trust</h2>
-          <p>Inspects your real user environment autonomously while gating destructive or root-privileged actions behind clear confirmation.</p>
-        </article>
+    </nav>
+  </header>
+  <main id="main">
+    <section class="hero" aria-labelledby="headline">
+      <div class="wrap hero-grid">
+        <div class="intro">
+          <p class="label release">Tilde 0.2.0 <span>Release candidate</span></p>
+          <h1 id="headline">Make yourself<br><em>at home</em> <br>on Linux.</h1>
+          <p class="lead">A personal AI assistant that knows your Linux machine and keeps working after you close the terminal.</p>
+          <div class="actions">
+            <a class="primary" href="#install">Get Tilde <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v15m-6-6 6 6 6-6"/></svg></a>
+            <a class="link" href="guide.html">Read the guide <span aria-hidden="true">↗</span></a>
+          </div>
+        </div>
+        <figure class="gallery" aria-label="Tilde screenshots with sample data">
+          <div class="preview">
+            <a class="shot" href="assets/web.png" aria-label="Enlarge the Web UI screenshot">
+              <img src="assets/web.png" width="1864" height="1212" alt="Web UI with conversation history, a disk usage breakdown, and a draft asking to see the cleanup command." fetchpriority="high">
+            </a>
+            <a class="shot" href="assets/terminal.png" aria-label="Enlarge the terminal screenshot" hidden>
+              <img src="assets/terminal.png" width="1910" height="1160" alt="Tilde in a terminal showing a disk usage report and a second task awaiting a decision." loading="lazy">
+            </a>
+            <a class="shot" href="assets/plan-check.png" aria-label="Enlarge the Plan Check screenshot" hidden>
+              <img src="assets/plan-check.png" width="1864" height="1212" alt="Expanded Plan Check showing the journal cleanup command, a deletion warning and the Proceed and Skip controls." loading="lazy">
+            </a>
+          </div>
+          <figcaption>
+            <div class="views" aria-label="Choose a screenshot" role="group">
+              <a href="assets/web.png"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M2 9h20M6 6.5h.2M9 6.5h.2"/></svg>Web UI</a>
+              <a href="assets/terminal.png"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m4 6 6 6-6 6m9 0h7"/></svg>Terminal</a>
+              <a href="assets/plan-check.png"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 3.5 6v5c0 5 4.5 9 8.5 11 4-2 8.5-6 8.5-11V6Z M8.5 12l2.5 2.5 5-5"/></svg>Plan Check</a>
+            </div>
+          </figcaption>
+        </figure>
       </div>
-
-      <section class="quickstart" aria-labelledby="quickstart-heading">
-        <p class="eyebrow">Headless Quickstart · Node.js 22+</p>
-        <h2 id="quickstart-heading">Install on any Linux machine</h2>
-        <p>No GUI libraries, no Rust toolchain, and no compiler required — just Node.js <code>&gt;=22.19.0</code> and <code>npm</code>.</p>
-        <pre><code>./scripts/install.sh --headless
+      <div class="landscape" aria-hidden="true"></div>
+    </section>
+    <section class="wrap section split" id="tour" aria-labelledby="tour-title">
+      <div>
+        <p class="label">How it works</p>
+        <h2 id="tour-title">Start a task.<br><em>Step away.</em></h2>
+        <p>Ask about a slow boot or a full disk. Tilde uses your machine profile and saved notes to put the answer in context. Each conversation runs independently, so you can start another while you wait.</p>
+        <a class="link" href="guide.html#tasks">Working over SSH <span aria-hidden="true">↗</span></a>
+      </div>
+      <div class="examples">
+        <h3>Investigate in the background</h3>
+        <pre><code>tilde ask -n --bg "What's using space in /var?"</code></pre>
+        <h3>Find your task when you return</h3>
+        <pre><code>tilde tasks --all</code></pre>
+        <h3>Rejoin the conversation</h3>
+        <pre><code>tilde attach 1</code></pre>
+        <p class="small">Replace <code>1</code> with the ID from your task list. For a finished task, read <code>tilde logs 1</code>. The local daemon needs to stay running while you’re away.</p>
+      </div>
+    </section>
+    <section class="privacy" id="privacy" aria-labelledby="privacy-title">
+      <div class="wrap section split">
+        <div>
+          <p class="label">Privacy &amp; permissions</p>
+          <h2 id="privacy-title">Know what<br>you’re <em>approving.</em></h2>
+          <a class="link" href="guide.html#permissions">Read about permissions <span aria-hidden="true">↗</span></a>
+        </div>
+        <div class="explain">
+          <h3>Review privileged changes</h3>
+          <p>Open <strong>Inspect</strong> in a Plan Check to see exactly what Tilde proposes. Proceed or skip it. Ordinary shell commands and file operations run with your account’s permissions, without a sandbox.</p>
+          <h3>Choose where your model runs</h3>
+          <p>Your history and notes live on your machine. The model receives chat context, tool results, your machine profile and notes. Choose a trusted local endpoint to keep inference local, or use a cloud provider you trust with that data.</p>
+        </div>
+      </div>
+    </section>
+    <section class="wrap section split" id="install" aria-labelledby="install-title">
+      <div>
+        <p class="label">Get Tilde</p>
+        <h2 id="install-title">Install on <em>Linux.</em></h2>
+        <p>Start with Git and a regular user account. Bring Node.js 22.19.0 or newer and npm, or let the installer fetch a private Node.js runtime on x64 or arm64.</p>
+        <a class="link" href="guide.html#install">Installation options <span aria-hidden="true">↗</span></a>
+      </div>
+      <div>
+        <pre class="install-code"><code>git clone https://github.com/Odiobill/tilde.git
+cd tilde
+./scripts/install.sh
+export PATH="$HOME/.local/bin:$PATH"
 tilde setup
 tilde</code></pre>
-        <p class="command-note">
-          One-shot and server workflows: <code>tilde ask "why did nginx fail?"</code>,
-          <code>tilde tasks</code>, <code>tilde attach &lt;id&gt;</code>, <code>tilde doctor</code>,
-          and <code>tilde daemon status</code>. Optional <code>systemd --user</code> unit included;
-          pass <code>--no-systemd</code> to run strictly on demand.
-        </p>
-      </section>
-
-      <p class="status-note">
-        Tilde 0.2 Milestone 2 (daemon, CLI, TUI, and headless installer) is on <code>main</code>;
-        the optional Tauri v2 desktop app arrives in Milestone 3. Follow progress and source on
-        <a href="https://github.com/Odiobill/tilde">github.com/Odiobill/tilde</a>.
-      </p>
-    </main>
-
-    <footer>
-      <span>~ tilde · Strictly local Linux assistant</span>
-      <nav aria-label="Footer links">
-        <a href="https://github.com/Odiobill/tilde">Source</a>
-        <a href="https://github.com/Odiobill/tilde/blob/main/LICENSE">MIT License</a>
-        <a href="https://github.com/Odiobill/tilde/blob/main/SECURITY.md">Security</a>
-      </nav>
-    </footer>
-  </div>
+        <p class="small">These commands install the current source from <code>main</code>. Choose a model during setup. On a single-user machine, run <code>tilde web</code> and open the printed URL in your browser.</p>
+        <a class="link" href="guide.html#troubleshooting">Troubleshooting <span aria-hidden="true">↗</span></a>
+      </div>
+    </section>
+  </main>
+  <footer class="wrap">
+    <span>~ tilde · Screenshots use sample data</span>
+    <nav aria-label="Footer"><a href="guide.html">Guide</a><a href="https://github.com/Odiobill/tilde/blob/main/SECURITY.md">Security</a><a href="https://github.com/Odiobill/tilde/blob/main/LICENSE">MIT License</a></nav>
+  </footer>
+  <dialog aria-label="Screenshot viewer">
+    <form method="dialog"><button aria-label="Close screenshot">Close ×</button></form>
+    <div class="full-image"></div>
+  </dialog>
 </body>
 </html>

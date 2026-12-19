@@ -1,17 +1,33 @@
 # Tilde
 
-**Make yourself at home on Linux.** Tilde is a strictly local, durable personal assistant for Linux.
+**Make yourself at home on Linux.** Tilde is a personal AI assistant that runs on your Linux machine. Start a task in the terminal, close the client and pick up the same conversation in your browser while the local daemon keeps working.
 
-It runs as a pure-TypeScript background daemon (`tilde-agentd`) over a user-private Unix socket, paired with a first-class terminal CLI and interactive TUI (`tilde`) plus an optional local Web UI (`tilde web`). Installing Tilde requires only **Node.js `>=22.19.0`** and `npm` — zero GUI toolkits, zero Rust, zero C++ compilers, and zero custom native addons.
+[Getting started](https://odiobill.github.io/tilde/guide.html) · [Install](#install) · [Command reference](#command-reference) · [Privacy and permissions](#privacy-and-permissions)
 
-> **Note:** Tilde `0.2.0-alpha.1` includes the Milestone 3 pure-TypeScript local Web UI (`apps/web`).
+[![Tilde Web UI showing a sample disk usage investigation](docs/site/assets/web.png)](docs/site/assets/web.png)
+
+[Terminal view](docs/site/assets/terminal.png) · [Expanded Plan Check](docs/site/assets/plan-check.png) · Screenshots from the running interfaces use synthetic conversations.
+
+Tilde uses a pure-TypeScript background daemon (`tilde-agentd`) over a user-private Unix socket, paired with a first-class terminal CLI and interactive TUI (`tilde`) plus an optional local Web UI (`tilde web`). There are no GUI toolkit, Rust or C++ build requirements.
+
+> The 0.2.0 release candidate currently reports `0.2.0-alpha.1`.
+
+## Privacy and permissions
+
+The daemon, conversations and machine notes live on this machine. Your chosen model receives conversation context, including tool results, the machine profile and `memory.md`. A cloud model sends that information off the machine. Select a local endpoint in setup for local inference. Changing the model in an existing chat can share earlier messages with the new provider. Start a new conversation to keep histories separate.
+
+Ordinary shell and file tools run with your account’s permissions, without a sandbox. Review plans before approving them and keep secrets out of prompts and memory. Guardrails cover a limited set of destructive operations.
 
 ## Install
 
-Uses your system **Node.js `>=22.19.0`** and `npm` when available, or automatically downloads a checksum-verified portable Node.js 22 LTS runtime into `~/.local/lib/tilde-node` (leaving system Node, e.g. Debian 13's Node 20, untouched):
+To build the current source, use Git and an internet connection as a regular Linux user. If you already have this checkout, skip the first two commands. The installer uses your system **Node.js `>=22.19.0`** and `npm` when available, or automatically downloads a checksum-verified portable Node.js 22 LTS runtime into `~/.local/lib/tilde-node` (leaving system Node, e.g. Debian 13's Node 20, untouched):
 
 ```sh
+git clone https://github.com/Odiobill/tilde.git
+cd tilde
 ./scripts/install.sh
+export PATH="$HOME/.local/bin:$PATH"
+tilde --version
 ```
 
 The installer builds all pure-TypeScript workspaces (`packages/protocol`, `packages/linux`, `packages/core`, `apps/daemon`, `apps/cli`, and `apps/web`, including `apps/web/public`), stages runtime-only dependencies under `~/.local/lib/tilde` (using `--ignore-scripts`), writes `tilde` and `tilde-agentd` launchers to `~/.local/bin`, and enables the optional `systemd --user` unit when `systemctl --user` is available.
@@ -33,6 +49,10 @@ tilde setup
 ```
 
 `tilde setup` checks for existing Pi credentials (`~/.pi/agent/auth.json`) and standard provider environment variables, supports OAuth/subscription logins (browser redirect or headless paste-code flow), API keys (`--api-key-stdin` for scripts), and local OpenAI-compatible servers (such as Ollama, `llama.cpp`, vLLM, or LM Studio).
+
+To keep inference local, start a model on your machine and select **Use a local model**. Setup checks ports 11434 and 8080. If discovery finds nothing, enter a loopback endpoint such as `http://127.0.0.1:1234/v1`.
+
+Try a new conversation with `tilde ask -n "Which Linux distribution am I using?"`. Run `tilde` for the interactive terminal or `tilde web` to print the local browser URL. If setup fails, run `tilde doctor` and check the [troubleshooting guide](https://odiobill.github.io/tilde/guide.html#troubleshooting).
 
 ## Command Reference
 
@@ -57,7 +77,7 @@ Examples:
 journalctl -xe | tilde ask "why did nginx fail?"
 tilde ask --bg "audit failed systemd units and summarize"
 tilde tasks
-tilde attach 1
+tilde attach 1  # Use the ID printed by tilde tasks
 tilde web
 ```
 
@@ -80,14 +100,16 @@ tilde web
 
 ## Root Plans Over SSH (Client-Hosted `sudo`)
 
-`tilde-agentd` runs unprivileged and detached without a controlling TTY, and ordinary `shell_run` calls run with `SUDO_ASKPASS=/bin/false` so nothing elevates silently.
+`tilde-agentd` runs unprivileged and detached without a controlling TTY, and ordinary `shell_run` calls run with `SUDO_ASKPASS=/bin/false` to disable graphical sudo password prompts.
 
 When a task needs root privileges (or proposes a high-impact change), Tilde pauses with a frozen plan check:
 
 1. Inspect the exact commands and warning, then choose **Proceed**, **Inspect**, **Skip**, or **Decide later** (**Leave paused** after an auth failure).
 2. On **Proceed**, your attached terminal client (`tilde`, `tilde ask`, or `tilde attach`) verifies the frozen script on disk and hands the TTY directly to `sudo`. Your password is entered straight into `sudo` — it never passes through Tilde, `tilde-agentd`, or IPC.
-3. The approved script is launched detached via `setsid`, writing output and its exit code to daemon-watched files under `$XDG_DATA_HOME/tilde/runs/<planId>`. Even if your SSH session disconnects right after authenticating, the plan finishes in the background and you can reconnect with `tilde attach <id>` or `tilde logs <id>`.
-4. If authentication fails, the plan stays paused so you can **Retry**, **Leave paused**, or **Skip** it.
+3. The approved script is launched detached via `setsid`, writing output and its exit code to daemon-watched files under `$XDG_DATA_HOME/tilde/runs/` as `<planId>.log` and `<planId>.exit`. Even if your SSH session disconnects right after authenticating, the plan finishes in the background and you can reconnect with `tilde attach <id>` or `tilde logs <id>`.
+4. If authentication fails, the plan stays paused so you can **Retry**, **Leave paused**, or **Skip** it. If two terminals authenticate the same plan, only one can claim it for execution.
+
+Desktop plans use a detached local process to record output and the exit code across daemon restarts. A system shutdown or a service manager that stops the whole process group can still interrupt work. Check the log and machine state before retrying an interrupted action.
 
 ## Optional `systemd --user`
 
