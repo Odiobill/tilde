@@ -1,0 +1,985 @@
+import { constants as fsConstants, readFileSync } from 'node:fs';
+import fs from 'node:fs/promises';
+import http from 'node:http';
+import path from 'node:path';
+import type { Duplex } from 'node:stream';
+import { fileURLToPath } from 'node:url';
+import {
+  connectDaemon,
+  DaemonRpcError,
+  DEFAULT_MAX_LINE_BYTES,
+  type DaemonClient,
+  type RuntimePaths,
+  type TildeRpcMethod,
+  type TildeRpcMethods,
+} from '@tilde/protocol';
+import { createDesktopNotifier } from './notifications.js';
+import {
+  buildSecurityHeaders,
+  SESSION_COOKIE_NAME,
+  validateFetchSite,
+  validateLoopbackHost,
+  validateLoopbackOrigin,
+  WebAuthStore,
+} from './security.js';
+import { removeWebState, writeWebState } from './state-file.js';
+import { acceptWebSocketUpgrade, WebSocketHandshakeError, type WebSocketConnection } from './ws.js';
+
+const LOOPBACK_HOST = '127.0.0.1';
+const MAX_AUTH_BODY_BYTES = 4096;
+const MAX_PENDING_WS_MESSAGES = 64;
+const MAX_OAUTH_SECRET_SESSIONS = 16;
+
+const JSON_RPC_PARSE_ERROR = -32700;
+const JSON_RPC_INVALID_REQUEST = -32600;
+const JSON_RPC_METHOD_NOT_FOUND = -32601;
+const JSON_RPC_SERVER_ERROR = -32000;
+
+const ALLOWED_RPC_METHOD_MAP: Record<TildeRpcMethod, true> = {
+  health: true,
+  'profile.get': true,
+  'profile.refresh': true,
+  'config.get': true,
+  'config.update': true,
+  'auth.detectPi': true,
+  'auth.listProviders': true,
+  'auth.setApiKey': true,
+  'auth.removeCredential': true,
+  'auth.startOAuth': true,
+  'auth.submitOAuthCode': true,
+  'auth.cancelOAuth': true,
+  'auth.probeLocal': true,
+  'memory.get': true,
+  'memory.set': true,
+  'conversations.list': true,
+  'conversations.create': true,
+  'conversations.get': true,
+  'conversations.send': true,
+  'conversations.cancel': true,
+  'plans.decide': true,
+  'plans.notifyElevationStarted': true,
+  'plans.list': true,
+  'tasks.list': true,
+  'events.subscribe': true,
+};
+
+function readPackageVersion(): string {
+  try {
+    const raw = readFileSync(new URL('../../package.json', import.meta.url), 'utf8');
+    const parsed = JSON.parse(raw) as { version?: unknown };
+    if (typeof parsed.version === 'string' && parsed.version.length > 0) {
+      return parsed.version;
+    }
+  } catch {
+    // Fall back to static package version if package.json cannot be resolved.
+  }
+  return '0.2.0-alpha.1';
+}
+
+const DEFAULT_PUBLIC_DIR = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '../../public',
+);
+const DEFAULT_CLIENT_DIST_DIR = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '../client',
+);
+const DEFAULT_VERSION = readPackageVersion();
+
+export interface WebBridgeServer {
+  readonly port: number;
+  readonly host: '127.0.0.1';
+  readonly url: string;
+  readonly adminSecret: string;
+  mintBootstrapUrl(): string;
+  start(): Promise<void>;
+  stop(): Promise<void>;
+}
+
+export interface CreateWebBridgeServerOptions {
+  paths: RuntimePaths;
+  port?: number;
+  publicDir?: string;
+  clientDistDir?: string;
+  bootstrapTtlMs?: number;
+  notifications?: boolean;
+  connectDaemonFn?: typeof connectDaemon;
+  writeState?: boolean;
+  version?: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+interface TrackedWsClient {
+  ws: WebSocketConnection;
+  visible: boolean;
+  close(code: number, reason: string): void;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function countRawHeader(req: http.IncomingMessage, lowerName: string): number {
+  let count = 0;
+  const raw = req.rawHeaders;
+  for (let i = 0; i < raw.length; i += 2) {
+    if (raw[i]!.toLowerCase() === lowerName) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function extractRawPathname(url: string | undefined): string | undefined {
+  if (typeof url !== 'string' || !url.startsWith('/') || url.startsWith('//')) {
+    return undefined;
+  }
+  if (url.includes('\0')) {
+    return undefined;
+  }
+  const qIdx = url.indexOf('?');
+  return qIdx === -1 ? url : url.slice(0, qIdx);
+}
+
+function writeRawUpgradeError(socket: Duplex, statusCode: number, reason: string): void {
+  if (socket.destroyed || !socket.writable) {
+    return;
+  }
+  const body = reason;
+  const response =
+    `HTTP/1.1 ${statusCode} ${reason}\r\n` +
+    'Content-Type: text/plain; charset=utf-8\r\n' +
+    `Content-Length: ${Buffer.byteLength(body)}\r\n` +
+    'Connection: close\r\n' +
+    '\r\n' +
+    body;
+  socket.end(response);
+}
+
+function readJsonBody(
+  req: http.IncomingMessage,
+  maxBytes: number,
+): Promise<{ status: 'ok'; body: unknown } | { status: 'too_large' } | { status: 'invalid' }> {
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let settled = false;
+
+    const finish = (
+      result: { status: 'ok'; body: unknown } | { status: 'too_large' } | { status: 'invalid' },
+    ): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      resolve(result);
+    };
+
+    req.on('data', (chunk: Buffer | string) => {
+      if (settled) {
+        return;
+      }
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buf.length;
+      if (totalBytes > maxBytes) {
+        req.resume();
+        finish({ status: 'too_large' });
+        return;
+      }
+      chunks.push(buf);
+    });
+
+    req.on('end', () => {
+      if (settled) {
+        return;
+      }
+      const raw = Buffer.concat(chunks, totalBytes).toString('utf8');
+      try {
+        finish({ status: 'ok', body: JSON.parse(raw) });
+      } catch {
+        finish({ status: 'invalid' });
+      }
+    });
+
+    req.on('error', () => {
+      finish({ status: 'invalid' });
+    });
+  });
+}
+
+function isSafeRelativeAssetPath(relPath: string): { safe: true } | { safe: false; status: 403 | 404 } {
+  if (relPath.length === 0 || relPath.includes('\0') || relPath.includes('\\')) {
+    return { safe: false, status: 403 };
+  }
+  const segments = relPath.split('/');
+  for (const segment of segments) {
+    if (segment === '' || segment === '.' || segment === '..') {
+      return { safe: false, status: 403 };
+    }
+  }
+  if (!relPath.endsWith('.js')) {
+    return { safe: false, status: 404 };
+  }
+  return { safe: true };
+}
+
+function collectSensitiveRpcInputs(method: TildeRpcMethod, params: unknown): string[] {
+  if (!isPlainObject(params)) {
+    return [];
+  }
+  if (method === 'auth.setApiKey' && typeof params.apiKey === 'string' && params.apiKey.length > 0) {
+    return [params.apiKey];
+  }
+  if (method === 'auth.submitOAuthCode' && typeof params.code === 'string' && params.code.length > 0) {
+    return [params.code];
+  }
+  return [];
+}
+
+/**
+ * Creates the hardened `127.0.0.1` HTTP + WebSocket bridge server for the Tilde web UI.
+ */
+export function createWebBridgeServer(options: CreateWebBridgeServerOptions): WebBridgeServer {
+  const requestedPort = options.port ?? 0;
+  if (!Number.isInteger(requestedPort) || requestedPort < 0 || requestedPort > 65535) {
+    throw new RangeError(`Invalid port: ${requestedPort}`);
+  }
+
+  const publicDir = path.resolve(options.publicDir ?? DEFAULT_PUBLIC_DIR);
+  const clientDistDir = path.resolve(options.clientDistDir ?? DEFAULT_CLIENT_DIST_DIR);
+  const connectDaemonFn = options.connectDaemonFn ?? connectDaemon;
+  const shouldWriteState = options.writeState ?? true;
+  const version = options.version ?? DEFAULT_VERSION;
+
+  const authStore = new WebAuthStore({
+    defaultBootstrapTtlMs: options.bootstrapTtlMs,
+  });
+
+  const notifier = createDesktopNotifier({
+    env: options.env,
+    enabled: options.notifications ?? true,
+    redactFn: (text) => authStore.redact(text),
+  });
+
+  let boundPort = requestedPort;
+  let listening = false;
+  let stopping = false;
+  let wroteState = false;
+  let startPromise: Promise<void> | undefined;
+  let stopPromise: Promise<void> | undefined;
+
+  const wsClients = new Set<TrackedWsClient>();
+
+  const updateVisibleClientCount = (): void => {
+    let visible = 0;
+    for (const client of wsClients) {
+      if (client.visible) {
+        visible += 1;
+      }
+    }
+    notifier.setVisibleClientCount(visible);
+  };
+
+  const sendJson = (
+    res: http.ServerResponse,
+    statusCode: number,
+    payload: unknown,
+    extraHeaders?: Record<string, string>,
+  ): void => {
+    const body = JSON.stringify(payload);
+    const headers: Record<string, string> = {
+      ...buildSecurityHeaders(boundPort, 'application/json; charset=utf-8'),
+      'Content-Length': String(Buffer.byteLength(body)),
+      ...extraHeaders,
+    };
+    res.writeHead(statusCode, headers);
+    res.end(body);
+  };
+
+  const sendError = (res: http.ServerResponse, statusCode: number, message: string): void => {
+    sendJson(res, statusCode, { error: authStore.redact(message) });
+  };
+
+  const hasValidHost = (req: http.IncomingMessage): boolean => {
+    return countRawHeader(req, 'host') === 1 && validateLoopbackHost(req.headers.host, boundPort);
+  };
+
+  const hasValidBrowserMutationHeaders = (req: http.IncomingMessage): boolean => {
+    if (countRawHeader(req, 'origin') !== 1) {
+      return false;
+    }
+    if (!validateLoopbackOrigin(req.headers.origin, boundPort)) {
+      return false;
+    }
+    if (countRawHeader(req, 'sec-fetch-site') > 1) {
+      return false;
+    }
+    const secFetchSite =
+      typeof req.headers['sec-fetch-site'] === 'string' ? req.headers['sec-fetch-site'] : undefined;
+    return validateFetchSite(secFetchSite);
+  };
+
+  const hasValidInternalAuth = (
+    req: http.IncomingMessage,
+  ): { ok: true } | { ok: false; status: 401 | 403; message: string } => {
+    if (countRawHeader(req, 'origin') > 0) {
+      return { ok: false, status: 403, message: 'Origin header is forbidden on internal routes' };
+    }
+    if (
+      countRawHeader(req, 'authorization') !== 1 ||
+      !authStore.verifyAdminAuth(req.headers.authorization)
+    ) {
+      return { ok: false, status: 401, message: 'Unauthorized' };
+    }
+    return { ok: true };
+  };
+
+  const serveStaticFile = async (
+    res: http.ServerResponse,
+    baseDir: string,
+    relativePath: string,
+    contentType: string,
+  ): Promise<void> => {
+    let baseReal: string;
+    try {
+      baseReal = await fs.realpath(baseDir);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        sendError(res, 404, 'Not found');
+        return;
+      }
+      throw err;
+    }
+
+    const candidate = path.resolve(baseDir, relativePath);
+    if (!candidate.startsWith(baseDir + path.sep)) {
+      sendError(res, 403, 'Forbidden');
+      return;
+    }
+
+    let fileReal: string;
+    try {
+      fileReal = await fs.realpath(candidate);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        sendError(res, 404, 'Not found');
+        return;
+      }
+      throw err;
+    }
+
+    if (!fileReal.startsWith(baseReal + path.sep)) {
+      sendError(res, 403, 'Forbidden');
+      return;
+    }
+
+    let handle: fs.FileHandle;
+    try {
+      handle = await fs.open(fileReal, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ELOOP') {
+        sendError(res, 403, 'Forbidden');
+        return;
+      }
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        sendError(res, 404, 'Not found');
+        return;
+      }
+      throw err;
+    }
+
+    try {
+      const stats = await handle.stat();
+      if (!stats.isFile()) {
+        sendError(res, 404, 'Not found');
+        return;
+      }
+      const data = await handle.readFile();
+      const headers: Record<string, string> = {
+        ...buildSecurityHeaders(boundPort, contentType),
+        'Content-Length': String(data.length),
+      };
+      res.writeHead(200, headers);
+      res.end(data);
+    } finally {
+      await handle.close().catch(() => undefined);
+    }
+  };
+
+  const handleHttpRequest = async (
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): Promise<void> => {
+    if (!hasValidHost(req)) {
+      sendError(res, 421, 'Invalid Host header');
+      return;
+    }
+
+    const pathname = extractRawPathname(req.url);
+    if (pathname === undefined) {
+      sendError(res, 400, 'Invalid request target');
+      return;
+    }
+
+    const method = req.method ?? 'GET';
+
+    // Static assets
+    if (pathname === '/') {
+      if (method !== 'GET') {
+        sendError(res, 405, 'Method not allowed');
+        return;
+      }
+      await serveStaticFile(res, publicDir, 'index.html', 'text/html; charset=utf-8');
+      return;
+    }
+    if (pathname === '/styles.css') {
+      if (method !== 'GET') {
+        sendError(res, 405, 'Method not allowed');
+        return;
+      }
+      await serveStaticFile(res, publicDir, 'styles.css', 'text/css; charset=utf-8');
+      return;
+    }
+    if (pathname === '/tilde.svg') {
+      if (method !== 'GET') {
+        sendError(res, 405, 'Method not allowed');
+        return;
+      }
+      await serveStaticFile(res, publicDir, 'tilde.svg', 'image/svg+xml');
+      return;
+    }
+    if (pathname.startsWith('/assets/')) {
+      if (method !== 'GET') {
+        sendError(res, 405, 'Method not allowed');
+        return;
+      }
+      let decodedRel: string;
+      try {
+        decodedRel = decodeURIComponent(pathname.slice('/assets/'.length));
+      } catch {
+        sendError(res, 400, 'Invalid asset path');
+        return;
+      }
+      const check = isSafeRelativeAssetPath(decodedRel);
+      if (!check.safe) {
+        sendError(res, check.status, check.status === 403 ? 'Forbidden' : 'Not found');
+        return;
+      }
+      await serveStaticFile(res, clientDistDir, decodedRel, 'application/javascript; charset=utf-8');
+      return;
+    }
+
+    // Auth endpoints
+    if (pathname === '/api/auth/status') {
+      if (method !== 'GET') {
+        sendError(res, 405, 'Method not allowed');
+        return;
+      }
+      sendJson(res, 200, { authenticated: authStore.verifySessionCookie(req.headers.cookie) });
+      return;
+    }
+
+    if (pathname === '/api/auth/session') {
+      if (method !== 'POST') {
+        sendError(res, 405, 'Method not allowed');
+        return;
+      }
+      if (!hasValidBrowserMutationHeaders(req)) {
+        sendError(res, 403, 'Forbidden');
+        return;
+      }
+      const bodyResult = await readJsonBody(req, MAX_AUTH_BODY_BYTES);
+      if (bodyResult.status === 'too_large') {
+        sendError(res, 413, 'Request body too large');
+        return;
+      }
+      if (
+        bodyResult.status === 'invalid' ||
+        !isPlainObject(bodyResult.body) ||
+        typeof bodyResult.body.code !== 'string' ||
+        bodyResult.body.code.length === 0
+      ) {
+        sendError(res, 400, 'Invalid request body');
+        return;
+      }
+      const token = authStore.exchangeBootstrapCode(bodyResult.body.code);
+      if (!token) {
+        sendError(res, 401, 'Invalid or expired bootstrap code');
+        return;
+      }
+      sendJson(
+        res,
+        200,
+        { ok: true },
+        {
+          'Set-Cookie': `${SESSION_COOKIE_NAME}=${token}; HttpOnly; SameSite=Strict; Path=/`,
+        },
+      );
+      return;
+    }
+
+    if (pathname === '/api/auth/logout') {
+      if (method !== 'POST') {
+        sendError(res, 405, 'Method not allowed');
+        return;
+      }
+      if (!hasValidBrowserMutationHeaders(req)) {
+        sendError(res, 403, 'Forbidden');
+        return;
+      }
+      authStore.revokeSessionCookie(req.headers.cookie);
+      sendJson(
+        res,
+        200,
+        { ok: true },
+        {
+          'Set-Cookie': `${SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`,
+        },
+      );
+      return;
+    }
+
+    // Internal daemon/CLI control endpoints
+    if (pathname === '/api/internal/bootstrap') {
+      const auth = hasValidInternalAuth(req);
+      if (!auth.ok) {
+        sendError(res, auth.status, auth.message);
+        return;
+      }
+      if (method !== 'POST') {
+        sendError(res, 405, 'Method not allowed');
+        return;
+      }
+      const { code, expiresAt } = authStore.mintBootstrapCode(options.bootstrapTtlMs);
+      const url = `http://${LOOPBACK_HOST}:${boundPort}/#code=${code}`;
+      sendJson(res, 200, { code, url, expiresAt });
+      return;
+    }
+
+    if (pathname === '/api/internal/shutdown') {
+      const auth = hasValidInternalAuth(req);
+      if (!auth.ok) {
+        sendError(res, auth.status, auth.message);
+        return;
+      }
+      if (method !== 'POST') {
+        sendError(res, 405, 'Method not allowed');
+        return;
+      }
+      sendJson(res, 200, { ok: true });
+      setImmediate(() => {
+        void stop();
+      });
+      return;
+    }
+
+    sendError(res, 404, 'Not found');
+  };
+
+  const handleUpgrade = (req: http.IncomingMessage, socket: Duplex, head: Buffer): void => {
+    if (!hasValidHost(req)) {
+      socket.destroy();
+      return;
+    }
+
+    const pathname = extractRawPathname(req.url);
+    if (req.method !== 'GET' || pathname !== '/ws') {
+      writeRawUpgradeError(socket, 404, 'Not Found');
+      return;
+    }
+
+    if (!hasValidBrowserMutationHeaders(req)) {
+      writeRawUpgradeError(socket, 403, 'Forbidden');
+      return;
+    }
+
+    if (!authStore.verifySessionCookie(req.headers.cookie)) {
+      writeRawUpgradeError(socket, 401, 'Unauthorized');
+      return;
+    }
+
+    if (stopping) {
+      writeRawUpgradeError(socket, 503, 'Service Unavailable');
+      return;
+    }
+
+    let ws: WebSocketConnection;
+    try {
+      ws = acceptWebSocketUpgrade(req, socket, head, { maxPayloadBytes: DEFAULT_MAX_LINE_BYTES });
+    } catch (err) {
+      if (err instanceof WebSocketHandshakeError) {
+        writeRawUpgradeError(socket, err.status, 'Bad Request');
+        return;
+      }
+      socket.destroy();
+      return;
+    }
+
+    let wsClosed = false;
+    let daemonClient: DaemonClient | undefined;
+    let unsubEvent: (() => void) | undefined;
+    let unsubClose: (() => void) | undefined;
+    const pendingMessages: string[] = [];
+    const oauthSessionSecrets = new Map<string, string[]>();
+
+    const tracked: TrackedWsClient = {
+      ws,
+      visible: false,
+      close(code: number, reason: string): void {
+        ws.close(code, reason);
+      },
+    };
+    wsClients.add(tracked);
+
+    const sendWsJson = (payload: unknown, extraSecrets: readonly string[] = []): void => {
+      if (wsClosed || !ws.isOpen) {
+        return;
+      }
+      ws.send(authStore.redact(JSON.stringify(payload), extraSecrets));
+    };
+
+    const recordOAuthSecret = (sessionId: string, code: string): void => {
+      while (oauthSessionSecrets.size >= MAX_OAUTH_SECRET_SESSIONS && !oauthSessionSecrets.has(sessionId)) {
+        const oldest = oauthSessionSecrets.keys().next().value;
+        if (oldest === undefined) {
+          break;
+        }
+        oauthSessionSecrets.delete(oldest);
+      }
+      const existing = oauthSessionSecrets.get(sessionId);
+      if (existing) {
+        existing.push(code);
+      } else {
+        oauthSessionSecrets.set(sessionId, [code]);
+      }
+    };
+
+    const cleanupConnection = (): void => {
+      if (wsClosed) {
+        return;
+      }
+      wsClosed = true;
+      tracked.visible = false;
+      wsClients.delete(tracked);
+      updateVisibleClientCount();
+      pendingMessages.length = 0;
+      oauthSessionSecrets.clear();
+      unsubEvent?.();
+      unsubEvent = undefined;
+      unsubClose?.();
+      unsubClose = undefined;
+      const clientToClose = daemonClient;
+      daemonClient = undefined;
+      clientToClose?.close();
+    };
+
+    const dispatchWsText = (text: string): void => {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        sendWsJson({
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: JSON_RPC_PARSE_ERROR, message: 'Parse error' },
+        });
+        return;
+      }
+
+      if (!isPlainObject(parsed) || parsed.jsonrpc !== '2.0' || typeof parsed.method !== 'string') {
+        const id =
+          isPlainObject(parsed) && (typeof parsed.id === 'string' || typeof parsed.id === 'number')
+            ? parsed.id
+            : null;
+        sendWsJson({
+          jsonrpc: '2.0',
+          id,
+          error: { code: JSON_RPC_INVALID_REQUEST, message: 'Invalid Request' },
+        });
+        return;
+      }
+
+      if (parsed.method === 'bridge.visibility') {
+        if (isPlainObject(parsed.params) && typeof parsed.params.visible === 'boolean') {
+          tracked.visible = parsed.params.visible;
+          updateVisibleClientCount();
+        }
+        if (typeof parsed.id === 'string' || typeof parsed.id === 'number') {
+          sendWsJson({ jsonrpc: '2.0', id: parsed.id, result: { ok: true } });
+        }
+        return;
+      }
+
+      if (!('id' in parsed) || (typeof parsed.id !== 'string' && typeof parsed.id !== 'number')) {
+        sendWsJson({
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: JSON_RPC_INVALID_REQUEST, message: 'Invalid Request' },
+        });
+        return;
+      }
+
+      const id = parsed.id;
+      if (!Object.hasOwn(ALLOWED_RPC_METHOD_MAP, parsed.method)) {
+        sendWsJson({
+          jsonrpc: '2.0',
+          id,
+          error: { code: JSON_RPC_METHOD_NOT_FOUND, message: 'Method not found' },
+        });
+        return;
+      }
+
+      if (!daemonClient) {
+        if (pendingMessages.length >= MAX_PENDING_WS_MESSAGES) {
+          sendWsJson({
+            jsonrpc: '2.0',
+            id,
+            error: { code: JSON_RPC_SERVER_ERROR, message: 'Too many pending messages' },
+          });
+          return;
+        }
+        pendingMessages.push(text);
+        return;
+      }
+
+      const rpcMethod = parsed.method as TildeRpcMethod;
+      const params = parsed.params as TildeRpcMethods[typeof rpcMethod]['params'];
+      const extraSecrets = collectSensitiveRpcInputs(rpcMethod, params);
+      if (
+        rpcMethod === 'auth.submitOAuthCode' &&
+        isPlainObject(parsed.params) &&
+        typeof parsed.params.sessionId === 'string' &&
+        parsed.params.sessionId.length > 0 &&
+        typeof parsed.params.code === 'string' &&
+        parsed.params.code.length > 0
+      ) {
+        recordOAuthSecret(parsed.params.sessionId, parsed.params.code);
+      }
+
+      void daemonClient.call(rpcMethod, params).then(
+        (result) => {
+          sendWsJson({
+            jsonrpc: '2.0',
+            id,
+            result: result === undefined ? null : result,
+          });
+        },
+        (err: unknown) => {
+          if (err instanceof DaemonRpcError) {
+            const errorObj: { code: number; message: string; data?: { code: string } } = {
+              code: err.rpcCode,
+              message: authStore.redact(err.message, extraSecrets),
+            };
+            if (err.code !== undefined) {
+              errorObj.data = { code: authStore.redact(err.code, extraSecrets) };
+            }
+            sendWsJson({ jsonrpc: '2.0', id, error: errorObj }, extraSecrets);
+            return;
+          }
+          const rawMessage = err instanceof Error ? err.message : String(err);
+          sendWsJson(
+            {
+              jsonrpc: '2.0',
+              id,
+              error: {
+                code: JSON_RPC_SERVER_ERROR,
+                message: authStore.redact(rawMessage, extraSecrets),
+              },
+            },
+            extraSecrets,
+          );
+        },
+      );
+    };
+
+    ws.onClose(() => {
+      cleanupConnection();
+    });
+
+    ws.onMessage((text) => {
+      dispatchWsText(text);
+    });
+
+    void connectDaemonFn(options.paths.socketPath).then(
+      (client) => {
+        if (wsClosed || stopping) {
+          client.close();
+          return;
+        }
+        daemonClient = client;
+
+        unsubEvent = client.onEvent((event) => {
+          notifier.handleEvent(event);
+          let extraSecrets: string[] = [];
+          if (event.type === 'oauth_completed') {
+            oauthSessionSecrets.delete(event.sessionId);
+          } else if (event.type === 'oauth_failed') {
+            extraSecrets = oauthSessionSecrets.get(event.sessionId) ?? [];
+            oauthSessionSecrets.delete(event.sessionId);
+          }
+          sendWsJson({ jsonrpc: '2.0', method: 'event', params: event }, extraSecrets);
+        });
+
+        unsubClose = client.onClose(() => {
+          if (wsClosed) {
+            return;
+          }
+          const code = stopping ? 1001 : 1011;
+          const reason = stopping ? 'Server shutting down' : 'Daemon connection closed';
+          ws.close(code, reason);
+          cleanupConnection();
+        });
+
+        const queued = pendingMessages.splice(0);
+        for (const msg of queued) {
+          if (wsClosed) {
+            break;
+          }
+          dispatchWsText(msg);
+        }
+      },
+      (err: unknown) => {
+        if (wsClosed) {
+          return;
+        }
+        const message = authStore.redact(err instanceof Error ? err.message : String(err));
+        ws.close(1011, message || 'Daemon unavailable');
+        cleanupConnection();
+      },
+    );
+  };
+
+  const httpServer = http.createServer((req, res) => {
+    void handleHttpRequest(req, res).catch((err: unknown) => {
+      const message = authStore.redact(err instanceof Error ? err.message : String(err));
+      if (!res.headersSent) {
+        sendError(res, 500, message || 'Internal server error');
+      } else {
+        res.destroy();
+      }
+    });
+  });
+
+  httpServer.on('upgrade', handleUpgrade);
+
+  const start = (): Promise<void> => {
+    if (listening) {
+      return Promise.resolve();
+    }
+    if (startPromise) {
+      return startPromise;
+    }
+
+    const run = (async () => {
+      if (stopPromise) {
+        await stopPromise.catch(() => undefined);
+      }
+      stopping = false;
+
+      await new Promise<void>((resolve, reject) => {
+        const onError = (err: Error): void => {
+          httpServer.off('listening', onListening);
+          reject(err);
+        };
+        const onListening = (): void => {
+          httpServer.off('error', onError);
+          const addr = httpServer.address();
+          if (!addr || typeof addr === 'string') {
+            reject(new Error('Expected TCP loopback address after listen'));
+            return;
+          }
+          boundPort = addr.port;
+          listening = true;
+          resolve();
+        };
+        httpServer.once('error', onError);
+        httpServer.once('listening', onListening);
+        httpServer.listen(requestedPort, LOOPBACK_HOST);
+      });
+
+      if (shouldWriteState) {
+        try {
+          await writeWebState(options.paths, {
+            pid: process.pid,
+            port: boundPort,
+            adminSecret: authStore.adminSecret,
+            startedAt: new Date().toISOString(),
+            version,
+          });
+          wroteState = true;
+        } catch (err) {
+          listening = false;
+          await new Promise<void>((resolve) => {
+            httpServer.close(() => resolve());
+          });
+          throw err;
+        }
+      }
+    })();
+
+    startPromise = run.finally(() => {
+      startPromise = undefined;
+    });
+    return startPromise;
+  };
+
+  const stop = (): Promise<void> => {
+    if (stopPromise) {
+      return stopPromise;
+    }
+
+    const run = (async () => {
+      if (startPromise) {
+        await startPromise.catch(() => undefined);
+      }
+
+      stopping = true;
+      listening = false;
+      notifier.close();
+
+      for (const client of [...wsClients]) {
+        client.close(1001, 'Server shutting down');
+      }
+      wsClients.clear();
+
+      if (httpServer.listening) {
+        httpServer.closeAllConnections?.();
+        await new Promise<void>((resolve) => {
+          httpServer.close(() => resolve());
+        });
+      }
+
+      if (wroteState) {
+        wroteState = false;
+        await removeWebState(options.paths, process.pid).catch(() => undefined);
+      }
+    })();
+
+    stopPromise = run.finally(() => {
+      stopPromise = undefined;
+    });
+    return stopPromise;
+  };
+
+  return {
+    get port(): number {
+      return boundPort;
+    },
+    host: LOOPBACK_HOST,
+    get url(): string {
+      return `http://${LOOPBACK_HOST}:${boundPort}`;
+    },
+    get adminSecret(): string {
+      return authStore.adminSecret;
+    },
+    mintBootstrapUrl(): string {
+      const { code } = authStore.mintBootstrapCode(options.bootstrapTtlMs);
+      return `http://${LOOPBACK_HOST}:${boundPort}/#code=${code}`;
+    },
+    start,
+    stop,
+  };
+}

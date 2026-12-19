@@ -11,7 +11,7 @@
     "apps/*"
   ],
   "scripts": {
-    "build": "tsc -b && chmod +x apps/daemon/dist/main.js apps/cli/dist/main.js",
+    "build": "tsc -b && chmod +x apps/daemon/dist/main.js apps/cli/dist/main.js apps/web/dist/server/main.js",
     "build:core": "npm run build",
     "typecheck": "tsc -b --emitDeclarationOnly",
     "test": "npm run build && node scripts/run-tests.mjs",
