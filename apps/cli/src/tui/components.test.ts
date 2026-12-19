@@ -432,6 +432,45 @@ describe('PlanCheckView', () => {
     assert.equal(deferred, 1);
     assert.deepEqual(decisions, ['proceed', 'skip']);
   });
+
+  it('renders pkexec awaiting_elevation without claiming another terminal sudo or allowing [r] retry', () => {
+    const theme = createTuiTheme('dark', 'none');
+    const decisions: string[] = [];
+    let retried = 0;
+    let deferred = 0;
+
+    const view = new PlanCheckView(
+      makePlan({ status: 'awaiting_elevation', elevationMode: 'pkexec' }),
+      theme,
+    );
+    view.onRetry = () => {
+      retried += 1;
+    };
+    view.onDecision = (d) => decisions.push(d);
+    view.onDefer = () => {
+      deferred += 1;
+    };
+
+    const rendered = stripLines(view.render(100));
+    assert.ok(rendered.includes('Waiting for desktop authentication (pkexec)'));
+    assert.equal(rendered.includes('Waiting for sudo in another terminal'), false);
+    assert.equal(rendered.includes('[r] Run sudo here'), false);
+    assert.ok(rendered.includes('[i] Inspect'));
+    assert.ok(rendered.includes('[esc] Later'));
+
+    view.handleInput('r');
+    view.handleInput('p');
+    view.handleInput('s');
+    assert.equal(retried, 0);
+    assert.deepEqual(decisions, []);
+
+    assert.equal(stripLines(view.render(200)).includes('pacman -Syu'), false);
+    view.handleInput('i');
+    assert.ok(stripLines(view.render(200)).includes('$ pacman -Syu'));
+
+    view.handleInput('\x1b');
+    assert.equal(deferred, 1);
+  });
 });
 
 describe('TaskBar', () => {

@@ -90,6 +90,15 @@ export class PlanCheckView implements Component {
       } else if (matchesKey(data, Key.escape)) {
         this.onDefer?.();
       }
+      return;
+    }
+
+    if (this.isPkexecElevation()) {
+      if (matchesKey(data, 'i')) {
+        this.inspecting = !this.inspecting;
+      } else if (matchesKey(data, Key.escape)) {
+        this.onDefer?.();
+      }
     }
   }
 
@@ -171,7 +180,7 @@ export class PlanCheckView implements Component {
   private isOwnerAuthNotice(): boolean {
     return (
       this.plan.status === 'awaiting_elevation' &&
-      this.plan.elevationMode !== 'none' &&
+      this.plan.elevationMode === 'tty_sudo' &&
       this.elevationOwner &&
       this.hasNotice()
     );
@@ -180,9 +189,13 @@ export class PlanCheckView implements Component {
   private isOtherTerminalSudo(): boolean {
     return (
       this.plan.status === 'awaiting_elevation' &&
-      this.plan.elevationMode !== 'none' &&
+      this.plan.elevationMode === 'tty_sudo' &&
       !this.elevationOwner
     );
+  }
+
+  private isPkexecElevation(): boolean {
+    return this.plan.status === 'awaiting_elevation' && this.plan.elevationMode === 'pkexec';
   }
 
   private buildFooterLines(): Array<{ text: string; style: (s: string) => string }> {
@@ -199,6 +212,12 @@ export class PlanCheckView implements Component {
       case 'running':
         return [{ text: 'Running…', style: this.theme.fg.muted }];
       case 'awaiting_elevation':
+        if (this.plan.elevationMode === 'pkexec') {
+          return [
+            { text: 'Waiting for desktop authentication (pkexec)…', style: this.theme.fg.muted },
+            { text: '[i] Inspect   [esc] Later', style: this.theme.fg.muted },
+          ];
+        }
         if (this.elevationOwner) {
           if (this.hasNotice()) {
             return [

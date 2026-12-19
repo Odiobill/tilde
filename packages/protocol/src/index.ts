@@ -1,4 +1,10 @@
 export {
+  DaemonRpcError,
+  DaemonUnavailableError,
+  connectDaemon,
+  type DaemonClient,
+} from './client.js';
+export {
   DEFAULT_MAX_LINE_BYTES,
   FrameTooLargeError,
   createFrameDecoder,

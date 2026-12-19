@@ -44,6 +44,7 @@ describe('resolveRuntimePaths', () => {
       defaultPiAuthPath: '/home/tester/.pi/agent/auth.json',
       socketDir: '/run/user/1234/tilde',
       socketPath: '/run/user/1234/tilde/agentd.sock',
+      webStatePath: '/run/user/1234/tilde/web.json',
     });
   });
 
@@ -55,6 +56,18 @@ describe('resolveRuntimePaths', () => {
     assert.equal(paths.defaultPiAuthPath, '/home/tester/.pi/agent/auth.json');
     assert.equal(paths.socketDir, '/tmp/tilde-4321');
     assert.equal(paths.socketPath, '/tmp/tilde-4321/agentd.sock');
+    assert.equal(paths.webStatePath, '/tmp/tilde-4321/web.json');
+  });
+
+  it('resolves webStatePath under XDG_RUNTIME_DIR and falls back to /tmp/tilde-<uid>', () => {
+    assert.equal(
+      resolveRuntimePaths({ HOME: '/home/u', XDG_RUNTIME_DIR: '/run/user/1000' }, 1000).webStatePath,
+      '/run/user/1000/tilde/web.json',
+    );
+    assert.equal(
+      resolveRuntimePaths({ HOME: '/home/u' }, 1000).webStatePath,
+      '/tmp/tilde-1000/web.json',
+    );
   });
 
   it('falls back to /tmp/tilde-<uid> when XDG_RUNTIME_DIR is relative or empty', () => {

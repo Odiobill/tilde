@@ -13,6 +13,7 @@ export interface RuntimePaths {
   defaultPiAuthPath: string;
   socketDir: string;
   socketPath: string;
+  webStatePath: string;
 }
 
 export class UnsafePrivateDirError extends Error {
@@ -68,6 +69,7 @@ export function resolveRuntimePaths(
     defaultPiAuthPath: path.join(homeDir, '.pi', 'agent', 'auth.json'),
     socketDir,
     socketPath: path.join(socketDir, 'agentd.sock'),
+    webStatePath: path.join(socketDir, 'web.json'),
   };
 }
 
