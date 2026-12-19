@@ -112,7 +112,19 @@ test('--print-desktop quotes paths containing spaces and escapes field codes', (
 
   const backslash = runInstall(['--print-desktop', '--prefix', '/opt/a\\b']);
   assert.equal(backslash.status, 0, backslash.stderr);
-  assert.match(backslash.stdout, /^Exec="\/opt\/a\\\\b\/bin\/tilde" web --app$/m);
+  assert.match(backslash.stdout, /^Exec="\/opt\/a\\\\\\\\b\/bin\/tilde" web --app$/m);
+
+  const dollar = runInstall(['--print-desktop', '--prefix', '/opt/$home']);
+  assert.equal(dollar.status, 0, dollar.stderr);
+  assert.match(dollar.stdout, /^Exec="\/opt\/\\\\\$home\/bin\/tilde" web --app$/m);
+
+  const quote = runInstall(['--print-desktop', '--prefix', '/opt/a"b']);
+  assert.equal(quote.status, 0, quote.stderr);
+  assert.match(quote.stdout, /^Exec="\/opt\/a\\\\"b\/bin\/tilde" web --app$/m);
+
+  const backtick = runInstall(['--print-desktop', '--prefix', '/opt/a`b']);
+  assert.equal(backtick.status, 0, backtick.stderr);
+  assert.match(backtick.stdout, /^Exec="\/opt\/a\\\\`b\/bin\/tilde" web --app$/m);
 });
 
 test('--desktop installs pure-TS web workspace, tilde.desktop, tilde.svg, and prints shortcut hint', async () => {

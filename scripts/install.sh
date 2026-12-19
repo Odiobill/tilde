@@ -122,7 +122,9 @@ desktop_exec_arg() {
   done
   case "$escaped" in
     *' '*|*'	'*|*'"'*|*"'"*|*"\\"*|*'$'*|*'`'*|*'<'*|*'>'*|*'~'*|*'|'*|*'&'*|*';'*|*'*'*|*'?'*|*'#'*|*'('*|*')'*)
-      printf '"%s"' "$(dquote "$escaped")"
+      # Freedesktop applies string unescaping before Exec double-quote unescaping,
+      # so double backslashes once more after dquote().
+      printf '"%s"' "$(dquote "$escaped" | sed 's/\\/\\\\/g')"
       ;;
     *)
       printf '%s' "$escaped"
