@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Tilde">
+  <title>Tilde</title>
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="#191715" stroke="#2d2824" stroke-width="2" />
+  <path
+    fill="#df8c66"
+    d="M22 76 C28 55, 36 42, 49 42 C60 42, 69 57, 79 71 C85 78, 93 74, 102 52 C104 49, 107 50, 106 52 C100 73, 92 86, 79 86 C68 86, 59 71, 49 57 C43 50, 35 54, 26 76 C24 79, 21 78, 22 76 Z"
+  />
+</svg>

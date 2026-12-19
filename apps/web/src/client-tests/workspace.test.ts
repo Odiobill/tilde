@@ -1,0 +1,562 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import type {
+  ActivityItem,
+  ConversationMessage,
+  ConversationSummary,
+  MachineProfile,
+  PlanCheckPayload,
+  ProviderAuthStatus,
+  TaskSummary,
+} from '@tilde/protocol';
+import { createAppStore, type WebAppState } from '../client/state.js';
+import { renderConversationView } from '../client/views/conversation.js';
+import { renderPlanCard, resolveWebElevationMode } from '../client/views/plan-card.js';
+import { renderRail } from '../client/views/rail.js';
+import { createFakeDocument, FakeElement, FakeEvent } from './fake-dom.js';
+
+function makeProfile(sessionType: 'wayland' | 'x11' | 'headless', desktop = 'hyprland'): MachineProfile {
+  return {
+    hostname: 'workstation',
+    distro: { id: 'arch', name: 'Arch Linux', version: 'rolling', prettyName: 'Arch Linux' },
+    kernel: '6.12.0',
+    arch: 'x86_64',
+    initSystem: 'systemd',
+    packageManagers: ['pacman'],
+    session: { sessionType, desktop },
+    shell: '/bin/bash',
+    cpuModel: 'AMD Ryzen',
+    memoryGb: 32,
+    collectedAt: '2026-12-19T07:00:00.000Z',
+  };
+}
+
+function makePlan(overrides: Partial<PlanCheckPayload> = {}): PlanCheckPayload {
+  return {
+    planId: 'plan-1',
+    conversationId: 'conv-1',
+    summary: 'Update sshd config and restart service',
+    requiresRoot: true,
+    steps: [
+      { kind: 'shell', command: 'systemctl restart sshd', cwd: '/etc/ssh' },
+      { kind: 'write_file', path: '/etc/ssh/sshd_config.d/10-tilde.conf', content: 'PermitRootLogin no\n' },
+      {
+        kind: 'edit_file',
+        path: '/etc/ssh/sshd_config',
+        oldText: 'PasswordAuthentication yes\nPort 22',
+        newText: 'PasswordAuthentication no\nPort 22',
+      },
+    ],
+    status: 'pending',
+    createdAt: '2026-12-19T07:00:00.000Z',
+    updatedAt: '2026-12-19T07:00:00.000Z',
+    ...overrides,
+  };
+}
+
+function makeState(overrides: Partial<WebAppState> = {}): WebAppState {
+  const store = createAppStore(overrides);
+  return store.getState();
+}
+
+function click(el: FakeElement): void {
+  el.dispatchEvent(new FakeEvent('click', { bubbles: true, cancelable: true }));
+}
+
+function findButtonByText(root: FakeElement, pattern: RegExp): FakeElement | undefined {
+  return root.querySelectorAll('button').find((btn) => pattern.test(btn.textContent.trim()));
+}
+
+class FakeKeyboardEvent extends FakeEvent {
+  readonly key: string;
+  readonly shiftKey: boolean;
+  readonly isComposing: boolean;
+
+  constructor(key: string, init?: { shiftKey?: boolean; isComposing?: boolean }) {
+    super('keydown', { bubbles: true, cancelable: true });
+    this.key = key;
+    this.shiftKey = init?.shiftKey ?? false;
+    this.isComposing = init?.isComposing ?? false;
+  }
+}
+
+describe('resolveWebElevationMode', () => {
+  it('returns pkexec on wayland/x11, none on headless, and undefined for non-root plans', () => {
+    const rootPlan = makePlan({ requiresRoot: true });
+    const userPlan = makePlan({ requiresRoot: false });
+
+    assert.equal(resolveWebElevationMode(userPlan, makeProfile('wayland')), undefined);
+    assert.equal(resolveWebElevationMode(userPlan, makeProfile('x11', 'i3')), undefined);
+    assert.equal(resolveWebElevationMode(userPlan, makeProfile('headless', '')), undefined);
+    assert.equal(resolveWebElevationMode(userPlan, undefined), undefined);
+
+    assert.equal(resolveWebElevationMode(rootPlan, makeProfile('wayland')), 'pkexec');
+    assert.equal(resolveWebElevationMode(rootPlan, makeProfile('x11', 'xfce')), 'pkexec');
+    assert.equal(resolveWebElevationMode(rootPlan, makeProfile('headless', '')), 'none');
+    assert.equal(resolveWebElevationMode(rootPlan, undefined), 'pkexec');
+  });
+});
+
+describe('renderPlanCard', () => {
+  it('dispatches Proceed/Skip/Inspect on pending plans and renders edit_file unified diff when inspected', () => {
+    const doc = createFakeDocument();
+    const events: string[] = [];
+    const plan = makePlan({
+      warning: 'Restarting sshd may briefly interrupt connections.',
+      steps: [
+        { kind: 'shell', command: 'echo "<script>safe()</script>"', cwd: '/tmp' },
+        { kind: 'write_file', path: '/tmp/test.conf', content: 'key=value\n' },
+        {
+          kind: 'edit_file',
+          path: '/etc/demo.conf',
+          oldText: 'enabled=false\nmode=old',
+          newText: 'enabled=true\nmode=old',
+        },
+      ],
+    });
+
+    const card = renderPlanCard(doc.asDocument(), plan, {
+      profile: makeProfile('wayland'),
+      expanded: true,
+      onToggleInspect: () => events.push('inspect'),
+      onProceed: () => events.push('proceed'),
+      onSkip: () => events.push('skip'),
+      onCopyAttach: (cmd) => events.push(`copy:${cmd}`),
+    }) as unknown as FakeElement;
+
+    assert.match(card.textContent, /Update sshd config and restart service/);
+    assert.match(card.textContent, /Restarting sshd may briefly interrupt connections\./);
+    assert.match(card.textContent, /requires root/i);
+    assert.equal(card.querySelectorAll('script').length, 0);
+
+    // Inspect content includes shell command, write_file content, and edit_file unified diff
+    assert.match(card.textContent, /echo "<script>safe\(\)<\/script>"/);
+    assert.match(card.textContent, /\/tmp\/test\.conf/);
+    assert.match(card.textContent, /key=value/);
+    const diff = card.querySelector('.diff-block');
+    assert.ok(diff, 'expected unified diff block when expanded');
+    assert.equal(diff.querySelectorAll('.diff-remove').length, 1);
+    assert.equal(diff.querySelectorAll('.diff-add').length, 1);
+    assert.match(diff.textContent, /-enabled=false/);
+    assert.match(diff.textContent, /\+enabled=true/);
+
+    const proceedBtn = findButtonByText(card, /^Proceed$/);
+    const skipBtn = findButtonByText(card, /^Skip$/);
+    const inspectBtn = findButtonByText(card, /Inspect|Hide details/);
+    assert.ok(proceedBtn, 'expected Proceed button');
+    assert.ok(skipBtn, 'expected Skip button');
+    assert.ok(inspectBtn, 'expected Inspect/Hide details button');
+
+    click(proceedBtn);
+    click(inspectBtn);
+    click(skipBtn);
+    assert.deepEqual(events, ['proceed', 'inspect', 'skip']);
+  });
+
+  it('for awaiting_elevation with tty_sudo renders terminal sudo notice + tilde attach <id> copy action and no Proceed button', () => {
+    const doc = createFakeDocument();
+    const copied: string[] = [];
+    const plan = makePlan({
+      conversationId: 'conv-sudo-42',
+      status: 'awaiting_elevation',
+      elevationMode: 'tty_sudo',
+    });
+
+    const card = renderPlanCard(doc.asDocument(), plan, {
+      profile: makeProfile('wayland'),
+      expanded: false,
+      onToggleInspect: () => {},
+      onProceed: () => {
+        throw new Error('Proceed should not be rendered or invoked for tty_sudo');
+      },
+      onSkip: () => {},
+      onCopyAttach: (cmd) => copied.push(cmd),
+    }) as unknown as FakeElement;
+
+    assert.match(card.textContent, /Waiting for sudo in a terminal/);
+    assert.match(card.textContent, /tilde attach conv-sudo-42/);
+    assert.equal(findButtonByText(card, /^Proceed$/), undefined, 'must not render competing Proceed button');
+    assert.equal(card.querySelector('[data-action="proceed"]'), null);
+
+    const copyBtn = card.querySelector('[data-action="copy-attach"]');
+    assert.ok(copyBtn, 'expected copy attach button');
+    click(copyBtn);
+    assert.deepEqual(copied, ['tilde attach conv-sudo-42']);
+  });
+
+  it('for awaiting_elevation with pkexec renders desktop authentication status', () => {
+    const doc = createFakeDocument();
+    const toggled: number[] = [];
+    const plan = makePlan({
+      status: 'awaiting_elevation',
+      elevationMode: 'pkexec',
+    });
+
+    const card = renderPlanCard(doc.asDocument(), plan, {
+      profile: makeProfile('wayland'),
+      expanded: false,
+      onToggleInspect: () => toggled.push(1),
+      onProceed: () => {},
+      onSkip: () => {},
+      onCopyAttach: () => {},
+    }) as unknown as FakeElement;
+
+    assert.match(card.textContent, /Waiting for desktop authentication \(pkexec\)/);
+    assert.equal(findButtonByText(card, /^Proceed$/), undefined);
+    const inspectBtn = findButtonByText(card, /^Inspect$/);
+    assert.ok(inspectBtn);
+    click(inspectBtn);
+    assert.equal(toggled.length, 1);
+  });
+
+  it('for awaiting_elevation with none renders paused status, copy attach, Skip, and Proceed only on graphical session', () => {
+    const doc = createFakeDocument();
+    const events: string[] = [];
+    const plan = makePlan({
+      conversationId: 'conv-none-7',
+      status: 'awaiting_elevation',
+      elevationMode: 'none',
+    });
+
+    const graphicalCard = renderPlanCard(doc.asDocument(), plan, {
+      profile: makeProfile('x11', 'gnome'),
+      expanded: false,
+      onToggleInspect: () => {},
+      onProceed: () => events.push('proceed'),
+      onSkip: () => events.push('skip'),
+      onCopyAttach: (cmd) => events.push(`copy:${cmd}`),
+    }) as unknown as FakeElement;
+
+    assert.match(graphicalCard.textContent, /Paused awaiting elevation/);
+    assert.match(graphicalCard.textContent, /tilde attach conv-none-7/);
+    const copyBtn = graphicalCard.querySelector('[data-action="copy-attach"]');
+    const proceedBtn = findButtonByText(graphicalCard, /^Proceed$/);
+    const skipBtn = findButtonByText(graphicalCard, /^Skip$/);
+    assert.ok(copyBtn);
+    assert.ok(proceedBtn);
+    assert.ok(skipBtn);
+    click(copyBtn);
+    click(proceedBtn);
+    click(skipBtn);
+    assert.deepEqual(events, ['copy:tilde attach conv-none-7', 'proceed', 'skip']);
+
+    const headlessCard = renderPlanCard(doc.asDocument(), plan, {
+      profile: makeProfile('headless', ''),
+      expanded: false,
+      onToggleInspect: () => {},
+      onProceed: () => {},
+      onSkip: () => {},
+      onCopyAttach: () => {},
+    }) as unknown as FakeElement;
+    assert.equal(findButtonByText(headlessCard, /^Proceed$/), undefined);
+    assert.ok(headlessCard.querySelector('[data-action="copy-attach"]'));
+    assert.ok(findButtonByText(headlessCard, /^Skip$/));
+  });
+
+  it('renders calm terminal status and output tail disclosure for completed/failed/skipped/interrupted plans', () => {
+    const doc = createFakeDocument();
+    const cases: Array<{ status: PlanCheckPayload['status']; expected: RegExp; exitCode?: number; outputTail?: string }> = [
+      { status: 'completed', expected: /Completed/, exitCode: 0, outputTail: 'done ok' },
+      { status: 'failed', expected: /Failed/, exitCode: 2, outputTail: 'permission denied' },
+      { status: 'skipped', expected: /Skipped/ },
+      { status: 'interrupted', expected: /Interrupted/, outputTail: 'signal SIGTERM' },
+    ];
+
+    for (const c of cases) {
+      const card = renderPlanCard(doc.asDocument(), makePlan({
+        status: c.status,
+        exitCode: c.exitCode,
+        outputTail: c.outputTail,
+      }), {
+        expanded: false,
+        onToggleInspect: () => {},
+        onProceed: () => {},
+        onSkip: () => {},
+        onCopyAttach: () => {},
+      }) as unknown as FakeElement;
+
+      assert.match(card.textContent, c.expected);
+      assert.equal(findButtonByText(card, /^Proceed$/), undefined);
+      assert.equal(findButtonByText(card, /^Skip$/), undefined);
+      if (c.outputTail) {
+        const disclosure = card.querySelector('.plan-output-disclosure');
+        assert.ok(disclosure, `expected output tail disclosure for ${c.status}`);
+        assert.match(disclosure.textContent, new RegExp(c.outputTail));
+      } else {
+        assert.equal(card.querySelector('.plan-output-disclosure'), null);
+      }
+    }
+  });
+});
+
+describe('renderRail', () => {
+  it('groups running and awaiting_plan tasks above idle recent conversations and selects on click', () => {
+    const doc = createFakeDocument();
+    const selected: string[] = [];
+    let newCount = 0;
+    let closeCount = 0;
+
+    const conversations: ConversationSummary[] = [
+      {
+        id: 'conv-idle-new',
+        title: 'Check disk usage',
+        status: 'idle',
+        createdAt: '2026-12-19T07:20:00.000Z',
+        updatedAt: '2026-12-19T07:25:00.000Z',
+      },
+      {
+        id: 'conv-running',
+        title: 'Upgrade kernel',
+        status: 'running',
+        createdAt: '2026-12-19T07:00:00.000Z',
+        updatedAt: '2026-12-19T07:10:00.000Z',
+      },
+      {
+        id: 'conv-plan',
+        title: 'Fix DNS resolver',
+        status: 'awaiting_plan',
+        createdAt: '2026-12-19T06:50:00.000Z',
+        updatedAt: '2026-12-19T07:05:00.000Z',
+      },
+    ];
+    const tasks: TaskSummary[] = [
+      {
+        conversationId: 'conv-running',
+        title: 'Upgrade kernel',
+        status: 'running',
+        updatedAt: '2026-12-19T07:10:00.000Z',
+      },
+      {
+        conversationId: 'conv-plan',
+        title: 'Fix DNS resolver',
+        status: 'awaiting_plan',
+        activePlanId: 'plan-dns',
+        updatedAt: '2026-12-19T07:05:00.000Z',
+      },
+    ];
+
+    const rail = renderRail(
+      doc.asDocument(),
+      makeState({
+        railOpen: true,
+        activeConversationId: 'conv-running',
+        conversations,
+        tasks,
+      }),
+      {
+        onSelectConversation: (id) => selected.push(id),
+        onNewConversation: () => {
+          newCount += 1;
+        },
+        onClose: () => {
+          closeCount += 1;
+        },
+      },
+    ) as unknown as FakeElement;
+
+    const sections = rail.querySelectorAll('section');
+    assert.equal(sections.length, 2);
+    assert.equal(sections[0]!.getAttribute('data-section'), 'tasks');
+    assert.equal(sections[1]!.getAttribute('data-section'), 'conversations');
+
+    const taskItems = sections[0]!.querySelectorAll('.rail-item');
+    assert.equal(taskItems.length, 2);
+    assert.equal(taskItems[0]!.getAttribute('data-conversation-id'), 'conv-running');
+    assert.ok(taskItems[0]!.querySelector('.status-dot--sage'));
+    assert.equal(taskItems[1]!.getAttribute('data-conversation-id'), 'conv-plan');
+    assert.ok(taskItems[1]!.querySelector('.status-dot--terracotta'));
+
+    const recentItems = sections[1]!.querySelectorAll('.rail-item');
+    assert.equal(recentItems.length, 1);
+    assert.equal(recentItems[0]!.getAttribute('data-conversation-id'), 'conv-idle-new');
+
+    click(taskItems[1]!);
+    click(recentItems[0]!);
+    assert.deepEqual(selected, ['conv-plan', 'conv-idle-new']);
+
+    const newBtn = findButtonByText(rail, /New conversation/);
+    assert.ok(newBtn);
+    click(newBtn);
+    assert.equal(newCount, 1);
+
+    const closeBtn = rail.querySelector('.rail-close');
+    assert.ok(closeBtn);
+    click(closeBtn);
+    assert.equal(closeCount, 1);
+  });
+});
+
+describe('renderConversationView', () => {
+  it('toggles quiet activity disclosures to show command output and exit code without innerHTML', () => {
+    const doc = createFakeDocument();
+    const sent: string[] = [];
+    const cancelled: number[] = [];
+    const modelChanges: Array<[string, string]> = [];
+    const planActions: string[] = [];
+
+    const activity: ActivityItem = {
+      id: 'act-1',
+      conversationId: 'conv-1',
+      kind: 'shell',
+      name: 'run_shell',
+      title: 'Check systemd status',
+      status: 'completed',
+      output: 'active (running)\n<img src=x onerror=alert(1)>',
+      startedAt: '2026-12-19T07:00:00.000Z',
+      completedAt: '2026-12-19T07:00:01.000Z',
+      exitCode: 0,
+    };
+
+    const messages: ConversationMessage[] = [
+      {
+        id: 'm-1',
+        conversationId: 'conv-1',
+        role: 'user',
+        content: 'Is sshd running?',
+        createdAt: '2026-12-19T07:00:00.000Z',
+      },
+      {
+        id: 'm-2',
+        conversationId: 'conv-1',
+        role: 'assistant',
+        content: 'Yes, **sshd** is active.',
+        createdAt: '2026-12-19T07:00:02.000Z',
+        activities: [activity],
+      },
+    ];
+
+    const providers: ProviderAuthStatus[] = [
+      {
+        providerId: 'anthropic',
+        name: 'Anthropic',
+        kind: 'builtin',
+        configured: true,
+        models: ['claude-sonnet-4-5', 'claude-opus-4-5'],
+        defaultModel: 'claude-sonnet-4-5',
+      },
+    ];
+
+    const plan = makePlan({ planId: 'plan-inline', status: 'pending' });
+
+    const view = renderConversationView(
+      doc.asDocument(),
+      makeState({
+        activeConversationId: 'conv-1',
+        conversations: [
+          {
+            id: 'conv-1',
+            title: 'SSH check',
+            status: 'running',
+            createdAt: '2026-12-19T07:00:00.000Z',
+            updatedAt: '2026-12-19T07:00:02.000Z',
+          },
+        ],
+        messages,
+        pendingPlans: [plan],
+        streamingText: 'Checking one more **detail**…',
+        providers,
+        selectedProviderId: 'anthropic',
+        selectedModelId: 'claude-sonnet-4-5',
+        profile: makeProfile('wayland'),
+      }),
+      {
+        expandedPlanIds: new Set<string>(),
+        onSendMessage: (text) => sent.push(text),
+        onCancelRun: () => cancelled.push(1),
+        onSelectModel: (p, m) => modelChanges.push([p, m]),
+        onPlanToggleInspect: (id) => planActions.push(`inspect:${id}`),
+        onPlanProceed: (id) => planActions.push(`proceed:${id}`),
+        onPlanSkip: (id) => planActions.push(`skip:${id}`),
+        onCopyAttach: (cmd) => planActions.push(`copy:${cmd}`),
+      },
+    ) as unknown as FakeElement;
+
+    // Activity disclosure starts collapsed and toggles open on click
+    const toggle = view.querySelector('.activity-toggle');
+    const body = view.querySelector('.activity-body');
+    assert.ok(toggle, 'expected activity toggle button');
+    assert.ok(body, 'expected activity body element');
+    assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+    assert.equal(body.hasAttribute('hidden'), true);
+
+    click(toggle);
+    assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+    assert.match(toggle.textContent, /exit 0/i);
+    assert.equal(body.hasAttribute('hidden'), false);
+    assert.match(body.textContent, /active \(running\)/);
+    assert.match(body.textContent, /exit code:\s*0/i);
+    assert.equal(body.querySelectorAll('img').length, 0);
+
+    // Inline plan card renders and forwards callbacks
+    const planCard = view.querySelector('.plan-card');
+    assert.ok(planCard, 'expected inline Plan Check card');
+    click(findButtonByText(planCard, /^Proceed$/)!);
+    assert.deepEqual(planActions, ['proceed:plan-inline']);
+
+    // Streaming assistant response renders safe markdown
+    const streaming = view.querySelector('.message--streaming');
+    assert.ok(streaming);
+    assert.equal(streaming.querySelector('strong')?.textContent, 'detail');
+
+    // Cancel button visible while running
+    const cancelBtn = view.querySelector('[data-action="cancel"]');
+    assert.ok(cancelBtn, 'expected Cancel button while running');
+    click(cancelBtn);
+    assert.equal(cancelled.length, 1);
+
+    // Model switcher dispatches selected provider + model
+    const modelSelect = view.querySelector('.composer-model-select');
+    assert.ok(modelSelect);
+    const options = modelSelect.querySelectorAll('option');
+    assert.equal(options.length, 2);
+    modelSelect.value = options[1]!.value;
+    modelSelect.dispatchEvent(new FakeEvent('change', { bubbles: true }));
+    assert.deepEqual(modelChanges, [['anthropic', 'claude-opus-4-5']]);
+
+    // Idle composer submits on Enter, preserves newline on Shift+Enter
+    const idleView = renderConversationView(
+      doc.asDocument(),
+      makeState({
+        activeConversationId: 'conv-1',
+        conversations: [
+          {
+            id: 'conv-1',
+            title: 'SSH check',
+            status: 'idle',
+            createdAt: '2026-12-19T07:00:00.000Z',
+            updatedAt: '2026-12-19T07:00:02.000Z',
+          },
+        ],
+        providers,
+        selectedProviderId: 'anthropic',
+        selectedModelId: 'claude-sonnet-4-5',
+      }),
+      {
+        expandedPlanIds: new Set<string>(),
+        onSendMessage: (text) => sent.push(text),
+        onCancelRun: () => {},
+        onSelectModel: () => {},
+        onPlanToggleInspect: () => {},
+        onPlanProceed: () => {},
+        onPlanSkip: () => {},
+        onCopyAttach: () => {},
+      },
+    ) as unknown as FakeElement;
+
+    const textarea = idleView.querySelector('.composer-input');
+    assert.ok(textarea);
+    textarea.value = 'line 1';
+
+    const shiftEnter = new FakeKeyboardEvent('Enter', { shiftKey: true });
+    textarea.dispatchEvent(shiftEnter);
+    assert.equal(shiftEnter.defaultPrevented, false);
+    assert.deepEqual(sent, []);
+
+    textarea.value = '  restart nginx  ';
+    const enter = new FakeKeyboardEvent('Enter', { shiftKey: false });
+    textarea.dispatchEvent(enter);
+    assert.equal(enter.defaultPrevented, true);
+    assert.deepEqual(sent, ['restart nginx']);
+    assert.equal(textarea.value, '');
+  });
+});
