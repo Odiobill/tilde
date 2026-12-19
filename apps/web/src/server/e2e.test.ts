@@ -1,0 +1,492 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, it } from 'node:test';
+import {
+  createFrameDecoder,
+  encodeFrame,
+  resolveRuntimePaths,
+  type ConversationSummary,
+  type MachineProfile,
+  type PlanCheckPayload,
+  type RuntimePaths,
+  type TildeConfig,
+  type TildeEvent,
+} from '@tilde/protocol';
+import { createWebBridgeServer, type WebBridgeServer } from './server.js';
+
+interface TestDaemonServer {
+  close(): Promise<void>;
+  emitEvent(event: TildeEvent): void;
+  getCalls(): Array<{ method: string; params: unknown }>;
+}
+
+async function startTestDaemonServer(paths: RuntimePaths): Promise<TestDaemonServer> {
+  await fs.mkdir(paths.socketDir, { recursive: true, mode: 0o700 });
+
+  const sockets = new Set<net.Socket>();
+  const subscribers = new Set<net.Socket>();
+  const calls: Array<{ method: string; params: unknown }> = [];
+
+  let memoryContent = '# Machine notes\n';
+  const config: TildeConfig = {
+    defaultProvider: 'anthropic',
+    defaultModel: 'claude-sonnet-4-5',
+  };
+  const profile: MachineProfile = {
+    hostname: 'e2e-host',
+    distro: { id: 'arch', name: 'Arch Linux', version: 'rolling', prettyName: 'Arch Linux' },
+    kernel: '6.12.0',
+    arch: 'x86_64',
+    initSystem: 'systemd',
+    systemdUserActive: true,
+    packageManagers: ['pacman'],
+    session: { sessionType: 'wayland', desktop: 'hyprland' },
+    shell: '/bin/bash',
+    cpuModel: 'AMD Ryzen',
+    cpuCores: 8,
+    memoryGb: 16,
+    collectedAt: '2026-12-19T07:00:00.000Z',
+  };
+  const conversations = new Map<string, ConversationSummary>();
+  const plans = new Map<string, PlanCheckPayload>();
+
+  const sendEventToSubscribers = (event: TildeEvent): void => {
+    const frame = encodeFrame({ jsonrpc: '2.0', method: 'event', params: event });
+    for (const sock of subscribers) {
+      if (!sock.destroyed && sock.writable) {
+        sock.write(frame);
+      }
+    }
+  };
+
+  const server = net.createServer((socket) => {
+    sockets.add(socket);
+    const decodeFrame = createFrameDecoder(
+      (raw) => {
+        if (typeof raw !== 'object' || raw === null) {
+          return;
+        }
+        const req = raw as { id?: string | number; method?: string; params?: unknown };
+        if (req.id === undefined || typeof req.method !== 'string') {
+          return;
+        }
+        calls.push({ method: req.method, params: req.params });
+
+        let result: unknown = { ok: true };
+        const p = (req.params ?? {}) as Record<string, unknown>;
+
+        switch (req.method) {
+          case 'health':
+            result = { ok: true, pid: process.pid, version: '0.2.0-alpha.1' };
+            break;
+          case 'config.get':
+            result = config;
+            break;
+          case 'profile.get':
+            result = profile;
+            break;
+          case 'memory.get':
+            result = { content: memoryContent };
+            break;
+          case 'memory.set':
+            memoryContent = typeof p.content === 'string' ? p.content : '';
+            result = { ok: true };
+            break;
+          case 'conversations.create': {
+            const id = `conv-${conversations.size + 1}`;
+            const now = new Date().toISOString();
+            const summary: ConversationSummary = {
+              id,
+              title: typeof p.title === 'string' ? p.title : 'E2E conversation',
+              status: 'idle',
+              providerId: config.defaultProvider,
+              modelId: config.defaultModel,
+              createdAt: now,
+              updatedAt: now,
+            };
+            conversations.set(id, summary);
+            result = summary;
+            break;
+          }
+          case 'conversations.list':
+            result = [...conversations.values()];
+            break;
+          case 'conversations.get': {
+            const convId = String(p.conversationId ?? '');
+            const summary = conversations.get(convId);
+            result = {
+              summary,
+              messages: [],
+              pendingPlans: [...plans.values()].filter((pl) => pl.conversationId === convId),
+            };
+            break;
+          }
+          case 'tasks.list':
+            result = [];
+            break;
+          case 'events.subscribe':
+            subscribers.add(socket);
+            result = { ok: true, subscribed: true };
+            break;
+          case 'plans.decide': {
+            const planId = String(p.planId ?? '');
+            const existing = plans.get(planId);
+            if (existing) {
+              const updated: PlanCheckPayload = {
+                ...existing,
+                decision: p.decision === 'skip' ? 'skip' : 'proceed',
+                elevationMode:
+                  p.elevationMode === 'pkexec' || p.elevationMode === 'tty_sudo' || p.elevationMode === 'none'
+                    ? p.elevationMode
+                    : undefined,
+                status: p.decision === 'skip' ? 'skipped' : 'awaiting_elevation',
+                updatedAt: new Date().toISOString(),
+              };
+              plans.set(planId, updated);
+              result = updated;
+              sendEventToSubscribers({
+                type: 'plan_updated',
+                conversationId: updated.conversationId,
+                plan: updated,
+                timestamp: updated.updatedAt,
+              });
+            } else {
+              socket.write(
+                encodeFrame({
+                  jsonrpc: '2.0',
+                  id: req.id,
+                  error: { code: -32004, message: 'Plan not found' },
+                }),
+              );
+              return;
+            }
+            break;
+          }
+          default:
+            socket.write(
+              encodeFrame({
+                jsonrpc: '2.0',
+                id: req.id,
+                error: { code: -32601, message: `Method not found: ${req.method}` },
+              }),
+            );
+            return;
+        }
+
+        socket.write(encodeFrame({ jsonrpc: '2.0', id: req.id, result }));
+      },
+      (err) => {
+        socket.write(
+          encodeFrame({
+            jsonrpc: '2.0',
+            id: null,
+            error: { code: -32700, message: err.message },
+          }),
+        );
+      },
+    );
+
+    socket.on('data', (chunk) => {
+      decodeFrame(chunk);
+    });
+    socket.on('close', () => {
+      sockets.delete(socket);
+      subscribers.delete(socket);
+    });
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(paths.socketPath, () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
+
+  return {
+    emitEvent(event: TildeEvent): void {
+      if (event.type === 'plan_pending') {
+        plans.set(event.plan.planId, event.plan);
+      }
+      sendEventToSubscribers(event);
+    },
+    getCalls: () => calls,
+    async close(): Promise<void> {
+      for (const sock of sockets) {
+        sock.destroy();
+      }
+      sockets.clear();
+      subscribers.clear();
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+    },
+  };
+}
+
+async function listJsFilesRecursive(dir: string): Promise<string[]> {
+  const entries = await fs.readdir(dir, { withFileTypes: true });
+  const files: string[] = [];
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...(await listJsFilesRecursive(full)));
+    } else if (entry.isFile() && entry.name.endsWith('.js')) {
+      files.push(full);
+    }
+  }
+  return files.sort();
+}
+
+describe('Web Bridge E2E', () => {
+  const cleanups: Array<() => Promise<void>> = [];
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop()!;
+      await fn();
+    }
+  });
+
+  async function setupStack(): Promise<{
+    bridge: WebBridgeServer;
+    daemon: TestDaemonServer;
+  }> {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'tilde-web-e2e-'));
+    const paths = resolveRuntimePaths({
+      XDG_RUNTIME_DIR: path.join(tempDir, 'run'),
+      XDG_CONFIG_HOME: path.join(tempDir, 'cfg'),
+      XDG_DATA_HOME: path.join(tempDir, 'data'),
+    });
+    const daemon = await startTestDaemonServer(paths);
+    const bridge = createWebBridgeServer({
+      paths,
+      port: 0,
+      writeState: false,
+      notifications: false,
+    });
+    await bridge.start();
+    cleanups.push(async () => {
+      await bridge.stop();
+      await daemon.close();
+      await fs.rm(tempDir, { recursive: true, force: true });
+    });
+    return { bridge, daemon };
+  }
+
+  it('serves index.html, styles.css, tilde.svg, and compiled /assets/main.js with strict CSP and no-referrer headers', async () => {
+    const { bridge } = await setupStack();
+    const expectedAssets: Array<{ path: string; contentType: RegExp; bodyMatch: RegExp }> = [
+      { path: '/', contentType: /text\/html/, bodyMatch: /id="app"/ },
+      { path: '/styles.css', contentType: /text\/css/, bodyMatch: /--color-canvas/ },
+      { path: '/tilde.svg', contentType: /image\/svg\+xml/, bodyMatch: /<svg/ },
+      { path: '/assets/main.js', contentType: /application\/javascript/, bodyMatch: /mountTildeWebApp/ },
+    ];
+
+    for (const asset of expectedAssets) {
+      const res = await fetch(`${bridge.url}${asset.path}`);
+      assert.equal(res.status, 200, `Expected 200 for ${asset.path}`);
+      assert.match(res.headers.get('content-type') ?? '', asset.contentType);
+      const csp = res.headers.get('content-security-policy') ?? '';
+      assert.match(csp, /default-src 'self'/);
+      assert.match(csp, /script-src 'self'/);
+      assert.match(csp, new RegExp(`ws://127\\.0\\.0\\.1:${bridge.port}`));
+      assert.match(csp, /frame-ancestors 'none'/);
+      assert.equal(res.headers.get('referrer-policy'), 'no-referrer');
+      assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+      const body = await res.text();
+      assert.match(body, asset.bodyMatch);
+    }
+  });
+
+  it('executes full bootstrap -> HttpOnly cookie -> authenticated /ws -> conversations.create -> profile.get -> memory.set/get -> plan_pending -> plans.decide(pkexec) flow', async () => {
+    const { bridge, daemon } = await setupStack();
+    const bootstrapUrl = bridge.mintBootstrapUrl();
+    const parsedUrl = new URL(bootstrapUrl);
+    const code = new URLSearchParams(parsedUrl.hash.slice(1)).get('code');
+    assert.ok(code);
+
+    // Exchange bootstrap code for HttpOnly session cookie.
+    const sessionRes = await fetch(`${bridge.url}/api/auth/session`, {
+      method: 'POST',
+      headers: {
+        Origin: bridge.url,
+        'Content-Type': 'application/json',
+        'Sec-Fetch-Site': 'same-origin',
+      },
+      body: JSON.stringify({ code }),
+    });
+    assert.equal(sessionRes.status, 200);
+    const setCookie = sessionRes.headers.get('set-cookie') ?? '';
+    assert.match(setCookie, /tilde_session=/);
+    assert.match(setCookie, /HttpOnly/i);
+    assert.match(setCookie, /SameSite=Strict/i);
+    const cookieHeader = setCookie.split(';')[0]!;
+
+    // Confirm authenticated WebSocket upgrade and end-to-end RPC + event flow.
+    const ws = new WebSocket(`ws://127.0.0.1:${bridge.port}/ws`, {
+      headers: {
+        Origin: bridge.url,
+        Cookie: cookieHeader,
+        'Sec-Fetch-Site': 'same-origin',
+      },
+    } as unknown as string);
+
+    const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+    const events: TildeEvent[] = [];
+    let nextId = 1;
+
+    await new Promise<void>((resolve, reject) => {
+      ws.addEventListener('open', () => resolve());
+      ws.addEventListener('error', () => reject(new Error('WebSocket failed to open')));
+    });
+
+    ws.addEventListener('message', (msg) => {
+      const data = JSON.parse(String(msg.data)) as {
+        id?: number;
+        method?: string;
+        params?: unknown;
+        result?: unknown;
+        error?: { message: string };
+      };
+      if (data.method === 'event' && data.params) {
+        events.push(data.params as TildeEvent);
+        return;
+      }
+      if (typeof data.id === 'number') {
+        const entry = pending.get(data.id);
+        if (!entry) {
+          return;
+        }
+        pending.delete(data.id);
+        if (data.error) {
+          entry.reject(new Error(data.error.message));
+        } else {
+          entry.resolve(data.result);
+        }
+      }
+    });
+
+    const rpc = <T>(method: string, params?: unknown): Promise<T> => {
+      const id = nextId++;
+      return new Promise<T>((resolve, reject) => {
+        pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
+        ws.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
+      });
+    };
+
+    try {
+      await rpc('events.subscribe', {});
+      const conv = await rpc<ConversationSummary>('conversations.create', { title: 'Fix audio' });
+      assert.equal(conv.title, 'Fix audio');
+
+      const profile = await rpc<MachineProfile>('profile.get', {});
+      assert.equal(profile.distro.id, 'arch');
+      assert.equal(profile.session.sessionType, 'wayland');
+
+      await rpc('memory.set', { content: '# Saved via E2E\n' });
+      const memory = await rpc<{ content: string }>('memory.get');
+      assert.equal(memory.content, '# Saved via E2E\n');
+
+      const plan: PlanCheckPayload = {
+        planId: 'plan-e2e-1',
+        conversationId: conv.id,
+        summary: 'Restart PipeWire service',
+        requiresRoot: true,
+        steps: [{ kind: 'shell', command: 'systemctl restart pipewire' }],
+        status: 'pending',
+        createdAt: '2026-12-19T07:05:00.000Z',
+        updatedAt: '2026-12-19T07:05:00.000Z',
+      };
+      daemon.emitEvent({
+        type: 'plan_pending',
+        conversationId: conv.id,
+        plan,
+        timestamp: plan.createdAt,
+      });
+
+      const receivedPending = await new Promise<TildeEvent>((resolve, reject) => {
+        const deadline = setTimeout(() => reject(new Error('Timed out waiting for plan_pending')), 3000);
+        const check = (): void => {
+          const hit = events.find((e) => e.type === 'plan_pending' && e.plan.planId === plan.planId);
+          if (hit) {
+            clearTimeout(deadline);
+            resolve(hit);
+          } else {
+            setTimeout(check, 20);
+          }
+        };
+        check();
+      });
+      assert.equal(receivedPending.type, 'plan_pending');
+
+      const decided = await rpc<PlanCheckPayload>('plans.decide', {
+        planId: plan.planId,
+        decision: 'proceed',
+        elevationMode: 'pkexec',
+      });
+      assert.equal(decided.decision, 'proceed');
+      assert.equal(decided.elevationMode, 'pkexec');
+      assert.equal(decided.status, 'awaiting_elevation');
+
+      const receivedUpdated = await new Promise<TildeEvent>((resolve, reject) => {
+        const deadline = setTimeout(() => reject(new Error('Timed out waiting for plan_updated')), 3000);
+        const check = (): void => {
+          const hit = events.find((e) => e.type === 'plan_updated' && e.plan.planId === plan.planId);
+          if (hit) {
+            clearTimeout(deadline);
+            resolve(hit);
+          } else {
+            setTimeout(check, 20);
+          }
+        };
+        check();
+      });
+      assert.equal(receivedUpdated.type, 'plan_updated');
+    } finally {
+      ws.close();
+    }
+  });
+
+  it('confirms dist/client/*.js contains zero node:* imports and zero innerHTML assignments', async () => {
+    const clientDistDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../client');
+    const jsFiles = await listJsFilesRecursive(clientDistDir);
+    assert.ok(jsFiles.length > 0, 'Expected compiled client JS files');
+
+    const staticImportRe = /\b(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]/g;
+    const dynamicImportRe = /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
+    const requireRe = /\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
+    const forbiddenDomRe =
+      /(?:\.\s*innerHTML\b|\[\s*['"]innerHTML['"]\s*\]|\.\s*outerHTML\b|\[\s*['"]outerHTML['"]\s*\]|\.\s*insertAdjacentHTML\b|\[\s*['"]insertAdjacentHTML['"]\s*\])/;
+
+    for (const file of jsFiles) {
+      const content = await fs.readFile(file, 'utf8');
+      const rel = path.relative(clientDistDir, file);
+
+      for (const pattern of [staticImportRe, dynamicImportRe, requireRe]) {
+        pattern.lastIndex = 0;
+        let match: RegExpExecArray | null;
+        while ((match = pattern.exec(content)) !== null) {
+          const specifier = match[1]!;
+          assert.ok(
+            !specifier.startsWith('node:'),
+            `Forbidden node: import "${specifier}" in ${rel}`,
+          );
+          assert.ok(
+            specifier.startsWith('./') || specifier.startsWith('../'),
+            `Forbidden bare-specifier runtime import "${specifier}" in ${rel}`,
+          );
+        }
+      }
+
+      assert.equal(
+        forbiddenDomRe.test(content),
+        false,
+        `Forbidden unsafe DOM API usage detected in ${rel}`,
+      );
+    }
+  });
+});

@@ -1,0 +1,591 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import type {
+  LocalModelCandidate,
+  MachineProfile,
+  PiAuthStatus,
+  ProviderAuthStatus,
+  TildeConfig,
+  TildeEvent,
+  TildeRpcMethod,
+  TildeRpcMethods,
+} from '@tilde/protocol';
+import { createAppStore, type ThemePreference, type WebAppState } from '../client/state.js';
+import type { TildeTransport, TransportStatus } from '../client/transport.js';
+import { mountTildeWebApp } from '../client/main.js';
+import {
+  renderOnboarding,
+  type OnboardingAuthMode,
+  type OnboardingCallbacks,
+} from '../client/views/onboarding.js';
+import { renderSettingsDrawer, type SettingsCallbacks } from '../client/views/settings.js';
+import { createFakeDocument, FakeElement, FakeEvent } from './fake-dom.js';
+
+function makeProfile(overrides: Partial<MachineProfile> = {}): MachineProfile {
+  return {
+    hostname: 'archbox',
+    distro: { id: 'arch', name: 'Arch Linux', version: 'rolling', prettyName: 'Arch Linux' },
+    kernel: '6.12.4-arch1-1',
+    arch: 'x86_64',
+    initSystem: 'systemd',
+    systemdUserActive: false,
+    packageManagers: ['pacman', 'yay'],
+    session: { sessionType: 'wayland', desktop: 'hyprland' },
+    shell: '/bin/zsh',
+    cpuModel: 'AMD Ryzen 7 7840U',
+    cpuCores: 16,
+    memoryGb: 32,
+    gpus: ['AMD Radeon 780M'],
+    collectedAt: '2026-12-19T07:00:00.000Z',
+    ...overrides,
+  };
+}
+
+function makeProviders(): ProviderAuthStatus[] {
+  return [
+    {
+      providerId: 'openai-codex',
+      name: 'OpenAI Codex',
+      kind: 'builtin',
+      configured: false,
+      supportsOAuth: true,
+      models: ['gpt-5-codex', 'gpt-5'],
+      defaultModel: 'gpt-5-codex',
+    },
+    {
+      providerId: 'anthropic',
+      name: 'Anthropic',
+      kind: 'builtin',
+      configured: false,
+      supportsOAuth: false,
+      models: ['claude-sonnet-4-5', 'claude-opus-4-1'],
+      defaultModel: 'claude-sonnet-4-5',
+    },
+  ];
+}
+
+function makeState(overrides: Partial<WebAppState> = {}): WebAppState {
+  return createAppStore({
+    profile: makeProfile(),
+    providers: makeProviders(),
+    ...overrides,
+  }).getState();
+}
+
+function click(el: FakeElement): void {
+  el.dispatchEvent(new FakeEvent('click', { bubbles: true, cancelable: true }));
+}
+
+function findButtonByText(root: FakeElement, pattern: RegExp): FakeElement | undefined {
+  return root.querySelectorAll('button').find((btn) => pattern.test(btn.textContent.trim()));
+}
+
+class FakeKeyboardEvent extends FakeEvent {
+  readonly key: string;
+  readonly ctrlKey: boolean;
+  readonly metaKey: boolean;
+  readonly shiftKey: boolean;
+  readonly altKey: boolean;
+
+  constructor(
+    key: string,
+    init?: { ctrlKey?: boolean; metaKey?: boolean; shiftKey?: boolean; altKey?: boolean },
+  ) {
+    super('keydown', { bubbles: true, cancelable: true });
+    this.key = key;
+    this.ctrlKey = init?.ctrlKey ?? false;
+    this.metaKey = init?.metaKey ?? false;
+    this.shiftKey = init?.shiftKey ?? false;
+    this.altKey = init?.altKey ?? false;
+  }
+}
+
+function makeOnboardingCallbacks(
+  overrides: Partial<OnboardingCallbacks> = {},
+): OnboardingCallbacks {
+  return {
+    step: 1,
+    authMode: 'oauth',
+    selectedProviderId: 'openai-codex',
+    selectedModelId: 'gpt-5-codex',
+    onSelectAuthMode: () => undefined,
+    onContinueWithPiAuth: () => undefined,
+    onSelectProvider: () => undefined,
+    onSelectModel: () => undefined,
+    onStartOAuth: () => undefined,
+    onSubmitOAuthCode: () => undefined,
+    onCancelOAuth: () => undefined,
+    onSubmitApiKey: () => undefined,
+    onProbeLocal: () => undefined,
+    onSaveLocalCandidate: () => undefined,
+    onContinueToStep2: () => undefined,
+    onBackToStep1: () => undefined,
+    onFinish: () => undefined,
+    onCopyText: () => undefined,
+    ...overrides,
+  };
+}
+
+function makeSettingsCallbacks(overrides: Partial<SettingsCallbacks> = {}): SettingsCallbacks {
+  return {
+    onMemoryDraftChange: () => undefined,
+    onSaveMemory: () => undefined,
+    onReloadMemory: () => undefined,
+    onRefreshProfile: () => undefined,
+    onSelectDefaultModel: () => undefined,
+    onRerunSetup: () => undefined,
+    onSelectTheme: () => undefined,
+    onEnableNotifications: () => undefined,
+    onCopyText: () => undefined,
+    onClose: () => undefined,
+    ...overrides,
+  };
+}
+
+function createFakeTransport() {
+  const eventListeners = new Set<(event: TildeEvent) => void>();
+  const statusListeners = new Set<(status: TransportStatus, detail?: string) => void>();
+  const visibilityCalls: boolean[] = [];
+  const rpcCalls: Array<{ method: string; params: unknown }> = [];
+  let closed = false;
+
+  const transport: TildeTransport = {
+    async call<M extends TildeRpcMethod>(
+      method: M,
+      params: TildeRpcMethods[M]['params'],
+    ): Promise<TildeRpcMethods[M]['result']> {
+      rpcCalls.push({ method, params });
+      if (method === 'config.get') {
+        return { defaultProvider: 'anthropic', defaultModel: 'claude-sonnet-4-5' } as TildeRpcMethods[M]['result'];
+      }
+      if (method === 'profile.get') {
+        return makeProfile() as TildeRpcMethods[M]['result'];
+      }
+      if (method === 'auth.listProviders') {
+        return makeProviders() as TildeRpcMethods[M]['result'];
+      }
+      if (method === 'auth.detectPi') {
+        return { found: false, path: '/home/dev/.pi/agent/auth.json', providers: [] } as TildeRpcMethods[M]['result'];
+      }
+      if (method === 'memory.get') {
+        return { content: '# Memory\n' } as TildeRpcMethods[M]['result'];
+      }
+      if (method === 'conversations.list') {
+        return [] as TildeRpcMethods[M]['result'];
+      }
+      if (method === 'tasks.list') {
+        return [] as TildeRpcMethods[M]['result'];
+      }
+      if (method === 'events.subscribe') {
+        return { ok: true, subscribed: true } as TildeRpcMethods[M]['result'];
+      }
+      return { ok: true } as TildeRpcMethods[M]['result'];
+    },
+    onEvent(listener) {
+      eventListeners.add(listener);
+      return () => eventListeners.delete(listener);
+    },
+    onStatus(listener) {
+      statusListeners.add(listener);
+      return () => statusListeners.delete(listener);
+    },
+    setVisible(visible) {
+      visibilityCalls.push(visible);
+    },
+    async connect() {
+      for (const listener of [...statusListeners]) {
+        listener('connected');
+      }
+    },
+    close() {
+      closed = true;
+    },
+  };
+
+  return {
+    transport,
+    visibilityCalls,
+    rpcCalls,
+    isClosed: () => closed,
+    emitStatus(status: TransportStatus, detail?: string) {
+      for (const listener of [...statusListeners]) {
+        listener(status, detail);
+      }
+    },
+    emitEvent(event: TildeEvent) {
+      for (const listener of [...eventListeners]) {
+        listener(event);
+      }
+    },
+  };
+}
+
+describe('renderOnboarding', () => {
+  it('Onboarding Step 1 renders detected Pi auth continue action, OAuth start/manual-code/cancel controls, API key submit, and local probe flow', () => {
+    const doc = createFakeDocument();
+    const events: string[] = [];
+    const piAuth: PiAuthStatus = {
+      found: true,
+      path: '/home/user/.pi/agent/auth.json',
+      providers: ['anthropic', 'openai-codex'],
+    };
+
+    const oauthView = renderOnboarding(
+      doc.asDocument(),
+      makeState({
+        onboardingOpen: true,
+        oauth: {
+          sessionId: 'sess-1',
+          providerId: 'openai-codex',
+          status: 'pending',
+        },
+      }),
+      makeOnboardingCallbacks({
+        step: 1,
+        authMode: 'oauth',
+        piAuth,
+        oauth: {
+          sessionId: 'sess-1',
+          providerId: 'openai-codex',
+          authUrl: 'https://auth.example.com/device',
+          deviceCode: 'ABCD-1234',
+          instructions: 'Open the link and enter the code.',
+          acceptsManualCode: true,
+          status: 'pending',
+        },
+        onSelectAuthMode: (mode: OnboardingAuthMode) => events.push(`mode:${mode}`),
+        onContinueWithPiAuth: () => events.push('pi-continue'),
+        onStartOAuth: (providerId) => events.push(`oauth-start:${providerId}`),
+        onSubmitOAuthCode: (sessionId, code) => events.push(`oauth-code:${sessionId}:${code}`),
+        onCancelOAuth: (sessionId) => events.push(`oauth-cancel:${sessionId}`),
+        onContinueToStep2: (provider, model) => events.push(`next:${provider}:${model}`),
+      }),
+    ) as unknown as FakeElement;
+
+    const piButton = findButtonByText(oauthView, /Continue with detected Pi auth/i);
+    assert.ok(piButton);
+    click(piButton);
+
+    const authLink = oauthView.querySelector('a');
+    assert.ok(authLink);
+    assert.equal(authLink.getAttribute('href'), 'https://auth.example.com/device');
+    assert.equal(authLink.getAttribute('target'), '_blank');
+    assert.equal(authLink.getAttribute('rel'), 'noopener noreferrer');
+    assert.match(oauthView.textContent, /ABCD-1234/);
+
+    const startBtn = findButtonByText(oauthView, /Start sign-in/i);
+    assert.ok(startBtn);
+    click(startBtn);
+
+    const codeInput = oauthView.querySelector('input[data-field="oauth-code"]');
+    assert.ok(codeInput);
+    codeInput.value = 'manual-999';
+    const submitCodeBtn = findButtonByText(oauthView, /Submit code/i);
+    assert.ok(submitCodeBtn);
+    click(submitCodeBtn);
+    assert.equal(codeInput.value, '');
+
+    const cancelBtn = findButtonByText(oauthView, /Cancel/i);
+    assert.ok(cancelBtn);
+    click(cancelBtn);
+
+    const apiTab = oauthView.querySelector('button[data-auth-mode="apikey"]');
+    assert.ok(apiTab);
+    click(apiTab);
+
+    const continueBtn = findButtonByText(oauthView, /Continue$/i);
+    assert.ok(continueBtn);
+    click(continueBtn);
+
+    assert.deepEqual(events, [
+      'pi-continue',
+      'oauth-start:openai-codex',
+      'oauth-code:sess-1:manual-999',
+      'oauth-cancel:sess-1',
+      'mode:apikey',
+      'next:openai-codex:gpt-5-codex',
+    ]);
+
+    // Unsafe OAuth URL must never be emitted as an anchor href.
+    const unsafeOAuthView = renderOnboarding(
+      doc.asDocument(),
+      makeState({ onboardingOpen: true }),
+      makeOnboardingCallbacks({
+        step: 1,
+        authMode: 'oauth',
+        oauth: {
+          sessionId: 'sess-unsafe',
+          providerId: 'openai-codex',
+          authUrl: 'javascript:alert(1)',
+          instructions: 'Sign in',
+          acceptsManualCode: false,
+          status: 'pending',
+        },
+      }),
+    ) as unknown as FakeElement;
+    assert.equal(unsafeOAuthView.querySelector('a'), null);
+
+    // API key tab clears password input immediately upon submit.
+    const apiEvents: string[] = [];
+    const apiKeyView = renderOnboarding(
+      doc.asDocument(),
+      makeState({ onboardingOpen: true }),
+      makeOnboardingCallbacks({
+        step: 1,
+        authMode: 'apikey',
+        selectedProviderId: 'anthropic',
+        onSubmitApiKey: (providerId, key) => apiEvents.push(`${providerId}:${key}`),
+      }),
+    ) as unknown as FakeElement;
+
+    const apiInput = apiKeyView.querySelector('input[type="password"]');
+    assert.ok(apiInput);
+    apiInput.value = 'sk-test-secret-123';
+    const saveKeyBtn = findButtonByText(apiKeyView, /Save API key/i);
+    assert.ok(saveKeyBtn);
+    click(saveKeyBtn);
+    assert.equal(apiInput.value, '');
+    assert.deepEqual(apiEvents, ['anthropic:sk-test-secret-123']);
+
+    // Local endpoint probe and candidate selection flow.
+    const localEvents: string[] = [];
+    const candidate: LocalModelCandidate = {
+      name: 'Ollama',
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      modelId: 'llama3.2:latest',
+    };
+    const localView = renderOnboarding(
+      doc.asDocument(),
+      makeState({ onboardingOpen: true }),
+      makeOnboardingCallbacks({
+        step: 1,
+        authMode: 'local',
+        localCandidates: [candidate],
+        onProbeLocal: (baseUrl) => localEvents.push(`probe:${baseUrl ?? 'auto'}`),
+        onSaveLocalCandidate: (selected) => localEvents.push(`save:${selected.baseUrl}:${selected.modelId}`),
+      }),
+    ) as unknown as FakeElement;
+
+    const probeBtn = findButtonByText(localView, /Probe local/i);
+    assert.ok(probeBtn);
+    click(probeBtn);
+
+    const urlInput = localView.querySelector('input[data-field="local-base-url"]');
+    assert.ok(urlInput);
+    urlInput.value = 'http://127.0.0.1:8080/v1';
+    const probeUrlBtn = findButtonByText(localView, /Probe URL/i);
+    assert.ok(probeUrlBtn);
+    click(probeUrlBtn);
+
+    const useModelBtn = findButtonByText(localView, /Use model/i);
+    assert.ok(useModelBtn);
+    click(useModelBtn);
+
+    assert.deepEqual(localEvents, [
+      'probe:auto',
+      'probe:http://127.0.0.1:8080/v1',
+      'save:http://127.0.0.1:11434/v1:llama3.2:latest',
+    ]);
+  });
+
+  it('Onboarding Step 2 displays machine profile, systemd --user inactive copyable hint, and DE shortcut snippet for tilde web --app', () => {
+    const doc = createFakeDocument();
+    const copied: string[] = [];
+    let finished = false;
+    let wentBack = false;
+
+    const view = renderOnboarding(
+      doc.asDocument(),
+      makeState({
+        onboardingOpen: true,
+        profile: makeProfile({ systemdUserActive: false }),
+      }),
+      makeOnboardingCallbacks({
+        step: 2,
+        onCopyText: (text) => copied.push(text),
+        onBackToStep1: () => {
+          wentBack = true;
+        },
+        onFinish: () => {
+          finished = true;
+        },
+      }),
+    ) as unknown as FakeElement;
+
+    assert.match(view.textContent, /Arch Linux/);
+    assert.match(view.textContent, /6\.12\.4-arch1-1/);
+    assert.match(view.textContent, /hyprland/i);
+    assert.match(view.textContent, /pacman/);
+    assert.match(view.textContent, /AMD Ryzen 7 7840U/);
+    assert.match(view.textContent, /32\s*GB/i);
+    assert.match(view.textContent, /AMD Radeon 780M/);
+    assert.match(view.textContent, /systemctl --user enable --now tilde-agentd\.service/);
+    assert.match(view.textContent, /\.\/scripts\/install\.sh/);
+    assert.match(view.textContent, /bind = SUPER, A, exec, tilde web --app/);
+
+    const copySystemdBtn = view.querySelector('button[data-action="copy-systemd"]');
+    assert.ok(copySystemdBtn);
+    click(copySystemdBtn);
+
+    const copyShortcutBtn = view.querySelector('button[data-action="copy-shortcut"]');
+    assert.ok(copyShortcutBtn);
+    click(copyShortcutBtn);
+
+    const backBtn = findButtonByText(view, /Back/i);
+    assert.ok(backBtn);
+    click(backBtn);
+
+    const finishBtn = findButtonByText(view, /Finish/i);
+    assert.ok(finishBtn);
+    click(finishBtn);
+
+    assert.deepEqual(copied, [
+      'systemctl --user enable --now tilde-agentd.service',
+      'bind = SUPER, A, exec, tilde web --app',
+    ]);
+    assert.equal(wentBack, true);
+    assert.equal(finished, true);
+  });
+});
+
+describe('renderSettingsDrawer', () => {
+  it('Settings drawer edits and saves living memory via memory.set, triggers profile.refresh, and switches Dark/Light/System theme', () => {
+    const doc = createFakeDocument();
+    const calls: string[] = [];
+    const themes: ThemePreference[] = [];
+
+    const state = makeState({
+      settingsOpen: true,
+      theme: 'system',
+      memory: '# Initial memory\n',
+      config: { defaultProvider: 'anthropic', defaultModel: 'claude-sonnet-4-5' } as TildeConfig,
+    });
+
+    const drawer = renderSettingsDrawer(
+      doc.asDocument(),
+      state,
+      makeSettingsCallbacks({
+        memoryDraft: '# Initial memory\n- Prefers dark espresso\n',
+        notificationPermission: 'default',
+        onMemoryDraftChange: (value) => calls.push(`draft:${value.length}`),
+        onSaveMemory: (value) => calls.push(`save:${value}`),
+        onReloadMemory: () => calls.push('reload-memory'),
+        onRefreshProfile: () => calls.push('refresh-profile'),
+        onSelectDefaultModel: (p, m) => calls.push(`model:${p}:${m}`),
+        onRerunSetup: () => calls.push('rerun-setup'),
+        onSelectTheme: (theme) => themes.push(theme),
+        onEnableNotifications: () => calls.push('enable-notifications'),
+        onCopyText: (text) => calls.push(`copy:${text}`),
+        onClose: () => calls.push('close'),
+      }),
+    ) as unknown as FakeElement;
+
+    const dirtyIndicator = drawer.querySelector('[data-dirty="true"]');
+    assert.ok(dirtyIndicator);
+    assert.match(dirtyIndicator.textContent, /Unsaved/i);
+
+    const saveBtn = drawer.querySelector('button[data-action="save-memory"]');
+    assert.ok(saveBtn);
+    click(saveBtn);
+
+    const reloadBtn = drawer.querySelector('button[data-action="reload-memory"]');
+    assert.ok(reloadBtn);
+    click(reloadBtn);
+
+    const refreshBtn = drawer.querySelector('button[data-action="refresh-profile"]');
+    assert.ok(refreshBtn);
+    click(refreshBtn);
+
+    const rerunBtn = drawer.querySelector('button[data-action="rerun-setup"]');
+    assert.ok(rerunBtn);
+    click(rerunBtn);
+
+    const darkBtn = drawer.querySelector('button[data-theme-choice="dark"]');
+    const lightBtn = drawer.querySelector('button[data-theme-choice="light"]');
+    const systemBtn = drawer.querySelector('button[data-theme-choice="system"]');
+    assert.ok(darkBtn && lightBtn && systemBtn);
+    click(darkBtn);
+    click(lightBtn);
+    click(systemBtn);
+
+    const notifyBtn = drawer.querySelector('button[data-action="enable-notifications"]');
+    assert.ok(notifyBtn);
+    click(notifyBtn);
+
+    const closeBtn = drawer.querySelector('button[aria-label="Close settings"]');
+    assert.ok(closeBtn);
+    click(closeBtn);
+
+    assert.deepEqual(themes, ['dark', 'light', 'system']);
+    assert.ok(calls.includes('save:# Initial memory\n- Prefers dark espresso\n'));
+    assert.ok(calls.includes('reload-memory'));
+    assert.ok(calls.includes('refresh-profile'));
+    assert.ok(calls.includes('rerun-setup'));
+    assert.ok(calls.includes('enable-notifications'));
+    assert.ok(calls.includes('close'));
+  });
+});
+
+describe('mountTildeWebApp', () => {
+  it('Main app shell renders session-expired recovery message on auth_required status and toggles rail on Ctrl+B', async () => {
+    const doc = createFakeDocument();
+    const root = doc.createElement('div');
+    root.setAttribute('id', 'app');
+    doc.body.appendChild(root);
+
+    const storage = new Map<string, string>();
+    const fakeWin = {
+      localStorage: {
+        getItem: (key: string) => storage.get(key) ?? null,
+        setItem: (key: string, value: string) => {
+          storage.set(key, value);
+        },
+        removeItem: (key: string) => {
+          storage.delete(key);
+        },
+      },
+    } as unknown as Window;
+
+    const fakeDoc = doc.asDocument() as Document & { hidden?: boolean };
+    fakeDoc.hidden = false;
+
+    const fakeTransport = createFakeTransport();
+    const app = mountTildeWebApp({
+      doc: fakeDoc,
+      win: fakeWin,
+      transport: fakeTransport.transport,
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    // Initial visibility synced immediately to bridge.
+    assert.equal(fakeTransport.visibilityCalls[0], true);
+
+    // Visibility change syncs hidden state.
+    fakeDoc.hidden = true;
+    doc.dispatchEvent(new FakeEvent('visibilitychange'));
+    assert.equal(fakeTransport.visibilityCalls.at(-1), false);
+
+    // Ctrl+B toggles rail open and closed; Esc closes rail.
+    const workspaceBefore = root.querySelector('.workspace');
+    assert.ok(workspaceBefore);
+    assert.equal(workspaceBefore.classList.contains('rail-open'), false);
+
+    doc.dispatchEvent(new FakeKeyboardEvent('b', { ctrlKey: true }));
+    const workspaceAfterOpen = root.querySelector('.workspace');
+    assert.ok(workspaceAfterOpen);
+    assert.equal(workspaceAfterOpen.classList.contains('rail-open'), true);
+
+    doc.dispatchEvent(new FakeKeyboardEvent('Escape'));
+    const workspaceAfterEsc = root.querySelector('.workspace');
+    assert.ok(workspaceAfterEsc);
+    assert.equal(workspaceAfterEsc.classList.contains('rail-open'), false);
+
+    // auth_required shows calm session-expired recovery view.
+    fakeTransport.emitStatus('auth_required', 'expired');
+    assert.match(root.textContent, /Session expired — run tilde web to reopen/);
+
+    app.destroy();
+    assert.equal(fakeTransport.isClosed(), true);
+  });
+});

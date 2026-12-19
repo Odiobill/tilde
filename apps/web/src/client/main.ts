@@ -1,0 +1,1008 @@
+import type {
+  CustomProviderConfig,
+  LocalModelCandidate,
+  PiAuthStatus,
+  TildeEvent,
+} from '@tilde/protocol';
+import { clearElement, el } from './dom.js';
+import { createAppStore, type ThemePreference, type WebAppState } from './state.js';
+import { createWebSocketTransport, type TildeTransport } from './transport.js';
+import { renderConversationView } from './views/conversation.js';
+import {
+  renderOnboarding,
+  type OnboardingAuthMode,
+  type OnboardingOAuthViewState,
+  type OnboardingStep,
+} from './views/onboarding.js';
+import { resolveWebElevationMode } from './views/plan-card.js';
+import { renderRail } from './views/rail.js';
+import { renderSettingsDrawer, type NotificationPermissionState } from './views/settings.js';
+
+export interface MountTildeWebAppDeps {
+  doc?: Document;
+  win?: Window;
+  transport?: TildeTransport;
+}
+
+const THEME_STORAGE_KEY = 'tilde.theme';
+
+function isThemePreference(value: string | null): value is ThemePreference {
+  return value === 'system' || value === 'dark' || value === 'light';
+}
+
+function readStoredTheme(win: Window | undefined): ThemePreference {
+  try {
+    const raw = win?.localStorage?.getItem(THEME_STORAGE_KEY) ?? null;
+    return isThemePreference(raw) ? raw : 'system';
+  } catch {
+    return 'system';
+  }
+}
+
+function writeStoredTheme(win: Window | undefined, theme: ThemePreference): void {
+  try {
+    win?.localStorage?.setItem(THEME_STORAGE_KEY, theme);
+  } catch {
+    // Ignore storage errors (private mode or restricted contexts).
+  }
+}
+
+function applyThemeToDocument(doc: Document, theme: ThemePreference): void {
+  if (theme === 'system') {
+    doc.documentElement.removeAttribute('data-theme');
+  } else {
+    doc.documentElement.setAttribute('data-theme', theme);
+  }
+}
+
+function nextTheme(current: ThemePreference): ThemePreference {
+  switch (current) {
+    case 'system':
+      return 'dark';
+    case 'dark':
+      return 'light';
+    case 'light':
+      return 'system';
+  }
+}
+
+function themeLabel(theme: ThemePreference): string {
+  switch (theme) {
+    case 'dark':
+      return 'Dark';
+    case 'light':
+      return 'Light';
+    case 'system':
+      return 'System';
+  }
+}
+
+function getNotificationCtor(win: Window | undefined): typeof Notification | undefined {
+  const fromWin = (win as { Notification?: typeof Notification } | undefined)?.Notification;
+  if (fromWin) {
+    return fromWin;
+  }
+  return typeof Notification !== 'undefined' ? Notification : undefined;
+}
+
+function getNotificationPermission(win: Window | undefined): NotificationPermissionState {
+  const ctor = getNotificationCtor(win);
+  if (!ctor) {
+    return 'unsupported';
+  }
+  return ctor.permission;
+}
+
+function countActiveTasks(state: WebAppState): number {
+  const ids = new Set<string>();
+  for (const task of state.tasks) {
+    if (
+      task.status === 'running' ||
+      task.status === 'awaiting_plan' ||
+      task.status === 'awaiting_elevation'
+    ) {
+      ids.add(task.conversationId);
+    }
+  }
+  for (const conv of state.conversations) {
+    if (
+      conv.status === 'running' ||
+      conv.status === 'awaiting_plan' ||
+      conv.status === 'awaiting_elevation'
+    ) {
+      ids.add(conv.id);
+    }
+  }
+  return ids.size;
+}
+
+function slugifyProviderId(raw: string): string {
+  const slug = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return slug.length > 0 ? slug : 'local';
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function shouldNotifyEvent(event: TildeEvent): { title: string; body: string } | undefined {
+  switch (event.type) {
+    case 'plan_pending':
+      return {
+        title: event.plan.requiresRoot ? 'Tilde: Plan Check (requires root)' : 'Tilde: Plan Check',
+        body: event.plan.summary,
+      };
+    case 'run_completed':
+      return {
+        title: 'Tilde: Task completed',
+        body: 'The assistant finished running your request.',
+      };
+    case 'run_failed':
+      return {
+        title: 'Tilde: Task failed',
+        body: event.error,
+      };
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Mounts the Tilde local web UI shell into `#app` and connects it to the bridge transport.
+ */
+export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void } {
+  const doc = deps?.doc ?? (typeof document !== 'undefined' ? document : undefined);
+  const win = deps?.win ?? (typeof window !== 'undefined' ? window : undefined);
+  if (!doc) {
+    return { destroy: () => undefined };
+  }
+  const mountRoot = doc.getElementById('app');
+  if (!mountRoot) {
+    return { destroy: () => undefined };
+  }
+
+  const initialTheme = readStoredTheme(win);
+  applyThemeToDocument(doc, initialTheme);
+
+  const store = createAppStore({ theme: initialTheme });
+  const transport =
+    deps?.transport ??
+    createWebSocketTransport(
+      win ? { location: win.location, history: win.history } : undefined,
+    );
+
+  let destroyed = false;
+  let hydrating = false;
+
+  // Local UI state (never stores API keys or session tokens)
+  let composerDraft = '';
+  const expandedPlanIds = new Set<string>();
+  const expandedActivityIds = new Set<string>();
+
+  let memoryDraft: string | undefined;
+  let memorySaving = false;
+  let memoryError: string | undefined;
+  let profileRefreshing = false;
+
+  let onboardingStep: OnboardingStep = 1;
+  let onboardingAuthMode: OnboardingAuthMode = 'oauth';
+  let onboardingPiAuth: PiAuthStatus | undefined;
+  let onboardingProviderId: string | undefined;
+  let onboardingModelId: string | undefined;
+  let onboardingSaving = false;
+  let onboardingAuthError: string | undefined;
+  let localCandidates: LocalModelCandidate[] = [];
+  let localProbing = false;
+  let localBaseUrl = '';
+  let localError: string | undefined;
+  let oauthView: OnboardingOAuthViewState | undefined;
+
+  const isDocHidden = (): boolean => Boolean((doc as { hidden?: boolean }).hidden);
+
+  const copyText = (text: string): void => {
+    try {
+      const clipboard = win?.navigator?.clipboard;
+      if (clipboard && typeof clipboard.writeText === 'function') {
+        void clipboard.writeText(text).catch(() => undefined);
+      }
+    } catch {
+      // Clipboard API may be unavailable in non-interactive or restricted contexts.
+    }
+  };
+
+  const emitBrowserNotification = (event: TildeEvent): void => {
+    if (!isDocHidden()) {
+      return;
+    }
+    const payload = shouldNotifyEvent(event);
+    if (!payload) {
+      return;
+    }
+    const NotificationCtor = getNotificationCtor(win);
+    if (!NotificationCtor || NotificationCtor.permission !== 'granted') {
+      return;
+    }
+    try {
+      new NotificationCtor(payload.title, { body: payload.body });
+    } catch {
+      // Ignore browser notification errors (e.g. restricted window contexts).
+    }
+  };
+
+  const focusComposer = (): void => {
+    const input = mountRoot.querySelector('.composer-input') as { focus?: () => void } | null;
+    input?.focus?.();
+  };
+
+  const refreshProviders = async (): Promise<void> => {
+    try {
+      const providers = await transport.call('auth.listProviders', undefined);
+      if (destroyed) {
+        return;
+      }
+      store.dispatch({ type: 'providers_updated', providers });
+      if (!onboardingProviderId) {
+        const configured = providers.find((p) => p.configured);
+        if (configured) {
+          onboardingProviderId = configured.providerId;
+          onboardingModelId = onboardingModelId ?? configured.defaultModel ?? configured.models?.[0];
+        }
+      }
+    } catch {
+      // Keep existing provider list on transient refresh failure.
+    }
+  };
+
+  const loadConversation = async (conversationId: string): Promise<void> => {
+    store.dispatch({ type: 'conversation_selected', conversationId });
+    try {
+      const result = await transport.call('conversations.get', { conversationId });
+      if (destroyed) {
+        return;
+      }
+      store.dispatch({
+        type: 'conversation_loaded',
+        summary: result.summary,
+        messages: result.messages,
+        pendingPlans: result.pendingPlans,
+      });
+    } catch {
+      // Keep selection; user can retry selecting from the rail.
+    }
+  };
+
+  const hydrate = async (): Promise<void> => {
+    if (destroyed || hydrating) {
+      return;
+    }
+    hydrating = true;
+    try {
+      const [configRes, profileRes, providersRes, piAuthRes, memoryRes, convsRes, tasksRes] =
+        await Promise.allSettled([
+          transport.call('config.get', undefined),
+          transport.call('profile.get', undefined),
+          transport.call('auth.listProviders', undefined),
+          transport.call('auth.detectPi', undefined),
+          transport.call('memory.get', undefined),
+          transport.call('conversations.list', undefined),
+          transport.call('tasks.list', undefined),
+          transport.call('events.subscribe', {}),
+        ]);
+
+      if (destroyed) {
+        return;
+      }
+
+      if (piAuthRes.status === 'fulfilled') {
+        onboardingPiAuth = piAuthRes.value;
+      }
+
+      const memoryContent =
+        memoryRes.status === 'fulfilled' ? memoryRes.value.content : undefined;
+      if (memoryContent !== undefined && memoryDraft === undefined) {
+        memoryDraft = memoryContent;
+      }
+
+      const conversations = convsRes.status === 'fulfilled' ? convsRes.value : undefined;
+      store.dispatch({
+        type: 'hydrate',
+        snapshot: {
+          config: configRes.status === 'fulfilled' ? configRes.value : undefined,
+          profile: profileRes.status === 'fulfilled' ? profileRes.value : undefined,
+          providers: providersRes.status === 'fulfilled' ? providersRes.value : undefined,
+          memory: memoryContent,
+          conversations,
+          tasks: tasksRes.status === 'fulfilled' ? tasksRes.value : undefined,
+        },
+      });
+
+      const currentState = store.getState();
+      onboardingProviderId =
+        onboardingProviderId ??
+        currentState.config?.defaultProvider ??
+        currentState.providers.find((p) => p.configured)?.providerId ??
+        currentState.providers[0]?.providerId;
+      if (!onboardingModelId && onboardingProviderId) {
+        const provider = currentState.providers.find((p) => p.providerId === onboardingProviderId);
+        onboardingModelId =
+          currentState.config?.defaultModel ?? provider?.defaultModel ?? provider?.models?.[0];
+      }
+
+      if (!currentState.activeConversationId && conversations && conversations.length > 0) {
+        const sorted = [...conversations].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+        const newest = sorted[0];
+        if (newest) {
+          await loadConversation(newest.id);
+        }
+      }
+    } finally {
+      hydrating = false;
+    }
+  };
+
+  const handleNewConversation = async (): Promise<void> => {
+    const state = store.getState();
+    const providerId = state.selectedProviderId ?? state.config?.defaultProvider;
+    const modelId = state.selectedModelId ?? state.config?.defaultModel;
+    try {
+      const summary = await transport.call('conversations.create', {
+        providerId,
+        modelId,
+      });
+      if (destroyed) {
+        return;
+      }
+      store.dispatch({
+        type: 'conversation_loaded',
+        summary,
+        messages: [],
+        pendingPlans: [],
+      });
+      store.dispatch({ type: 'rail_set', open: false });
+      focusComposer();
+    } catch {
+      // Ignore transient RPC error while disconnected.
+    }
+  };
+
+  const handleSendMessage = async (content: string): Promise<void> => {
+    let state = store.getState();
+    const providerId = state.selectedProviderId ?? state.config?.defaultProvider;
+    const modelId = state.selectedModelId ?? state.config?.defaultModel;
+
+    let conversationId = state.activeConversationId;
+    if (!conversationId) {
+      try {
+        const created = await transport.call('conversations.create', { providerId, modelId });
+        if (destroyed) {
+          return;
+        }
+        store.dispatch({
+          type: 'conversation_loaded',
+          summary: created,
+          messages: [],
+          pendingPlans: [],
+        });
+        conversationId = created.id;
+        state = store.getState();
+      } catch {
+        return;
+      }
+    }
+
+    const now = new Date().toISOString();
+    store.dispatch({
+      type: 'message_appended',
+      message: {
+        id: `local-${Date.now()}`,
+        conversationId,
+        role: 'user',
+        content,
+        createdAt: now,
+      },
+    });
+
+    try {
+      await transport.call('conversations.send', {
+        conversationId,
+        content,
+        providerId,
+        modelId,
+      });
+    } catch {
+      // Daemon errors are surfaced through run_failed events or reconnect banner.
+    }
+  };
+
+  const handlePlanDecision = async (planId: string, decision: 'proceed' | 'skip'): Promise<void> => {
+    const state = store.getState();
+    const plan = state.pendingPlans.find((item) => item.planId === planId);
+    const elevationMode =
+      decision === 'proceed' && plan
+        ? resolveWebElevationMode(plan, state.profile)
+        : undefined;
+    try {
+      const updated = await transport.call('plans.decide', {
+        planId,
+        decision,
+        elevationMode,
+      });
+      if (destroyed) {
+        return;
+      }
+      store.dispatch({
+        type: 'event',
+        event: {
+          type: 'plan_updated',
+          conversationId: updated.conversationId,
+          plan: updated,
+          timestamp: updated.updatedAt,
+        },
+      });
+    } catch {
+      // Leave current card state unchanged so user can retry.
+    }
+  };
+
+  const handleSelectTheme = (theme: ThemePreference): void => {
+    writeStoredTheme(win, theme);
+    applyThemeToDocument(doc, theme);
+    store.dispatch({ type: 'theme_set', theme });
+  };
+
+  const handleContinueToStep2 = async (defaultProvider: string, defaultModel: string): Promise<void> => {
+    onboardingSaving = true;
+    onboardingAuthError = undefined;
+    render();
+    try {
+      const updated = await transport.call('config.update', {
+        defaultProvider,
+        defaultModel,
+      });
+      if (destroyed) {
+        return;
+      }
+      store.dispatch({ type: 'config_updated', config: updated });
+      store.dispatch({ type: 'model_selected', providerId: defaultProvider, modelId: defaultModel });
+      // `config_updated` closes onboarding automatically when defaultProvider is set; keep Step 2 visible.
+      onboardingStep = 2;
+      store.dispatch({ type: 'onboarding_set', open: true });
+    } catch (err) {
+      onboardingAuthError = errorMessage(err);
+    } finally {
+      onboardingSaving = false;
+      render();
+    }
+  };
+
+  const renderTopbar = (state: WebAppState): HTMLElement => {
+    const activeTasks = countActiveTasks(state);
+    const modelBadge = state.selectedModelId ?? state.config?.defaultModel;
+
+    return el(
+      doc,
+      'header',
+      { className: 'topbar' },
+      el(
+        doc,
+        'div',
+        { className: 'topbar-left' },
+        el(doc, 'button', {
+          className: 'icon-btn topbar-rail-toggle',
+          attrs: {
+            type: 'button',
+            'aria-label': 'Toggle history and tasks',
+            'aria-expanded': state.railOpen ? 'true' : 'false',
+          },
+          text: '☰',
+          on: { click: () => store.dispatch({ type: 'rail_toggle' }) },
+        }),
+        el(
+          doc,
+          'div',
+          { className: 'brand' },
+          el(doc, 'span', { className: 'brand-tilde', attrs: { 'aria-hidden': 'true' }, text: '~' }),
+          el(doc, 'span', { className: 'brand-name', text: 'Tilde' }),
+        ),
+      ),
+      el(
+        doc,
+        'div',
+        { className: 'topbar-right' },
+        modelBadge
+          ? el(doc, 'span', { className: 'topbar-badge', dataset: { badge: 'model' }, text: modelBadge })
+          : null,
+        activeTasks > 0
+          ? el(doc, 'button', {
+              className: 'topbar-pill topbar-pill--sage',
+              attrs: { type: 'button', 'aria-label': `${activeTasks} running tasks` },
+              dataset: { pill: 'tasks' },
+              text: `${activeTasks} active`,
+              on: { click: () => store.dispatch({ type: 'rail_set', open: true }) },
+            })
+          : null,
+        el(doc, 'button', {
+          className: 'icon-btn topbar-theme-toggle',
+          attrs: { type: 'button', 'aria-label': `Switch theme (current: ${themeLabel(state.theme)})` },
+          dataset: { action: 'toggle-theme' },
+          text: themeLabel(state.theme),
+          on: { click: () => handleSelectTheme(nextTheme(state.theme)) },
+        }),
+        el(doc, 'button', {
+          className: 'icon-btn topbar-settings-toggle',
+          attrs: { type: 'button', 'aria-label': 'Open settings' },
+          dataset: { action: 'open-settings' },
+          text: 'Settings',
+          on: { click: () => store.dispatch({ type: 'settings_toggle' }) },
+        }),
+      ),
+    );
+  };
+
+  const renderRecoveryView = (): HTMLElement =>
+    el(
+      doc,
+      'main',
+      { className: 'workspace-main recovery-view' },
+      el(
+        doc,
+        'div',
+        { className: 'recovery-card', attrs: { role: 'alert' } },
+        el(doc, 'span', { className: 'empty-tilde', attrs: { 'aria-hidden': 'true' }, text: '~' }),
+        el(doc, 'h1', {
+          className: 'recovery-title',
+          text: 'Session expired — run tilde web to reopen',
+        }),
+        el(doc, 'p', {
+          className: 'recovery-hint',
+          text: 'Your running daemon tasks are unaffected. Open a fresh session from your terminal to reconnect.',
+        }),
+      ),
+    );
+
+  const render = (): void => {
+    if (destroyed) {
+      return;
+    }
+    const state = store.getState();
+
+    const workspace = el(
+      doc,
+      'div',
+      { className: state.railOpen ? 'workspace rail-open' : 'workspace' },
+      renderTopbar(state),
+      renderRail(doc, state, {
+        onSelectConversation: (id) => {
+          store.dispatch({ type: 'rail_set', open: false });
+          void loadConversation(id);
+        },
+        onNewConversation: () => {
+          void handleNewConversation();
+        },
+        onClose: () => store.dispatch({ type: 'rail_set', open: false }),
+      }),
+      el(doc, 'div', {
+        className: 'rail-backdrop',
+        on: { click: () => store.dispatch({ type: 'rail_set', open: false }) },
+      }),
+      state.transportStatus === 'auth_required'
+        ? renderRecoveryView()
+        : renderConversationView(doc, state, {
+            expandedPlanIds,
+            expandedActivityIds,
+            composerDraft,
+            onComposerDraftChange: (value) => {
+              composerDraft = value;
+            },
+            onSendMessage: (text) => {
+              void handleSendMessage(text);
+            },
+            onCancelRun: () => {
+              const activeId = store.getState().activeConversationId;
+              if (activeId) {
+                void transport.call('conversations.cancel', { conversationId: activeId }).catch(() => undefined);
+              }
+            },
+            onSelectModel: (providerId, modelId) => {
+              store.dispatch({ type: 'model_selected', providerId, modelId });
+            },
+            onPlanToggleInspect: (planId) => {
+              if (expandedPlanIds.has(planId)) {
+                expandedPlanIds.delete(planId);
+              } else {
+                expandedPlanIds.add(planId);
+              }
+              render();
+            },
+            onPlanProceed: (planId) => {
+              void handlePlanDecision(planId, 'proceed');
+            },
+            onPlanSkip: (planId) => {
+              void handlePlanDecision(planId, 'skip');
+            },
+            onCopyAttach: (cmd) => copyText(cmd),
+            onToggleActivity: (activityId) => {
+              if (expandedActivityIds.has(activityId)) {
+                expandedActivityIds.delete(activityId);
+              } else {
+                expandedActivityIds.add(activityId);
+              }
+            },
+          }),
+    );
+
+    if (state.settingsOpen && state.transportStatus !== 'auth_required') {
+      workspace.appendChild(
+        renderSettingsDrawer(doc, state, {
+          memoryDraft,
+          memorySaving,
+          memoryError,
+          profileRefreshing,
+          notificationPermission: getNotificationPermission(win),
+          onMemoryDraftChange: (content) => {
+            memoryDraft = content;
+          },
+          onSaveMemory: (content) => {
+            memorySaving = true;
+            memoryError = undefined;
+            render();
+            void transport
+              .call('memory.set', { content })
+              .then(() => {
+                if (destroyed) {
+                  return;
+                }
+                memoryDraft = content;
+                store.dispatch({ type: 'memory_updated', content });
+              })
+              .catch((err: unknown) => {
+                memoryError = errorMessage(err);
+              })
+              .finally(() => {
+                memorySaving = false;
+                render();
+              });
+          },
+          onReloadMemory: () => {
+            memoryError = undefined;
+            void transport
+              .call('memory.get', undefined)
+              .then((res) => {
+                if (destroyed) {
+                  return;
+                }
+                memoryDraft = res.content;
+                store.dispatch({ type: 'memory_updated', content: res.content });
+                render();
+              })
+              .catch((err: unknown) => {
+                memoryError = errorMessage(err);
+                render();
+              });
+          },
+          onRefreshProfile: () => {
+            profileRefreshing = true;
+            render();
+            void transport
+              .call('profile.refresh', undefined)
+              .then((profile) => {
+                if (destroyed) {
+                  return;
+                }
+                store.dispatch({ type: 'profile_updated', profile });
+              })
+              .catch(() => undefined)
+              .finally(() => {
+                profileRefreshing = false;
+                render();
+              });
+          },
+          onSelectDefaultModel: (providerId, modelId) => {
+            void transport
+              .call('config.update', { defaultProvider: providerId, defaultModel: modelId })
+              .then((updated) => {
+                if (destroyed) {
+                  return;
+                }
+                store.dispatch({ type: 'config_updated', config: updated });
+                store.dispatch({ type: 'model_selected', providerId, modelId });
+              })
+              .catch(() => undefined);
+          },
+          onRerunSetup: () => {
+            onboardingStep = 1;
+            onboardingAuthError = undefined;
+            store.dispatch({ type: 'settings_set', open: false });
+            store.dispatch({ type: 'onboarding_set', open: true });
+          },
+          onSelectTheme: handleSelectTheme,
+          onEnableNotifications: () => {
+            const NotificationCtor = getNotificationCtor(win);
+            if (!NotificationCtor || typeof NotificationCtor.requestPermission !== 'function') {
+              return;
+            }
+            void NotificationCtor.requestPermission()
+              .then(() => render())
+              .catch(() => undefined);
+          },
+          onCopyText: copyText,
+          onClose: () => store.dispatch({ type: 'settings_set', open: false }),
+        }),
+      );
+    }
+
+    if (state.onboardingOpen && state.transportStatus !== 'auth_required') {
+      workspace.appendChild(
+        renderOnboarding(doc, state, {
+          step: onboardingStep,
+          authMode: onboardingAuthMode,
+          piAuth: onboardingPiAuth,
+          selectedProviderId: onboardingProviderId,
+          selectedModelId: onboardingModelId,
+          localCandidates,
+          localProbing,
+          localBaseUrl,
+          localError,
+          authError: onboardingAuthError,
+          oauth: oauthView,
+          saving: onboardingSaving,
+          onSelectAuthMode: (mode) => {
+            onboardingAuthMode = mode;
+            onboardingAuthError = undefined;
+            render();
+          },
+          onContinueWithPiAuth: () => {
+            const current = store.getState();
+            const piProviderId = onboardingPiAuth?.providers[0];
+            if (!piProviderId) {
+              return;
+            }
+            const match = current.providers.find((p) => p.providerId === piProviderId);
+            const defaultModel = match?.defaultModel ?? match?.models?.[0] ?? '';
+            void handleContinueToStep2(piProviderId, defaultModel);
+          },
+          onSelectProvider: (providerId) => {
+            onboardingProviderId = providerId;
+            const match = store.getState().providers.find((p) => p.providerId === providerId);
+            onboardingModelId = match?.defaultModel ?? match?.models?.[0];
+            render();
+          },
+          onSelectModel: (modelId) => {
+            onboardingModelId = modelId;
+          },
+          onStartOAuth: (providerId) => {
+            onboardingAuthError = undefined;
+            onboardingProviderId = providerId;
+            void transport
+              .call('auth.startOAuth', { providerId })
+              .then((res) => {
+                if (destroyed) {
+                  return;
+                }
+                oauthView = {
+                  sessionId: res.sessionId,
+                  providerId,
+                  authUrl: res.authUrl,
+                  deviceCode: res.deviceCode,
+                  instructions: res.instructions,
+                  acceptsManualCode: res.acceptsManualCode,
+                  status: 'pending',
+                };
+                store.dispatch({ type: 'oauth_started', sessionId: res.sessionId, providerId });
+                render();
+              })
+              .catch((err: unknown) => {
+                onboardingAuthError = errorMessage(err);
+                render();
+              });
+          },
+          onSubmitOAuthCode: (sessionId, code) => {
+            onboardingAuthError = undefined;
+            void transport
+              .call('auth.submitOAuthCode', { sessionId, code })
+              .catch((err: unknown) => {
+                onboardingAuthError = errorMessage(err);
+                render();
+              });
+          },
+          onCancelOAuth: (sessionId) => {
+            void transport
+              .call('auth.cancelOAuth', { sessionId })
+              .finally(() => {
+                if (destroyed) {
+                  return;
+                }
+                oauthView = undefined;
+                store.dispatch({ type: 'oauth_cleared' });
+                render();
+              });
+          },
+          onSubmitApiKey: (providerId, apiKey) => {
+            onboardingAuthError = undefined;
+            onboardingProviderId = providerId;
+            void transport
+              .call('auth.setApiKey', { providerId, apiKey })
+              .then(() => refreshProviders())
+              .catch((err: unknown) => {
+                onboardingAuthError = errorMessage(err);
+              })
+              .finally(() => {
+                render();
+              });
+          },
+          onProbeLocal: (baseUrl) => {
+            localProbing = true;
+            localError = undefined;
+            if (baseUrl !== undefined) {
+              localBaseUrl = baseUrl;
+            }
+            render();
+            const params = baseUrl
+              ? { endpoints: [{ name: 'Custom', baseUrl }] }
+              : undefined;
+            void transport
+              .call('auth.probeLocal', params)
+              .then((found) => {
+                if (destroyed) {
+                  return;
+                }
+                localCandidates = found;
+                if (found.length === 0) {
+                  localError = 'No OpenAI-compatible local models responded.';
+                }
+              })
+              .catch((err: unknown) => {
+                localError = errorMessage(err);
+              })
+              .finally(() => {
+                localProbing = false;
+                render();
+              });
+          },
+          onSaveLocalCandidate: (candidate) => {
+            onboardingAuthError = undefined;
+            const customId = candidate.providerId ?? slugifyProviderId(candidate.name);
+            const existing = store.getState().config?.customProviders ?? [];
+            const nextProvider: CustomProviderConfig = {
+              id: customId,
+              name: candidate.name,
+              baseUrl: candidate.baseUrl,
+              api: 'openai-completions',
+              models: [candidate.modelId],
+              keyless: true,
+            };
+            const merged = [
+              ...existing.filter((item) => item.id !== customId),
+              nextProvider,
+            ];
+            void transport
+              .call('config.update', {
+                customProviders: merged,
+                defaultProvider: customId,
+                defaultModel: candidate.modelId,
+              })
+              .then(async (updated) => {
+                if (destroyed) {
+                  return;
+                }
+                onboardingProviderId = customId;
+                onboardingModelId = candidate.modelId;
+                store.dispatch({ type: 'config_updated', config: updated });
+                store.dispatch({ type: 'onboarding_set', open: true });
+                await refreshProviders();
+              })
+              .catch((err: unknown) => {
+                onboardingAuthError = errorMessage(err);
+              })
+              .finally(() => {
+                render();
+              });
+          },
+          onContinueToStep2: (defaultProvider, defaultModel) => {
+            void handleContinueToStep2(defaultProvider, defaultModel);
+          },
+          onBackToStep1: () => {
+            onboardingStep = 1;
+            render();
+          },
+          onFinish: () => {
+            onboardingStep = 1;
+            store.dispatch({ type: 'onboarding_set', open: false });
+            focusComposer();
+          },
+          onCopyText: copyText,
+        }),
+      );
+    }
+
+    clearElement(mountRoot);
+    mountRoot.appendChild(workspace);
+  };
+
+  const onVisibilityChange = (): void => {
+    transport.setVisible(!isDocHidden());
+  };
+
+  const onKeyDown = (event: Event): void => {
+    const keyEvent = event as KeyboardEvent;
+    if ((keyEvent.ctrlKey || keyEvent.metaKey) && !keyEvent.shiftKey && !keyEvent.altKey) {
+      const lower = keyEvent.key.toLowerCase();
+      if (lower === 'b') {
+        event.preventDefault();
+        store.dispatch({ type: 'rail_toggle' });
+        return;
+      }
+      if (lower === 'n') {
+        event.preventDefault();
+        void handleNewConversation();
+        return;
+      }
+    }
+    if (keyEvent.key === 'Escape') {
+      const current = store.getState();
+      if (current.settingsOpen) {
+        event.preventDefault();
+        store.dispatch({ type: 'settings_set', open: false });
+      } else if (current.railOpen) {
+        event.preventDefault();
+        store.dispatch({ type: 'rail_set', open: false });
+      }
+    }
+  };
+
+  const unsubStore = store.subscribe(() => render());
+  const unsubStatus = transport.onStatus((status, detail) => {
+    store.dispatch({ type: 'transport_status', status, detail });
+    if (status === 'connected') {
+      transport.setVisible(!isDocHidden());
+      void hydrate();
+    }
+  });
+  const unsubEvents = transport.onEvent((event) => {
+    store.dispatch({ type: 'event', event });
+    if (event.type === 'oauth_completed') {
+      if (oauthView && oauthView.sessionId === event.sessionId) {
+        oauthView = { ...oauthView, status: 'completed', error: undefined };
+      }
+      onboardingProviderId = event.providerId;
+      void refreshProviders().then(() => render());
+    } else if (event.type === 'oauth_failed') {
+      if (oauthView && oauthView.sessionId === event.sessionId) {
+        oauthView = { ...oauthView, status: 'failed', error: event.error };
+      }
+      render();
+    } else {
+      emitBrowserNotification(event);
+    }
+  });
+
+  doc.addEventListener('visibilitychange', onVisibilityChange);
+  doc.addEventListener('keydown', onKeyDown);
+
+  render();
+  transport.setVisible(!isDocHidden());
+  void transport.connect();
+
+  return {
+    destroy(): void {
+      if (destroyed) {
+        return;
+      }
+      destroyed = true;
+      doc.removeEventListener('visibilitychange', onVisibilityChange);
+      doc.removeEventListener('keydown', onKeyDown);
+      unsubStore();
+      unsubStatus();
+      unsubEvents();
+      transport.close();
+      clearElement(mountRoot);
+    },
+  };
+}
+
+if (typeof document !== 'undefined' && document.getElementById('app')) {
+  mountTildeWebApp();
+}
