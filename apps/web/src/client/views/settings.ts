@@ -1,5 +1,4 @@
 import { el } from '../dom.js';
-import { buildShortcutGuide } from '../shortcuts.js';
 import type { ThemePreference, WebAppState } from '../state.js';
 
 export type NotificationPermissionState = 'default' | 'granted' | 'denied' | 'unsupported';
@@ -18,7 +17,6 @@ export interface SettingsCallbacks {
   onRerunSetup(): void;
   onSelectTheme(theme: ThemePreference): void;
   onEnableNotifications(): void;
-  onCopyText(text: string): void;
   onClose(): void;
 }
 
@@ -107,7 +105,6 @@ export function renderSettingsDrawer(
 ): HTMLElement {
   const currentDraft = callbacks.memoryDraft ?? state.memory;
   const isDirty = currentDraft !== state.memory;
-  const guide = buildShortcutGuide(state.profile, 'tilde web --app');
   const permission: NotificationPermissionState = callbacks.notificationPermission ?? 'unsupported';
 
   const memoryTextarea = el(doc, 'textarea', {
@@ -378,28 +375,6 @@ export function renderSettingsDrawer(
             on: { click: () => callbacks.onEnableNotifications() },
           })
         : null,
-    ),
-    el(
-      doc,
-      'div',
-      { className: 'shortcut-box' },
-      el(doc, 'span', {
-        className: 'field-label',
-        text: `Desktop shortcut (${guide.desktopLabel})`,
-      }),
-      el(
-        doc,
-        'div',
-        { className: 'snippet-row' },
-        el(doc, 'code', { className: 'snippet-code', text: guide.snippet }),
-        el(doc, 'button', {
-          className: 'btn btn-secondary',
-          attrs: { type: 'button', 'aria-label': `Copy ${guide.snippet}` },
-          dataset: { action: 'copy-shortcut' },
-          text: 'Copy',
-          on: { click: () => callbacks.onCopyText(guide.snippet) },
-        }),
-      ),
     ),
   );
 

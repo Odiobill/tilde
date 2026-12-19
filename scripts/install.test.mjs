@@ -7,9 +7,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = path.resolve(SCRIPT_DIR, '..');
 const INSTALL_SCRIPT = path.join(SCRIPT_DIR, 'install.sh');
-const ICON_SOURCE = path.join(REPO_ROOT, 'apps', 'web', 'public', 'tilde.svg');
 
 function runInstall(args = [], env = process.env) {
   return spawnSync(INSTALL_SCRIPT, args, {
@@ -42,10 +40,6 @@ async function withTempInstallEnv(fn) {
       XDG_CONFIG_HOME: path.join(homeDir, '.config'),
       PATH: `${fakeBin}:${path.dirname(process.execPath)}:${process.env.PATH ?? '/usr/bin:/bin'}`,
     };
-    delete env.HYPRLAND_INSTANCE_SIGNATURE;
-    delete env.SWAYSOCK;
-    delete env.XDG_CURRENT_DESKTOP;
-    delete env.DESKTOP_SESSION;
 
     await fn({ tmpDir, homeDir, prefixDir, npmLog, env });
   } finally {
@@ -61,20 +55,22 @@ test('install.sh is executable and passes sh -n syntax check', async () => {
   assert.equal(check.status, 0, check.stderr);
 });
 
-test('--help exits 0 and documents key flags', () => {
+test('--help exits 0 and documents unified installer flags only', () => {
   const result = runInstall(['--help']);
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /--desktop/);
-  assert.match(result.stdout, /--headless/);
-  assert.match(result.stdout, /--print-desktop/);
-  assert.match(result.stdout, /--print-unit/);
   assert.match(result.stdout, /--prefix/);
   assert.match(result.stdout, /--no-systemd/);
+  assert.match(result.stdout, /--print-unit/);
+  assert.doesNotMatch(result.stdout, /--desktop/);
+  assert.doesNotMatch(result.stdout, /--headless/);
+  assert.doesNotMatch(result.stdout, /--print-desktop/);
 });
 
 test('unknown flags exit 2', () => {
-  const result = runInstall(['--bogus']);
-  assert.equal(result.status, 2);
+  for (const flag of ['--bogus', '--headless', '--desktop', '--print-desktop']) {
+    const result = runInstall([flag]);
+    assert.equal(result.status, 2, `expected exit 2 for ${flag}`);
+  }
 });
 
 test('--print-unit renders the systemd user unit for the given prefix', () => {
@@ -87,73 +83,17 @@ test('--print-unit renders the systemd user unit for the given prefix', () => {
   assert.match(result.stdout, /WantedBy=default\.target/);
 });
 
-test('--print-desktop renders tilde.desktop for the given prefix', () => {
-  const result = runInstall(['--print-desktop', '--prefix', '/opt/t/']);
-  assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /\[Desktop Entry\]/);
-  assert.match(result.stdout, /^Name=Tilde$/m);
-  assert.match(result.stdout, /^Comment=Local Linux personal assistant$/m);
-  assert.match(result.stdout, /^Exec=\/opt\/t\/bin\/tilde web --app$/m);
-  assert.match(result.stdout, /^Icon=tilde$/m);
-  assert.match(result.stdout, /^Terminal=false$/m);
-  assert.match(result.stdout, /^Type=Application$/m);
-  assert.match(result.stdout, /^Categories=Utility;System;$/m);
-  assert.match(result.stdout, /^StartupWMClass=tilde$/m);
-});
-
-test('--print-desktop quotes paths containing spaces and escapes field codes', () => {
-  const result = runInstall(['--print-desktop', '--prefix', '/opt/my tilde']);
-  assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /^Exec="\/opt\/my tilde\/bin\/tilde" web --app$/m);
-
-  const percent = runInstall(['--print-desktop', '--prefix', '/opt/100%tilde']);
-  assert.equal(percent.status, 0, percent.stderr);
-  assert.match(percent.stdout, /^Exec=\/opt\/100%%tilde\/bin\/tilde web --app$/m);
-
-  const backslash = runInstall(['--print-desktop', '--prefix', '/opt/a\\b']);
-  assert.equal(backslash.status, 0, backslash.stderr);
-  assert.match(backslash.stdout, /^Exec="\/opt\/a\\\\\\\\b\/bin\/tilde" web --app$/m);
-
-  const dollar = runInstall(['--print-desktop', '--prefix', '/opt/$home']);
-  assert.equal(dollar.status, 0, dollar.stderr);
-  assert.match(dollar.stdout, /^Exec="\/opt\/\\\\\$home\/bin\/tilde" web --app$/m);
-
-  const quote = runInstall(['--print-desktop', '--prefix', '/opt/a"b']);
-  assert.equal(quote.status, 0, quote.stderr);
-  assert.match(quote.stdout, /^Exec="\/opt\/a\\\\"b\/bin\/tilde" web --app$/m);
-
-  const backtick = runInstall(['--print-desktop', '--prefix', '/opt/a`b']);
-  assert.equal(backtick.status, 0, backtick.stderr);
-  assert.match(backtick.stdout, /^Exec="\/opt\/a\\\\`b\/bin\/tilde" web --app$/m);
-});
-
-test('--desktop installs pure-TS web workspace, tilde.desktop, tilde.svg, and prints shortcut hint', async () => {
+test('unified install copies pure-TS workspaces including apps/web/public and skips desktop files', async () => {
   await withTempInstallEnv(async ({ prefixDir, npmLog, env }) => {
-    const result = runInstall(['--desktop', '--prefix', prefixDir, '--no-systemd'], {
-      ...env,
-      XDG_CURRENT_DESKTOP: 'Hyprland',
-    });
+    const result = runInstall(['--prefix', prefixDir, '--no-systemd'], env);
     assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
 
-    const desktopPath = path.join(prefixDir, 'share', 'applications', 'tilde.desktop');
-    const iconPath = path.join(prefixDir, 'share', 'icons', 'hicolor', 'scalable', 'apps', 'tilde.svg');
-    const [desktopStat, iconStat, desktopContent, iconContent, expectedIcon, npmCalls] =
-      await Promise.all([
-        fs.stat(desktopPath),
-        fs.stat(iconPath),
-        fs.readFile(desktopPath, 'utf8'),
-        fs.readFile(iconPath, 'utf8'),
-        fs.readFile(ICON_SOURCE, 'utf8'),
-        fs.readFile(npmLog, 'utf8'),
-      ]);
-
-    assert.equal(desktopStat.mode & 0o777, 0o644);
-    assert.equal(iconStat.mode & 0o777, 0o644);
-    assert.match(desktopContent, new RegExp(`^Exec=${prefixDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/bin/tilde web --app$`, 'm'));
-    assert.match(desktopContent, /^Icon=tilde$/m);
-    assert.equal(iconContent, expectedIcon);
-
     for (const relPath of [
+      'lib/tilde/packages/protocol/package.json',
+      'lib/tilde/packages/linux/package.json',
+      'lib/tilde/packages/core/package.json',
+      'lib/tilde/apps/daemon/package.json',
+      'lib/tilde/apps/cli/package.json',
       'lib/tilde/apps/web/package.json',
       'lib/tilde/apps/web/dist/server/main.js',
       'lib/tilde/apps/web/public/index.html',
@@ -164,22 +104,6 @@ test('--desktop installs pure-TS web workspace, tilde.desktop, tilde.svg, and pr
       await fs.access(path.join(prefixDir, relPath));
     }
 
-    assert.match(npmCalls, /ci --ignore-scripts/);
-    assert.match(npmCalls, /run build/);
-    assert.match(npmCalls, /ci --omit=dev --ignore-scripts/);
-    assert.match(result.stdout, /Hyprland/);
-    assert.match(result.stdout, /web --app/);
-  });
-});
-
-test('--headless installs apps/web but skips tilde.desktop and tilde.svg', async () => {
-  await withTempInstallEnv(async ({ prefixDir, env }) => {
-    const result = runInstall(['--headless', '--prefix', prefixDir, '--no-systemd'], env);
-    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
-
-    await fs.access(path.join(prefixDir, 'lib/tilde/apps/web/dist/server/main.js'));
-    await fs.access(path.join(prefixDir, 'lib/tilde/apps/web/public/tilde.svg'));
-
     await assert.rejects(
       fs.access(path.join(prefixDir, 'share', 'applications', 'tilde.desktop')),
       { code: 'ENOENT' },
@@ -188,6 +112,13 @@ test('--headless installs apps/web but skips tilde.desktop and tilde.svg', async
       fs.access(path.join(prefixDir, 'share', 'icons', 'hicolor', 'scalable', 'apps', 'tilde.svg')),
       { code: 'ENOENT' },
     );
+
+    const npmCalls = await fs.readFile(npmLog, 'utf8');
+    assert.match(npmCalls, /ci --ignore-scripts/);
+    assert.match(npmCalls, /run build/);
+    assert.match(npmCalls, /ci --omit=dev --ignore-scripts/);
+    assert.doesNotMatch(result.stdout, /web --app/);
+    assert.doesNotMatch(result.stdout, /tilde\.desktop/);
   });
 });
 

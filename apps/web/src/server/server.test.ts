@@ -327,35 +327,10 @@ async function openRawWs(
   });
 }
 
-async function authenticateWithBootstrap(server: WebBridgeServer): Promise<string> {
-  const bootstrapUrl = server.mintBootstrapUrl();
-  assert.match(bootstrapUrl, new RegExp(`^http://127\\.0\\.0\\.1:${server.port}/#code=[A-Za-z0-9_-]+$`));
-  const code = new URL(bootstrapUrl).hash.slice('#code='.length);
-  const res = await rawHttpRequest(server.port, {
-    method: 'POST',
-    path: '/api/auth/session',
-    headers: {
-      Host: `127.0.0.1:${server.port}`,
-      Origin: `http://127.0.0.1:${server.port}`,
-      'Sec-Fetch-Site': 'same-origin',
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({ code }),
-  });
-  assert.equal(res.status, 200);
-  const setCookie = res.headers['set-cookie']?.[0];
-  assert.ok(setCookie);
-  assert.match(setCookie, /tilde_session=[A-Za-z0-9_-]+/);
-  assert.match(setCookie, /HttpOnly/i);
-  assert.match(setCookie, /SameSite=Strict/i);
-  assert.match(setCookie, /Path=\//);
-  return setCookie.split(';', 1)[0]!;
-}
-
 const cleanupFns: Array<() => Promise<void>> = [];
 
 async function setupServer(options?: {
-  bootstrapTtlMs?: number;
+  version?: string;
   handler?: (
     conn: FakeDaemonConnection,
     method: TildeRpcMethod,
@@ -392,7 +367,7 @@ async function setupServer(options?: {
     paths,
     publicDir,
     clientDistDir,
-    bootstrapTtlMs: options?.bootstrapTtlMs,
+    version: options?.version,
     notifications: false,
     connectDaemonFn: daemon.connectDaemonFn,
   });
@@ -415,10 +390,9 @@ afterEach(async () => {
 describe('createWebBridgeServer', () => {
   it('rejects DNS rebinding Host header with 421 on HTTP and closes TCP on WS upgrade', async () => {
     const { server } = await setupServer();
-    const cookie = await authenticateWithBootstrap(server);
 
     const httpRes = await rawHttpRequest(server.port, {
-      path: '/api/auth/status',
+      path: '/api/health',
       headers: { Host: `evil.com:${server.port}` },
     });
     assert.equal(httpRes.status, 421);
@@ -432,36 +406,59 @@ describe('createWebBridgeServer', () => {
     const wsRes = await openRawWs(server.port, {
       Host: `evil.com:${server.port}`,
       Origin: `http://127.0.0.1:${server.port}`,
-      Cookie: cookie,
     });
     assert.equal(wsRes.closedWithoutResponse, true);
     assert.equal(wsRes.statusLine, '');
   });
 
-  it('rejects /api/auth/session and /ws with missing or mismatched Origin (403) and rejects /api/internal/bootstrap when Origin header is present (403)', async () => {
+  it('serves GET /api/health with exact Host check and returns 404 for removed auth/bootstrap routes', async () => {
+    const { server } = await setupServer({ version: '9.9.9-test' });
+
+    const healthRes = await rawHttpRequest(server.port, {
+      path: '/api/health',
+      headers: { Host: `127.0.0.1:${server.port}` },
+    });
+    assert.equal(healthRes.status, 200);
+    assert.equal(healthRes.body.includes(server.adminSecret), false);
+    assert.equal(healthRes.headers['x-content-type-options'], 'nosniff');
+    assert.equal(healthRes.headers['cache-control'], 'no-store');
+    assert.deepEqual(JSON.parse(healthRes.body), {
+      ok: true,
+      pid: process.pid,
+      version: '9.9.9-test',
+    });
+
+    const healthPost = await rawHttpRequest(server.port, {
+      method: 'POST',
+      path: '/api/health',
+      headers: { Host: `127.0.0.1:${server.port}` },
+    });
+    assert.equal(healthPost.status, 405);
+
+    for (const [method, route] of [
+      ['GET', '/api/auth/status'],
+      ['POST', '/api/auth/session'],
+      ['POST', '/api/auth/logout'],
+      ['POST', '/api/internal/bootstrap'],
+    ] as const) {
+      const removedRes = await rawHttpRequest(server.port, {
+        method,
+        path: route,
+        headers: {
+          Host: `127.0.0.1:${server.port}`,
+          Authorization: `Bearer ${server.adminSecret}`,
+        },
+      });
+      assert.equal(removedRes.status, 404, `Expected 404 for ${method} ${route}`);
+    }
+  });
+
+  it('rejects /ws with missing/mismatched Origin or cross-site Sec-Fetch-Site (403) and guards /api/internal/shutdown', async () => {
     const { server } = await setupServer();
-    const cookie = await authenticateWithBootstrap(server);
-    const code = new URL(server.mintBootstrapUrl()).hash.slice('#code='.length);
 
     for (const badOrigin of [undefined, 'https://127.0.0.1:' + server.port, 'http://evil.com']) {
-      const headers: Record<string, string> = {
-        Host: `127.0.0.1:${server.port}`,
-        'Content-Type': 'application/json',
-      };
-      if (badOrigin !== undefined) {
-        headers.Origin = badOrigin;
-      }
-      const sessionRes = await rawHttpRequest(server.port, {
-        method: 'POST',
-        path: '/api/auth/session',
-        headers,
-        body: JSON.stringify({ code }),
-      });
-      assert.equal(sessionRes.status, 403);
-
       const wsHeaders: Record<string, string> = {
         Host: `127.0.0.1:${server.port}`,
-        Cookie: cookie,
       };
       if (badOrigin !== undefined) {
         wsHeaders.Origin = badOrigin;
@@ -470,23 +467,18 @@ describe('createWebBridgeServer', () => {
       assert.match(wsRes.statusLine, /^HTTP\/1\.1 403 /);
     }
 
-    // Sec-Fetch-Site cross-site rejection
-    const crossSiteRes = await rawHttpRequest(server.port, {
-      method: 'POST',
-      path: '/api/auth/session',
-      headers: {
-        Host: `127.0.0.1:${server.port}`,
-        Origin: `http://127.0.0.1:${server.port}`,
-        'Sec-Fetch-Site': 'cross-site',
-      },
-      body: JSON.stringify({ code }),
+    // Sec-Fetch-Site cross-site rejection on /ws
+    const crossSiteWs = await openRawWs(server.port, {
+      Host: `127.0.0.1:${server.port}`,
+      Origin: `http://127.0.0.1:${server.port}`,
+      'Sec-Fetch-Site': 'cross-site',
     });
-    assert.equal(crossSiteRes.status, 403);
+    assert.match(crossSiteWs.statusLine, /^HTTP\/1\.1 403 /);
 
-    // Internal routes MUST reject any Origin header with 403.
+    // Internal shutdown route MUST reject any Origin header with 403.
     const internalWithOrigin = await rawHttpRequest(server.port, {
       method: 'POST',
-      path: '/api/internal/bootstrap',
+      path: '/api/internal/shutdown',
       headers: {
         Host: `127.0.0.1:${server.port}`,
         Origin: `http://127.0.0.1:${server.port}`,
@@ -498,106 +490,31 @@ describe('createWebBridgeServer', () => {
     // Missing or wrong Bearer token returns 401.
     const internalNoAuth = await rawHttpRequest(server.port, {
       method: 'POST',
-      path: '/api/internal/bootstrap',
+      path: '/api/internal/shutdown',
       headers: {
         Host: `127.0.0.1:${server.port}`,
       },
     });
     assert.equal(internalNoAuth.status, 401);
 
-    // Valid internal bootstrap request succeeds and never exposes adminSecret.
-    const internalOk = await rawHttpRequest(server.port, {
+    const internalWrongAuth = await rawHttpRequest(server.port, {
       method: 'POST',
-      path: '/api/internal/bootstrap',
+      path: '/api/internal/shutdown',
       headers: {
         Host: `127.0.0.1:${server.port}`,
-        Authorization: `Bearer ${server.adminSecret}`,
+        Authorization: 'Bearer wrong-token',
       },
     });
-    assert.equal(internalOk.status, 200);
-    assert.equal(internalOk.body.includes(server.adminSecret), false);
-    const payload = JSON.parse(internalOk.body) as { code: string; url: string; expiresAt: number };
-    assert.ok(payload.code);
-    assert.equal(payload.url, `http://127.0.0.1:${server.port}/#code=${payload.code}`);
+    assert.equal(internalWrongAuth.status, 401);
   });
 
-  it('rejects unauthenticated /ws upgrade with 401 and replays/expired bootstrap codes with 401', async () => {
-    const { server } = await setupServer({ bootstrapTtlMs: 30 });
-
-    const wsUnauth = await openRawWs(server.port, {
-      Host: `127.0.0.1:${server.port}`,
-      Origin: `http://127.0.0.1:${server.port}`,
-    });
-    assert.match(wsUnauth.statusLine, /^HTTP\/1\.1 401 /);
-
-    // Single-use replay fails with 401.
-    const firstCode = new URL(server.mintBootstrapUrl()).hash.slice('#code='.length);
-    const firstExchange = await rawHttpRequest(server.port, {
-      method: 'POST',
-      path: '/api/auth/session',
-      headers: {
-        Host: `127.0.0.1:${server.port}`,
-        Origin: `http://127.0.0.1:${server.port}`,
-      },
-      body: JSON.stringify({ code: firstCode }),
-    });
-    assert.equal(firstExchange.status, 200);
-
-    const replayExchange = await rawHttpRequest(server.port, {
-      method: 'POST',
-      path: '/api/auth/session',
-      headers: {
-        Host: `127.0.0.1:${server.port}`,
-        Origin: `http://127.0.0.1:${server.port}`,
-      },
-      body: JSON.stringify({ code: firstCode }),
-    });
-    assert.equal(replayExchange.status, 401);
-    assert.equal(replayExchange.body.includes(firstCode), false);
-
-    // Expired bootstrap code fails with 401.
-    const expiringCode = new URL(server.mintBootstrapUrl()).hash.slice('#code='.length);
-    await new Promise((resolve) => setTimeout(resolve, 60));
-    const expiredExchange = await rawHttpRequest(server.port, {
-      method: 'POST',
-      path: '/api/auth/session',
-      headers: {
-        Host: `127.0.0.1:${server.port}`,
-        Origin: `http://127.0.0.1:${server.port}`,
-      },
-      body: JSON.stringify({ code: expiringCode }),
-    });
-    assert.equal(expiredExchange.status, 401);
-
-    // Oversized body (> 4 KiB) rejected with 413.
-    const bigRes = await rawHttpRequest(server.port, {
-      method: 'POST',
-      path: '/api/auth/session',
-      headers: {
-        Host: `127.0.0.1:${server.port}`,
-        Origin: `http://127.0.0.1:${server.port}`,
-      },
-      body: JSON.stringify({ code: 'x'.repeat(5000) }),
-    });
-    assert.equal(bigRes.status, 413);
-  });
-
-  it('exchanges single-use bootstrap code for HttpOnly SameSite=Strict cookie and bridges 1:1 RPC + streaming events over /ws', async () => {
+  it('upgrades /ws directly with valid Host/Origin/Sec-Fetch-Site (no cookie) and bridges 1:1 RPC + streaming events', async () => {
     const { server, daemon } = await setupServer();
-    const cookie = await authenticateWithBootstrap(server);
-
-    const statusBefore = await rawHttpRequest(server.port, {
-      path: '/api/auth/status',
-      headers: { Host: `127.0.0.1:${server.port}`, Cookie: cookie },
-    });
-    assert.equal(statusBefore.status, 200);
-    assert.deepEqual(JSON.parse(statusBefore.body), { authenticated: true });
 
     const { statusLine, ws } = await openRawWs(server.port, {
       Host: `127.0.0.1:${server.port}`,
       Origin: `http://127.0.0.1:${server.port}`,
       'Sec-Fetch-Site': 'same-origin',
-      Cookie: cookie,
     });
     assert.match(statusLine, /^HTTP\/1\.1 101 /);
     assert.ok(ws);
@@ -638,41 +555,18 @@ describe('createWebBridgeServer', () => {
     assert.equal((eventMsg.params as { type: string; delta: string }).delta, 'hi');
 
     ws.close();
-
-    // Logout revokes session and clears cookie.
-    const logoutRes = await rawHttpRequest(server.port, {
-      method: 'POST',
-      path: '/api/auth/logout',
-      headers: {
-        Host: `127.0.0.1:${server.port}`,
-        Origin: `http://127.0.0.1:${server.port}`,
-        Cookie: cookie,
-      },
-    });
-    assert.equal(logoutRes.status, 200);
-    assert.match(logoutRes.headers['set-cookie']?.[0] ?? '', /Max-Age=0/i);
-
-    const statusAfter = await rawHttpRequest(server.port, {
-      path: '/api/auth/status',
-      headers: { Host: `127.0.0.1:${server.port}`, Cookie: cookie },
-    });
-    assert.deepEqual(JSON.parse(statusAfter.body), { authenticated: false });
   });
 
   it('closing a WebSocket immediately closes its dedicated daemon connection and isolates connection-scoped oauth_completed events between two concurrent WS clients', async () => {
     const { server, daemon } = await setupServer();
-    const cookie1 = await authenticateWithBootstrap(server);
-    const cookie2 = await authenticateWithBootstrap(server);
 
     const client1 = await openRawWs(server.port, {
       Host: `127.0.0.1:${server.port}`,
       Origin: `http://127.0.0.1:${server.port}`,
-      Cookie: cookie1,
     });
     const client2 = await openRawWs(server.port, {
       Host: `127.0.0.1:${server.port}`,
       Origin: `http://127.0.0.1:${server.port}`,
-      Cookie: cookie2,
     });
     assert.ok(client1.ws && client2.ws);
 
@@ -787,11 +681,9 @@ describe('createWebBridgeServer', () => {
     });
     capturedAdminSecret = server.adminSecret;
 
-    const cookie = await authenticateWithBootstrap(server);
     const { ws } = await openRawWs(server.port, {
       Host: `127.0.0.1:${server.port}`,
       Origin: `http://127.0.0.1:${server.port}`,
-      Cookie: cookie,
     });
     assert.ok(ws);
 
@@ -935,11 +827,9 @@ describe('createWebBridgeServer', () => {
 
     // Connect a hidden WS client and emit a new event on BOTH observer and WS daemon connections:
     // notify-send must fire exactly once (observer only, not per-WS).
-    const cookie = await authenticateWithBootstrap(server);
     const { ws } = await openRawWs(server.port, {
       Host: `127.0.0.1:${server.port}`,
       Origin: `http://127.0.0.1:${server.port}`,
-      Cookie: cookie,
     });
     assert.ok(ws);
     ws.sendJson({ jsonrpc: '2.0', method: 'bridge.visibility', params: { visible: false } });

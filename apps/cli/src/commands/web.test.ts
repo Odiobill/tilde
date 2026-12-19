@@ -12,7 +12,6 @@ import { stopDaemon } from '../autostart.js';
 import { createCliContext, ExitCode, type CliContext } from '../context.js';
 import { runCli } from '../main.js';
 import { makeTempPaths } from '../test-helpers.js';
-import { openWebUrl } from '../web-launcher.js';
 import { resolveWebBridgeEntry, runWebCommand } from './web.js';
 
 interface CleanupEntry {
@@ -105,32 +104,33 @@ async function createDeadPid(): Promise<number> {
   return pid;
 }
 
-async function exchangeBootstrapCode(baseUrl: string, code: string): Promise<number> {
+async function fetchHealth(baseUrl: string): Promise<{ status: number; body: Record<string, unknown> }> {
   const parsed = new URL(baseUrl);
-  const body = JSON.stringify({ code });
-  return await new Promise<number>((resolve, reject) => {
+  return await new Promise((resolve, reject) => {
     const req = http.request(
       {
         hostname: '127.0.0.1',
         port: Number(parsed.port),
-        path: '/api/auth/session',
-        method: 'POST',
+        path: '/api/health',
+        method: 'GET',
         agent: false,
         headers: {
           Host: parsed.host,
-          Origin: `http://${parsed.host}`,
-          'Sec-Fetch-Site': 'same-origin',
-          'Content-Type': 'application/json',
-          'Content-Length': String(Buffer.byteLength(body)),
         },
       },
       (res) => {
-        res.resume();
-        res.once('end', () => resolve(res.statusCode ?? 0));
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.once('end', () => {
+          resolve({
+            status: res.statusCode ?? 0,
+            body: JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>,
+          });
+        });
       },
     );
     req.once('error', reject);
-    req.end(body);
+    req.end();
   });
 }
 
@@ -141,9 +141,7 @@ afterEach(async () => {
       await runWebCommand(ctx, {
         kind: 'web',
         action: 'stop',
-        app: false,
         foreground: false,
-        noOpen: false,
         json: false,
       });
     } catch {
@@ -161,126 +159,6 @@ afterEach(async () => {
   }
 });
 
-describe('openWebUrl', () => {
-  it('openWebUrl prefers Chromium-family --app flag, falls back to xdg-open, and returns none over SSH or headless', async () => {
-    const url = 'http://127.0.0.1:4321/#code=secret-code';
-    const spawned: Array<{ cmd: string; args: string[] }> = [];
-
-    // Headless: neither DISPLAY nor WAYLAND_DISPLAY
-    const headlessResult = await openWebUrl(url, {
-      app: true,
-      env: {},
-      findExecutableFn: async () => '/usr/bin/chromium',
-      spawnDetachedFn: (cmd, args) => {
-        spawned.push({ cmd, args });
-      },
-    });
-    assert.deepEqual(headlessResult, { launched: false, method: 'none' });
-    assert.equal(spawned.length, 0);
-
-    // SSH session even when DISPLAY is present
-    const sshResult = await openWebUrl(url, {
-      app: true,
-      env: { DISPLAY: ':0', SSH_CONNECTION: '10.0.0.1 54321 10.0.0.2 22' },
-      findExecutableFn: async () => '/usr/bin/chromium',
-      spawnDetachedFn: (cmd, args) => {
-        spawned.push({ cmd, args });
-      },
-    });
-    assert.deepEqual(sshResult, { launched: false, method: 'none' });
-    assert.equal(spawned.length, 0);
-
-    // Chromium-family preference order (WAYLAND_DISPLAY only)
-    const chromeResult = await openWebUrl(url, {
-      app: true,
-      env: { WAYLAND_DISPLAY: 'wayland-0' },
-      findExecutableFn: async (name) => {
-        if (name === 'google-chrome' || name === 'vivaldi' || name === 'xdg-open') {
-          return `/usr/bin/${name}`;
-        }
-        return undefined;
-      },
-      spawnDetachedFn: (cmd, args) => {
-        spawned.push({ cmd, args });
-      },
-    });
-    assert.deepEqual(chromeResult, {
-      launched: true,
-      method: 'app',
-      browser: 'google-chrome',
-    });
-    assert.deepEqual(spawned.pop(), {
-      cmd: '/usr/bin/google-chrome',
-      args: [`--app=${url}`],
-    });
-
-    // Fallback to xdg-open when no Chromium-family browser is installed
-    const fallbackResult = await openWebUrl(url, {
-      app: true,
-      env: { DISPLAY: ':0' },
-      findExecutableFn: async (name) => (name === 'xdg-open' ? '/usr/bin/xdg-open' : undefined),
-      spawnDetachedFn: (cmd, args) => {
-        spawned.push({ cmd, args });
-      },
-    });
-    assert.deepEqual(fallbackResult, { launched: true, method: 'xdg-open' });
-    assert.deepEqual(spawned.pop(), {
-      cmd: '/usr/bin/xdg-open',
-      args: [url],
-    });
-
-    // app: false uses xdg-open directly
-    const plainOpenResult = await openWebUrl(url, {
-      app: false,
-      env: { DISPLAY: ':0' },
-      findExecutableFn: async (name) => `/usr/bin/${name}`,
-      spawnDetachedFn: (cmd, args) => {
-        spawned.push({ cmd, args });
-      },
-    });
-    assert.deepEqual(plainOpenResult, { launched: true, method: 'xdg-open' });
-    assert.deepEqual(spawned.pop(), {
-      cmd: '/usr/bin/xdg-open',
-      args: [url],
-    });
-
-    // Fallback to xdg-open when browser spawn throws synchronously
-    const throwFallbackResult = await openWebUrl(url, {
-      app: true,
-      env: { DISPLAY: ':0' },
-      findExecutableFn: async (name) => {
-        if (name === 'chromium' || name === 'xdg-open') {
-          return `/usr/bin/${name}`;
-        }
-        return undefined;
-      },
-      spawnDetachedFn: (cmd, args) => {
-        if (cmd.endsWith('/chromium')) {
-          throw new Error('ENOEXEC');
-        }
-        spawned.push({ cmd, args });
-      },
-    });
-    assert.deepEqual(throwFallbackResult, { launched: true, method: 'xdg-open' });
-    assert.deepEqual(spawned.pop(), {
-      cmd: '/usr/bin/xdg-open',
-      args: [url],
-    });
-
-    // Returns none when nothing is available
-    const noneResult = await openWebUrl(url, {
-      app: true,
-      env: { DISPLAY: ':0' },
-      findExecutableFn: async () => undefined,
-      spawnDetachedFn: (cmd, args) => {
-        spawned.push({ cmd, args });
-      },
-    });
-    assert.deepEqual(noneResult, { launched: false, method: 'none' });
-    assert.equal(spawned.length, 0);
-  });
-});
-
 describe('tilde web command', () => {
   it('resolveWebBridgeEntry honors TILDE_WEB_ENTRY and defaults to @tilde/web dist/server/main.js', () => {
     assert.equal(resolveWebBridgeEntry({ TILDE_WEB_ENTRY: '/tmp/custom-web.mjs' }), '/tmp/custom-web.mjs');
@@ -288,27 +166,23 @@ describe('tilde web command', () => {
     assert.ok(resolved.endsWith(path.join('dist', 'server', 'main.js')));
   });
 
-  it('tilde web starts bridge, reuses running bridge on second invocation minting a new bootstrap code, and stops cleanly', async () => {
+  it('tilde web starts bridge, reuses running bridge on second invocation, serves /api/health, and stops cleanly', async () => {
     const { paths, env } = await makeTestEnv();
 
     // First start
     const first = makeCtx(env, paths);
-    const firstCode = await runCli(['web', '--no-open', '--json'], first.ctx);
+    const firstCode = await runCli(['web', '--json'], first.ctx);
     assert.equal(firstCode, ExitCode.Ok, first.getStderr());
 
     const firstPayload = JSON.parse(first.getStdout()) as {
       running: boolean;
       pid: number;
       url: string;
-      bootstrapUrl: string;
-      reused: boolean;
-      launched: boolean;
-      method: string;
+      started: boolean;
     };
+    assert.deepEqual(Object.keys(firstPayload).sort(), ['pid', 'running', 'started', 'url']);
     assert.equal(firstPayload.running, true);
-    assert.equal(firstPayload.reused, false);
-    assert.equal(firstPayload.launched, false);
-    assert.equal(firstPayload.method, 'none');
+    assert.equal(firstPayload.started, true);
     assert.match(firstPayload.url, /^http:\/\/127\.0\.0\.1:\d+$/);
 
     const state = await readWebState(paths);
@@ -321,26 +195,24 @@ describe('tilde web command', () => {
     const logStat = await fs.stat(path.join(paths.dataDir, 'web.log'));
     assert.equal(logStat.mode & 0o777, 0o600);
 
-    const code1 = new URL(firstPayload.bootstrapUrl).hash.replace(/^#code=/, '');
-    assert.ok(code1.length > 0);
-    assert.equal(await exchangeBootstrapCode(firstPayload.url, code1), 200);
+    const health = await fetchHealth(firstPayload.url);
+    assert.equal(health.status, 200);
+    assert.equal(health.body.ok, true);
+    assert.equal(health.body.pid, firstPayload.pid);
 
-    // Second invocation reuses running bridge and mints a distinct bootstrap code
+    // Second invocation reuses running bridge and prints started: false
     const second = makeCtx(env, paths);
-    const secondCode = await runCli(['web', '--no-open', '--json'], second.ctx);
+    const secondCode = await runCli(['web', '--json'], second.ctx);
     assert.equal(secondCode, ExitCode.Ok, second.getStderr());
 
     const secondPayload = JSON.parse(second.getStdout()) as typeof firstPayload;
-    assert.equal(secondPayload.running, true);
-    assert.equal(secondPayload.reused, true);
-    assert.equal(secondPayload.pid, firstPayload.pid);
-    assert.equal(secondPayload.url, firstPayload.url);
+    assert.deepEqual(secondPayload, {
+      running: true,
+      pid: firstPayload.pid,
+      url: firstPayload.url,
+      started: false,
+    });
     assert.equal(second.getStdout().includes(state.adminSecret), false);
-
-    const code2 = new URL(secondPayload.bootstrapUrl).hash.replace(/^#code=/, '');
-    assert.ok(code2.length > 0);
-    assert.notEqual(code2, code1);
-    assert.equal(await exchangeBootstrapCode(secondPayload.url, code2), 200);
 
     // Stop cleanly
     const stop = makeCtx(env, paths);
@@ -358,6 +230,19 @@ describe('tilde web command', () => {
     const stopAgain = makeCtx(env, paths);
     assert.equal(await runCli(['web', 'stop'], stopAgain.ctx), ExitCode.Ok);
     assert.match(stopAgain.getStdout(), /not running/i);
+  });
+
+  it('tilde web prints the plain URL on start and reuse without launching a browser', async () => {
+    const { paths, env } = await makeTestEnv();
+
+    const first = makeCtx(env, paths);
+    assert.equal(await runCli(['web'], first.ctx), ExitCode.Ok, first.getStderr());
+    const firstOut = first.getStdout();
+    assert.match(firstOut, /^http:\/\/127\.0\.0\.1:\d+\n$/);
+
+    const second = makeCtx(env, paths);
+    assert.equal(await runCli(['web'], second.ctx), ExitCode.Ok, second.getStderr());
+    assert.equal(second.getStdout(), firstOut);
   });
 
   it('tilde web recovers cleanly when web.json points to a dead PID (stale state)', async () => {
@@ -381,7 +266,7 @@ describe('tilde web command', () => {
     assert.equal(status.getStdout().includes(staleSecret), false);
     assert.equal(await readWebState(paths), undefined);
 
-    // open/start also recovers cleanly from dead PID web.json
+    // start also recovers cleanly from dead PID web.json
     await writeWebState(paths, {
       pid: deadPid,
       port: 49124,
@@ -391,19 +276,19 @@ describe('tilde web command', () => {
     });
 
     const start = makeCtx(env, paths);
-    const startExit = await runCli(['web', '--no-open', '--json'], start.ctx);
+    const startExit = await runCli(['web', '--json'], start.ctx);
     assert.equal(startExit, ExitCode.Ok, start.getStderr());
 
     const payload = JSON.parse(start.getStdout()) as {
       running: boolean;
       pid: number;
-      reused: boolean;
-      bootstrapUrl: string;
+      url: string;
+      started: boolean;
     };
     assert.equal(payload.running, true);
-    assert.equal(payload.reused, false);
+    assert.equal(payload.started, true);
     assert.notEqual(payload.pid, deadPid);
-    assert.ok(payload.bootstrapUrl.includes('#code='));
+    assert.match(payload.url, /^http:\/\/127\.0\.0\.1:\d+$/);
     assert.equal(start.getStdout().includes(staleSecret), false);
   });
 
@@ -424,16 +309,16 @@ describe('tilde web command', () => {
       });
 
       const start = makeCtx(env, paths);
-      const startExit = await runCli(['web', '--no-open', '--json'], start.ctx);
+      const startExit = await runCli(['web', '--json'], start.ctx);
       assert.equal(startExit, ExitCode.Ok, start.getStderr());
 
       const payload = JSON.parse(start.getStdout()) as {
         running: boolean;
         pid: number;
-        reused: boolean;
+        started: boolean;
       };
       assert.equal(payload.running, true);
-      assert.equal(payload.reused, false);
+      assert.equal(payload.started, true);
       assert.notEqual(payload.pid, sleeper.pid);
     } finally {
       sleeper.kill('SIGKILL');
@@ -444,13 +329,13 @@ describe('tilde web command', () => {
     const { paths, env } = await makeTestEnv();
 
     const first = makeCtx(env, paths);
-    assert.equal(await runCli(['web', '--no-open', '--json'], first.ctx), ExitCode.Ok, first.getStderr());
+    assert.equal(await runCli(['web', '--json'], first.ctx), ExitCode.Ok, first.getStderr());
     const firstPayload = JSON.parse(first.getStdout()) as { pid: number; url: string };
     const runningPort = Number(new URL(firstPayload.url).port);
     const conflictingPort = runningPort === 45678 ? 45679 : 45678;
 
     const conflict = makeCtx(env, paths);
-    const conflictExit = await runCli(['web', '--no-open', '--port', String(conflictingPort)], conflict.ctx);
+    const conflictExit = await runCli(['web', '--port', String(conflictingPort)], conflict.ctx);
     assert.equal(conflictExit, ExitCode.Error);
     assert.ok(
       conflict.getStderr().includes(
@@ -461,11 +346,11 @@ describe('tilde web command', () => {
 
     // Matching explicit --port reuses cleanly
     const samePort = makeCtx(env, paths);
-    const sameExit = await runCli(['web', '--no-open', '--port', String(runningPort), '--json'], samePort.ctx);
+    const sameExit = await runCli(['web', '--port', String(runningPort), '--json'], samePort.ctx);
     assert.equal(sameExit, ExitCode.Ok, samePort.getStderr());
-    const samePayload = JSON.parse(samePort.getStdout()) as { pid: number; reused: boolean };
+    const samePayload = JSON.parse(samePort.getStdout()) as { pid: number; started: boolean };
     assert.equal(samePayload.pid, firstPayload.pid);
-    assert.equal(samePayload.reused, true);
+    assert.equal(samePayload.started, false);
 
     // --foreground also refuses when already running
     const fg = makeCtx(env, paths);
@@ -474,13 +359,12 @@ describe('tilde web command', () => {
     assert.match(fg.getStderr(), /already running/i);
   });
 
-  it('tilde web status and status --json never print adminSecret or any bootstrap token', async () => {
+  it('tilde web status and status --json never print adminSecret', async () => {
     const { paths, env } = await makeTestEnv();
 
     const start = makeCtx(env, paths);
-    assert.equal(await runCli(['web', '--no-open', '--json'], start.ctx), ExitCode.Ok, start.getStderr());
-    const startPayload = JSON.parse(start.getStdout()) as { bootstrapUrl: string; url: string; pid: number };
-    const bootstrapCode = new URL(startPayload.bootstrapUrl).hash.replace(/^#code=/, '');
+    assert.equal(await runCli(['web', '--json'], start.ctx), ExitCode.Ok, start.getStderr());
+    const startPayload = JSON.parse(start.getStdout()) as { url: string; pid: number };
 
     const state = await readWebState(paths);
     assert.ok(state);
@@ -488,8 +372,6 @@ describe('tilde web command', () => {
     const statusText = makeCtx(env, paths);
     assert.equal(await runCli(['web', 'status'], statusText.ctx), ExitCode.Ok);
     assert.equal(statusText.getStdout().includes(state.adminSecret), false);
-    assert.equal(statusText.getStdout().includes(bootstrapCode), false);
-    assert.equal(statusText.getStdout().includes('#code='), false);
     assert.equal(statusText.getStderr().includes(state.adminSecret), false);
     assert.ok(statusText.getStdout().includes(startPayload.url));
 
@@ -497,8 +379,6 @@ describe('tilde web command', () => {
     assert.equal(await runCli(['web', 'status', '--json'], statusJson.ctx), ExitCode.Ok);
     const rawJson = statusJson.getStdout();
     assert.equal(rawJson.includes(state.adminSecret), false);
-    assert.equal(rawJson.includes(bootstrapCode), false);
-    assert.equal(rawJson.includes('#code='), false);
 
     const parsed = JSON.parse(rawJson) as Record<string, unknown>;
     assert.deepEqual(Object.keys(parsed).sort(), ['pid', 'running', 'url']);
@@ -509,47 +389,10 @@ describe('tilde web command', () => {
     });
   });
 
-  it('tilde web prints URL when headless and suppresses raw bootstrap URL when browser launched', async () => {
-    const { paths, env } = await makeTestEnv();
-
-    // Headless (no DISPLAY/WAYLAND_DISPLAY) always prints the URL
-    const headless = makeCtx(env, paths);
-    const headlessCode = await runWebCommand(headless.ctx, {
-      kind: 'web',
-      action: 'open',
-      app: true,
-      foreground: false,
-      noOpen: false,
-      json: false,
-    });
-    assert.equal(headlessCode, ExitCode.Ok, headless.getStderr());
-    assert.match(headless.getStdout(), /http:\/\/127\.0\.0\.1:\d+\/#code=[A-Za-z0-9_-]+/);
-
-    // When browser launch succeeds (and not --no-open / --foreground), prints clean summary without token
-    const launched = makeCtx(env, paths);
-    const launchedCode = await runWebCommand(
-      launched.ctx,
-      {
-        kind: 'web',
-        action: 'open',
-        app: true,
-        foreground: false,
-        noOpen: false,
-        json: false,
-      },
-      {
-        openWebUrlFn: async () => ({ launched: true, method: 'app', browser: 'chromium' }),
-      },
-    );
-    assert.equal(launchedCode, ExitCode.Ok, launched.getStderr());
-    assert.match(launched.getStdout(), /chromium/i);
-    assert.equal(launched.getStdout().includes('#code='), false);
-  });
-
-  it('tilde web start --foreground serves in-process and stops cleanly on SIGTERM', async () => {
+  it('tilde web start --foreground serves in-process, prints plain URL, and stops cleanly on SIGTERM', async () => {
     const { paths, env } = await makeTestEnv();
     const cliMain = path.resolve(import.meta.dirname, '..', 'main.js');
-    const child = spawn(process.execPath, [cliMain, 'web', 'start', '--foreground', '--no-open'], {
+    const child = spawn(process.execPath, [cliMain, 'web', 'start', '--foreground'], {
       env,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -562,7 +405,7 @@ describe('tilde web command', () => {
     try {
       const deadline = Date.now() + 8000;
       while (Date.now() < deadline) {
-        if (stdout.includes('#code=')) {
+        if (/^http:\/\/127\.0\.0\.1:\d+\n$/.test(stdout)) {
           break;
         }
         if (child.exitCode !== null) {
@@ -570,7 +413,8 @@ describe('tilde web command', () => {
         }
         await new Promise((r) => setTimeout(r, 50));
       }
-      assert.match(stdout, /http:\/\/127\.0\.0\.1:\d+\/#code=[A-Za-z0-9_-]+/);
+      assert.match(stdout, /^http:\/\/127\.0\.0\.1:\d+\n$/);
+      assert.equal(stdout.includes('#code='), false);
 
       const state = await readWebState(paths);
       assert.ok(state);

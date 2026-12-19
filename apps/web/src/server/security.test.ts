@@ -65,65 +65,6 @@ describe('buildSecurityHeaders', () => {
 });
 
 describe('WebAuthStore', () => {
-  it('bootstrap code is single-use, expires after ttlMs, and yields a verifiable session cookie', () => {
-    let now = 1_000_000;
-    const store = new WebAuthStore({ now: () => now });
-
-    const { code, expiresAt } = store.mintBootstrapCode(5_000);
-    assert.equal(expiresAt, now + 5_000);
-    assert.match(code, /^[A-Za-z0-9_-]{43}$/);
-
-    const token = store.exchangeBootstrapCode(code);
-    assert.ok(token);
-    assert.match(token, /^[A-Za-z0-9_-]{43}$/);
-
-    // Replay must fail.
-    assert.equal(store.exchangeBootstrapCode(code), undefined);
-
-    // Cookie verification and revocation.
-    const cookieHeader = `foo=bar; tilde_session=${token}; theme=dark`;
-    assert.equal(store.verifySessionCookie(cookieHeader), true);
-    assert.equal(store.verifySessionCookie(`tilde_session=${token}x`), false);
-    assert.equal(store.verifySessionCookie('other=value'), false);
-    assert.equal(store.verifySessionCookie(undefined), false);
-
-    store.revokeSessionCookie(cookieHeader);
-    assert.equal(store.verifySessionCookie(cookieHeader), false);
-
-    // Expiry check.
-    const expiring = store.mintBootstrapCode(2_000);
-    now += 2_000;
-    assert.equal(store.exchangeBootstrapCode(expiring.code), undefined);
-  });
-
-  it('bounds active bootstrap codes to 16 and active sessions to 32', () => {
-    let now = 1_000;
-    const store = new WebAuthStore({ now: () => now });
-
-    const codes: string[] = [];
-    for (let i = 0; i < 18; i += 1) {
-      codes.push(store.mintBootstrapCode(60_000).code);
-      now += 1;
-    }
-    // Oldest two bootstrap codes should have been evicted.
-    assert.equal(store.exchangeBootstrapCode(codes[0]!), undefined);
-    assert.equal(store.exchangeBootstrapCode(codes[1]!), undefined);
-    assert.ok(store.exchangeBootstrapCode(codes[2]!));
-
-    const tokens: string[] = [];
-    for (let i = 0; i < 34; i += 1) {
-      const { code } = store.mintBootstrapCode(60_000);
-      const token = store.exchangeBootstrapCode(code);
-      assert.ok(token);
-      tokens.push(token);
-    }
-    // First token (from codes[2]) plus tokens[0] and tokens[1] were evicted so cap stays at 32.
-    assert.equal(store.verifySessionCookie(`tilde_session=${tokens[0]!}`), false);
-    assert.equal(store.verifySessionCookie(`tilde_session=${tokens[1]!}`), false);
-    assert.equal(store.verifySessionCookie(`tilde_session=${tokens[2]!}`), true);
-    assert.equal(store.verifySessionCookie(`tilde_session=${tokens[33]!}`), true);
-  });
-
   it('verifies Bearer adminSecret in constant time and rejects malformed headers', () => {
     const store = new WebAuthStore();
     assert.equal(store.verifyAdminAuth(`Bearer ${store.adminSecret}`), true);
@@ -134,19 +75,12 @@ describe('WebAuthStore', () => {
     assert.equal(store.verifyAdminAuth(undefined), false);
   });
 
-  it('redact strips adminSecret, bootstrap codes, session tokens, and extra secrets from error text', () => {
+  it('redact strips adminSecret and extra secrets (including URL-encoded variants) from error text', () => {
     const store = new WebAuthStore();
-    const { code: bootstrapCode } = store.mintBootstrapCode();
-    const { code: secondCode } = store.mintBootstrapCode();
-    const sessionToken = store.exchangeBootstrapCode(secondCode);
-    assert.ok(sessionToken);
-
     const apiKey = 'sk-test-super-secret+key/123=';
     const oauthCode = 'oauth-one-time-code-xyz';
     const text = [
       `admin=${store.adminSecret}`,
-      `boot=${bootstrapCode}`,
-      `sess=${sessionToken}`,
       `api=${apiKey}`,
       `apiEnc=${encodeURIComponent(apiKey)}`,
       `oauth=${oauthCode}`,
@@ -154,8 +88,6 @@ describe('WebAuthStore', () => {
 
     const redacted = store.redact(text, [apiKey, oauthCode]);
     assert.equal(redacted.includes(store.adminSecret), false);
-    assert.equal(redacted.includes(bootstrapCode), false);
-    assert.equal(redacted.includes(sessionToken), false);
     assert.equal(redacted.includes(apiKey), false);
     assert.equal(redacted.includes(encodeURIComponent(apiKey)), false);
     assert.equal(redacted.includes(oauthCode), false);

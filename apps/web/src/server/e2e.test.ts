@@ -277,8 +277,12 @@ describe('Web Bridge E2E', () => {
     return { bridge, daemon };
   }
 
-  it('serves index.html, styles.css, tilde.svg, and compiled /assets/main.js with strict CSP and no-referrer headers', async () => {
+  it('serves /api/health, index.html, styles.css, tilde.svg, and compiled /assets/main.js with strict CSP and no-referrer headers', async () => {
     const { bridge } = await setupStack();
+    const healthRes = await fetch(`${bridge.url}/api/health`);
+    assert.equal(healthRes.status, 200);
+    assert.equal((await healthRes.json() as { ok: boolean }).ok, true);
+
     const expectedAssets: Array<{ path: string; contentType: RegExp; bodyMatch: RegExp }> = [
       { path: '/', contentType: /text\/html/, bodyMatch: /id="app"/ },
       { path: '/styles.css', contentType: /text\/css/, bodyMatch: /--color-canvas/ },
@@ -302,35 +306,14 @@ describe('Web Bridge E2E', () => {
     }
   });
 
-  it('executes full bootstrap -> HttpOnly cookie -> authenticated /ws -> conversations.create -> profile.get -> memory.set/get -> plan_pending -> plans.decide(pkexec) flow', async () => {
+  it('executes full direct /ws -> conversations.create -> profile.get -> memory.set/get -> plan_pending -> plans.decide(pkexec) flow', async () => {
     const { bridge, daemon } = await setupStack();
-    const bootstrapUrl = bridge.mintBootstrapUrl();
-    const parsedUrl = new URL(bootstrapUrl);
-    const code = new URLSearchParams(parsedUrl.hash.slice(1)).get('code');
-    assert.ok(code);
 
-    // Exchange bootstrap code for HttpOnly session cookie.
-    const sessionRes = await fetch(`${bridge.url}/api/auth/session`, {
-      method: 'POST',
-      headers: {
-        Origin: bridge.url,
-        'Content-Type': 'application/json',
-        'Sec-Fetch-Site': 'same-origin',
-      },
-      body: JSON.stringify({ code }),
-    });
-    assert.equal(sessionRes.status, 200);
-    const setCookie = sessionRes.headers.get('set-cookie') ?? '';
-    assert.match(setCookie, /tilde_session=/);
-    assert.match(setCookie, /HttpOnly/i);
-    assert.match(setCookie, /SameSite=Strict/i);
-    const cookieHeader = setCookie.split(';')[0]!;
-
-    // Confirm authenticated WebSocket upgrade and end-to-end RPC + event flow.
+    // Connect directly to /ws with exact loopback Host and Origin headers.
     const ws = new WebSocket(`ws://127.0.0.1:${bridge.port}/ws`, {
       headers: {
+        Host: `127.0.0.1:${bridge.port}`,
         Origin: bridge.url,
-        Cookie: cookieHeader,
         'Sec-Fetch-Site': 'same-origin',
       },
     } as unknown as string);

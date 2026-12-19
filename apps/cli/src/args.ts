@@ -13,10 +13,8 @@ export type CliCommand =
   | { kind: 'daemon'; action: 'start' | 'stop' | 'status' | 'foreground' }
   | {
       kind: 'web';
-      action: 'open' | 'start' | 'stop' | 'status';
-      app: boolean;
+      action: 'start' | 'stop' | 'status';
       foreground: boolean;
-      noOpen: boolean;
       port?: number;
       json: boolean;
     }
@@ -35,7 +33,7 @@ export class UsageError extends Error {
 const CONVERSATION_ID_RE = /^[1-9][0-9]*$/;
 const MEMORY_ACTIONS = new Set(['print', 'edit', 'path']);
 const DAEMON_ACTIONS = new Set(['start', 'stop', 'status', 'foreground']);
-const WEB_ACTIONS = new Set(['open', 'start', 'stop', 'status']);
+const WEB_ACTIONS = new Set(['start', 'stop', 'status']);
 
 function runParseArgs<T extends ParseArgsOptionsConfig>(
   args: string[],
@@ -304,9 +302,7 @@ function parseWeb(args: string[]): CliCommand {
   const { values, positionals } = runParseArgs(
     args,
     {
-      app: { type: 'boolean' },
       foreground: { type: 'boolean' },
-      'no-open': { type: 'boolean' },
       port: { type: 'string' },
       json: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
@@ -319,25 +315,23 @@ function parseWeb(args: string[]): CliCommand {
   if (positionals.length > 1) {
     throw new UsageError(`Unexpected argument "${positionals[1]}" for web`);
   }
-  const action = positionals[0] ?? 'open';
+  const action = positionals[0] ?? 'start';
   if (!WEB_ACTIONS.has(action)) {
     throw new UsageError(
-      `Unknown web action "${action}": expected open, start, stop, or status`,
+      `Unknown web action "${action}": expected start, stop, or status`,
     );
   }
   if (values.foreground && (action === 'stop' || action === 'status')) {
     throw new UsageError(`Cannot combine --foreground with web ${action}`);
   }
-  if (values.json && action !== 'status' && action !== 'start' && action !== 'open') {
+  if (values.json && action !== 'status' && action !== 'start') {
     throw new UsageError(`Cannot combine --json with web ${action}`);
   }
   const port = values.port !== undefined ? parsePort(values.port) : undefined;
   return {
     kind: 'web',
-    action: action as 'open' | 'start' | 'stop' | 'status',
-    app: Boolean(values.app),
+    action: action as 'start' | 'stop' | 'status',
     foreground: Boolean(values.foreground),
-    noOpen: Boolean(values['no-open']),
     ...(port !== undefined ? { port } : {}),
     json: Boolean(values.json),
   };
@@ -501,14 +495,12 @@ const TOPIC_HELP: Record<string, string> = {
   web: [
     'Usage: tilde web [start|stop|status] [options]',
     '',
-    'Manage and open the local Tilde web UI bridge (defaults to open).',
+    'Manage the local Tilde web UI bridge (defaults to start).',
     '',
     'Options:',
-    '      --app                Open in a Chromium-family --app window when available',
     '      --foreground         Run the web bridge server in the foreground',
-    '      --no-open            Do not open a browser window',
     '      --port <0-65535>     Bind 127.0.0.1:<port> (defaults to ephemeral port)',
-    '      --json               Emit JSON output (open, start, status)',
+    '      --json               Emit JSON output (start, status)',
     '  -h, --help               Show this help',
   ].join('\n'),
 };
@@ -532,7 +524,7 @@ export function helpText(topic?: string): string {
     '  doctor                   Check daemon, auth, and system health',
     '  memory [print|edit|path] Inspect or edit persistent machine memory',
     '  daemon [action]          Manage the background daemon (start|stop|status|foreground)',
-    '  web [action]             Manage and open the local web UI (start|stop|status)',
+    '  web [action]             Manage the local web UI bridge (start|stop|status)',
     '  help [command]           Show help for a command',
     '',
     'Options:',

@@ -15,11 +15,9 @@ import {
 import type { CliCommand } from '../args.js';
 import { ensureDaemon } from '../autostart.js';
 import { ExitCode, type CliContext } from '../context.js';
-import { openWebUrl, type BrowserLaunchResult, type OpenWebUrlOptions } from '../web-launcher.js';
 
 const LOOPBACK_HOST = '127.0.0.1';
 const HEALTH_PROBE_TIMEOUT_MS = 500;
-const BOOTSTRAP_TIMEOUT_MS = 3000;
 const SHUTDOWN_REQUEST_TIMEOUT_MS = 2000;
 const SHUTDOWN_GRACE_MS = 2000;
 const DEFAULT_START_TIMEOUT_MS = 8000;
@@ -31,7 +29,6 @@ const MAX_LOG_TAIL_READ_BYTES = 64 * 1024;
 
 export interface RunWebCommandOptions {
   ensureDaemonFn?: typeof ensureDaemon;
-  openWebUrlFn?: (url: string, options: OpenWebUrlOptions) => Promise<BrowserLaunchResult>;
   startTimeoutMs?: number;
   stopTimeoutMs?: number;
 }
@@ -137,7 +134,7 @@ function loopbackHttpRequest(options: {
   });
 }
 
-async function probeWebStatus(
+async function probeWebHealth(
   port: number,
   timeoutMs: number = HEALTH_PROBE_TIMEOUT_MS,
 ): Promise<boolean> {
@@ -145,7 +142,7 @@ async function probeWebStatus(
     const res = await loopbackHttpRequest({
       port,
       method: 'GET',
-      path: '/api/auth/status',
+      path: '/api/health',
       timeoutMs,
     });
     if (res.statusCode !== 200) {
@@ -156,46 +153,11 @@ async function probeWebStatus(
       typeof parsed === 'object' &&
       parsed !== null &&
       !Array.isArray(parsed) &&
-      typeof (parsed as Record<string, unknown>).authenticated === 'boolean'
+      (parsed as Record<string, unknown>).ok === true
     );
   } catch {
     return false;
   }
-}
-
-async function mintBootstrapUrl(
-  port: number,
-  adminSecret: string,
-  timeoutMs: number = BOOTSTRAP_TIMEOUT_MS,
-): Promise<string> {
-  const res = await loopbackHttpRequest({
-    port,
-    method: 'POST',
-    path: '/api/internal/bootstrap',
-    timeoutMs,
-    headers: {
-      Authorization: `Bearer ${adminSecret}`,
-    },
-  });
-  if (res.statusCode !== 200) {
-    throw new Error(`Failed to mint web bootstrap URL (HTTP ${res.statusCode})`);
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(res.body);
-  } catch {
-    throw new Error('Invalid JSON response from web bridge bootstrap endpoint');
-  }
-  if (
-    typeof parsed !== 'object' ||
-    parsed === null ||
-    Array.isArray(parsed) ||
-    typeof (parsed as Record<string, unknown>).url !== 'string' ||
-    ((parsed as Record<string, unknown>).url as string).length === 0
-  ) {
-    throw new Error('Web bridge bootstrap response did not include a valid URL');
-  }
-  return (parsed as { url: string }).url;
 }
 
 async function requestShutdown(
@@ -344,7 +306,7 @@ async function startDetachedAndWait(
       if (state && (await isWebPidAlive(state.pid))) {
         const remaining = deadline - Date.now();
         const probeTimeout = Math.min(HEALTH_PROBE_TIMEOUT_MS, Math.max(50, remaining));
-        if (await probeWebStatus(state.port, probeTimeout)) {
+        if (await probeWebHealth(state.port, probeTimeout)) {
           return state;
         }
       }
@@ -386,7 +348,7 @@ async function inspectExistingBridge(
     return undefined;
   }
 
-  const reachable = await probeWebStatus(state.port);
+  const reachable = await probeWebHealth(state.port);
   if (!reachable) {
     if (cleanUnreachable) {
       await removeWebState(paths, state.pid);
@@ -397,15 +359,13 @@ async function inspectExistingBridge(
   return state;
 }
 
-function writeOpenOutput(
+function writeStartOutput(
   ctx: CliContext,
   cmd: Extract<CliCommand, { kind: 'web' }>,
   details: {
     pid: number;
     url: string;
-    bootstrapUrl: string;
-    reused: boolean;
-    launchResult: BrowserLaunchResult;
+    started: boolean;
   },
 ): void {
   if (cmd.json) {
@@ -415,13 +375,7 @@ function writeOpenOutput(
           running: true,
           pid: details.pid,
           url: details.url,
-          bootstrapUrl: details.bootstrapUrl,
-          reused: details.reused,
-          launched: details.launchResult.launched,
-          method: details.launchResult.method,
-          ...(details.launchResult.browser !== undefined
-            ? { browser: details.launchResult.browser }
-            : {}),
+          started: details.started,
         },
         null,
         2,
@@ -430,17 +384,7 @@ function writeOpenOutput(
     return;
   }
 
-  const verb = details.reused ? 'reused' : 'started';
-  ctx.stdout.write(`tilde-web ${verb} on ${details.url} (pid ${details.pid})\n`);
-  if (cmd.noOpen || cmd.foreground || !details.launchResult.launched) {
-    ctx.stdout.write(`${details.bootstrapUrl}\n`);
-  } else {
-    const target =
-      details.launchResult.method === 'app' && details.launchResult.browser
-        ? details.launchResult.browser
-        : 'default browser';
-    ctx.stdout.write(`Opened in ${target}\n`);
-  }
+  ctx.stdout.write(`${details.url}\n`);
 }
 
 async function runStatus(ctx: CliContext, json: boolean): Promise<number> {
@@ -497,7 +441,7 @@ async function runStop(ctx: CliContext, timeoutMs: number): Promise<number> {
   while (true) {
     const stillRunning =
       state.pid === process.pid
-        ? await probeWebStatus(state.port, Math.min(200, Math.max(50, deadline - Date.now())))
+        ? await probeWebHealth(state.port, Math.min(200, Math.max(50, deadline - Date.now())))
         : await isPidAlive(state.pid);
 
     if (!stillRunning) {
@@ -524,7 +468,6 @@ async function runStop(ctx: CliContext, timeoutMs: number): Promise<number> {
 async function runForeground(
   ctx: CliContext,
   cmd: Extract<CliCommand, { kind: 'web' }>,
-  openWebUrlFn: (url: string, options: OpenWebUrlOptions) => Promise<BrowserLaunchResult>,
 ): Promise<number> {
   const server = createWebBridgeServer({
     paths: ctx.paths,
@@ -551,17 +494,10 @@ async function runForeground(
 
   try {
     await server.start();
-    const bootstrapUrl = server.mintBootstrapUrl();
-    const launchResult = cmd.noOpen
-      ? { launched: false, method: 'none' as const }
-      : await openWebUrlFn(bootstrapUrl, { app: cmd.app, env: ctx.env });
-
-    writeOpenOutput(ctx, cmd, {
+    writeStartOutput(ctx, cmd, {
       pid: process.pid,
       url: server.url,
-      bootstrapUrl,
-      reused: false,
-      launchResult,
+      started: true,
     });
 
     if (!signaled) {
@@ -576,7 +512,7 @@ async function runForeground(
 }
 
 /**
- * Runs `tilde web [open|start|stop|status] [--app] [--foreground] [--no-open] [--port <n>] [--json]`.
+ * Runs `tilde web [start|stop|status] [--foreground] [--port <n>] [--json]`.
  */
 export async function runWebCommand(
   ctx: CliContext,
@@ -584,7 +520,6 @@ export async function runWebCommand(
   options?: RunWebCommandOptions,
 ): Promise<number> {
   const ensureDaemonFn = options?.ensureDaemonFn ?? ensureDaemon;
-  const openWebUrlFn = options?.openWebUrlFn ?? openWebUrl;
   const startTimeoutMs = options?.startTimeoutMs ?? DEFAULT_START_TIMEOUT_MS;
   const stopTimeoutMs = options?.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS;
 
@@ -612,37 +547,23 @@ export async function runWebCommand(
       return ExitCode.Error;
     }
 
-    const bootstrapUrl = await mintBootstrapUrl(existing.port, existing.adminSecret);
-    const launchResult = cmd.noOpen
-      ? { launched: false, method: 'none' as const }
-      : await openWebUrlFn(bootstrapUrl, { app: cmd.app, env: ctx.env });
-
-    writeOpenOutput(ctx, cmd, {
+    writeStartOutput(ctx, cmd, {
       pid: existing.pid,
       url: bridgeBaseUrl(existing.port),
-      bootstrapUrl,
-      reused: true,
-      launchResult,
+      started: false,
     });
     return ExitCode.Ok;
   }
 
   if (cmd.foreground) {
-    return await runForeground(ctx, cmd, openWebUrlFn);
+    return await runForeground(ctx, cmd);
   }
 
   const state = await startDetachedAndWait(ctx.paths, ctx.env, cmd.port, startTimeoutMs);
-  const bootstrapUrl = await mintBootstrapUrl(state.port, state.adminSecret);
-  const launchResult = cmd.noOpen
-    ? { launched: false, method: 'none' as const }
-    : await openWebUrlFn(bootstrapUrl, { app: cmd.app, env: ctx.env });
-
-  writeOpenOutput(ctx, cmd, {
+  writeStartOutput(ctx, cmd, {
     pid: state.pid,
     url: bridgeBaseUrl(state.port),
-    bootstrapUrl,
-    reused: false,
-    launchResult,
+    started: true,
   });
   return ExitCode.Ok;
 }

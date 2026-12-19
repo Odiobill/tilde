@@ -944,7 +944,7 @@ exit 1
         connect: async () => fake2,
       });
       assert.equal(await runSetup(ctx2, { kind: 'setup', apiKeyFromStdin: false }, io2), ExitCode.Ok);
-      assert.ok(getOutput2().includes('scripts/install.sh --headless installs the optional unit'));
+      assert.ok(getOutput2().includes('scripts/install.sh installs the optional unit'));
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }

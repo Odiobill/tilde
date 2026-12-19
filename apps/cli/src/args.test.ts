@@ -153,51 +153,33 @@ describe('parseCli', () => {
       expected: { kind: 'daemon', action: 'foreground' },
     },
     {
-      name: 'web defaults to open',
+      name: 'web defaults to start',
       argv: ['web'],
       expected: {
         kind: 'web',
-        action: 'open',
-        app: false,
+        action: 'start',
         foreground: false,
-        noOpen: false,
         json: false,
       },
     },
     {
-      name: 'web with --app',
-      argv: ['web', '--app'],
+      name: 'web with --port',
+      argv: ['web', '--port', '4321'],
       expected: {
         kind: 'web',
-        action: 'open',
-        app: true,
+        action: 'start',
         foreground: false,
-        noOpen: false,
-        json: false,
-      },
-    },
-    {
-      name: 'web with --no-open and --port',
-      argv: ['web', '--no-open', '--port', '4321'],
-      expected: {
-        kind: 'web',
-        action: 'open',
-        app: false,
-        foreground: false,
-        noOpen: true,
         port: 4321,
         json: false,
       },
     },
     {
-      name: 'web with explicit open action and --json',
-      argv: ['web', 'open', '--json'],
+      name: 'web with --json',
+      argv: ['web', '--json'],
       expected: {
         kind: 'web',
-        action: 'open',
-        app: false,
+        action: 'start',
         foreground: false,
-        noOpen: false,
         json: true,
       },
     },
@@ -207,9 +189,7 @@ describe('parseCli', () => {
       expected: {
         kind: 'web',
         action: 'start',
-        app: false,
         foreground: true,
-        noOpen: false,
         json: false,
       },
     },
@@ -219,9 +199,7 @@ describe('parseCli', () => {
       expected: {
         kind: 'web',
         action: 'start',
-        app: false,
         foreground: false,
-        noOpen: false,
         port: 0,
         json: true,
       },
@@ -232,9 +210,7 @@ describe('parseCli', () => {
       expected: {
         kind: 'web',
         action: 'status',
-        app: false,
         foreground: false,
-        noOpen: false,
         json: true,
       },
     },
@@ -244,9 +220,7 @@ describe('parseCli', () => {
       expected: {
         kind: 'web',
         action: 'stop',
-        app: false,
         foreground: false,
-        noOpen: false,
         json: false,
       },
     },
@@ -370,6 +344,21 @@ describe('parseCli', () => {
       match: /json/i,
     },
     {
+      name: 'web open action removed',
+      argv: ['web', 'open'],
+      match: /open/i,
+    },
+    {
+      name: 'web --app flag removed',
+      argv: ['web', '--app'],
+      match: /--app/,
+    },
+    {
+      name: 'web --no-open flag removed',
+      argv: ['web', '--no-open'],
+      match: /--no-open/,
+    },
+    {
       name: 'web unknown action',
       argv: ['web', 'restart'],
       match: /restart/,
@@ -437,10 +426,11 @@ describe('helpText', () => {
 
     const webHelp = helpText('web');
     assert.ok(webHelp.includes('web'));
-    assert.ok(webHelp.includes('--app'));
     assert.ok(webHelp.includes('--foreground'));
-    assert.ok(webHelp.includes('--no-open'));
     assert.ok(webHelp.includes('--port'));
     assert.ok(webHelp.includes('--json'));
+    assert.equal(webHelp.includes('--app'), false);
+    assert.equal(webHelp.includes('--no-open'), false);
+    assert.equal(webHelp.includes('open'), false);
   });
 });

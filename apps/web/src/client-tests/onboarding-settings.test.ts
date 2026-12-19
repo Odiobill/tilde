@@ -136,7 +136,6 @@ function makeSettingsCallbacks(overrides: Partial<SettingsCallbacks> = {}): Sett
     onRerunSetup: () => undefined,
     onSelectTheme: () => undefined,
     onEnableNotifications: () => undefined,
-    onCopyText: () => undefined,
     onClose: () => undefined,
     ...overrides,
   };
@@ -388,7 +387,7 @@ describe('renderOnboarding', () => {
     ]);
   });
 
-  it('Onboarding Step 2 displays machine profile, systemd --user inactive copyable hint, and DE shortcut snippet for tilde web --app', () => {
+  it('Onboarding Step 2 displays machine profile and systemd --user inactive copyable hint without shortcut snippets', () => {
     const doc = createFakeDocument();
     const copied: string[] = [];
     let finished = false;
@@ -421,15 +420,12 @@ describe('renderOnboarding', () => {
     assert.match(view.textContent, /AMD Radeon 780M/);
     assert.match(view.textContent, /systemctl --user enable --now tilde-agentd\.service/);
     assert.match(view.textContent, /\.\/scripts\/install\.sh/);
-    assert.match(view.textContent, /bind = SUPER, A, exec, tilde web --app/);
+    assert.doesNotMatch(view.textContent, /tilde web --app/);
+    assert.equal(view.querySelector('button[data-action="copy-shortcut"]'), null);
 
     const copySystemdBtn = view.querySelector('button[data-action="copy-systemd"]');
     assert.ok(copySystemdBtn);
     click(copySystemdBtn);
-
-    const copyShortcutBtn = view.querySelector('button[data-action="copy-shortcut"]');
-    assert.ok(copyShortcutBtn);
-    click(copyShortcutBtn);
 
     const backBtn = findButtonByText(view, /Back/i);
     assert.ok(backBtn);
@@ -439,10 +435,7 @@ describe('renderOnboarding', () => {
     assert.ok(finishBtn);
     click(finishBtn);
 
-    assert.deepEqual(copied, [
-      'systemctl --user enable --now tilde-agentd.service',
-      'bind = SUPER, A, exec, tilde web --app',
-    ]);
+    assert.deepEqual(copied, ['systemctl --user enable --now tilde-agentd.service']);
     assert.equal(wentBack, true);
     assert.equal(finished, true);
   });
@@ -534,7 +527,6 @@ describe('renderSettingsDrawer', () => {
         onRerunSetup: () => calls.push('rerun-setup'),
         onSelectTheme: (theme) => themes.push(theme),
         onEnableNotifications: () => calls.push('enable-notifications'),
-        onCopyText: (text) => calls.push(`copy:${text}`),
         onClose: () => calls.push('close'),
       }),
     ) as unknown as FakeElement;
@@ -582,11 +574,13 @@ describe('renderSettingsDrawer', () => {
     assert.ok(calls.includes('rerun-setup'));
     assert.ok(calls.includes('enable-notifications'));
     assert.ok(calls.includes('close'));
+    assert.equal(drawer.querySelector('button[data-action="copy-shortcut"]'), null);
+    assert.doesNotMatch(drawer.textContent, /tilde web --app/);
   });
 });
 
 describe('mountTildeWebApp', () => {
-  it('Main app shell renders session-expired recovery message on auth_required status and toggles rail on Ctrl+B', async () => {
+  it('Main app shell shows connection status banner on reconnecting/disconnected and toggles rail on Ctrl+B', async () => {
     const doc = createFakeDocument();
     const root = doc.createElement('div');
     root.setAttribute('id', 'app');
@@ -640,9 +634,24 @@ describe('mountTildeWebApp', () => {
     assert.ok(workspaceAfterEsc);
     assert.equal(workspaceAfterEsc.classList.contains('rail-open'), false);
 
-    // auth_required shows calm session-expired recovery view.
-    fakeTransport.emitStatus('auth_required', 'expired');
-    assert.match(root.textContent, /Session expired — run tilde web to reopen/);
+    // reconnecting/disconnected show a calm status banner without replacing the workspace.
+    assert.equal(root.querySelector('.connection-banner'), null);
+
+    fakeTransport.emitStatus('reconnecting');
+    const reconnectingBanner = root.querySelector('.connection-banner');
+    assert.ok(reconnectingBanner);
+    assert.match(reconnectingBanner.textContent, /Reconnecting/i);
+    assert.ok(root.querySelector('.conversation-view'));
+    assert.doesNotMatch(root.textContent, /Session expired/);
+
+    fakeTransport.emitStatus('disconnected');
+    const disconnectedBanner = root.querySelector('.connection-banner');
+    assert.ok(disconnectedBanner);
+    assert.match(disconnectedBanner.textContent, /Disconnected/i);
+    assert.ok(root.querySelector('.conversation-view'));
+
+    fakeTransport.emitStatus('connected');
+    assert.equal(root.querySelector('.connection-banner'), null);
 
     app.destroy();
     assert.equal(fakeTransport.isClosed(), true);

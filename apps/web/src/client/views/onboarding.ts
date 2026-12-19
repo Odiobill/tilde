@@ -5,7 +5,6 @@ import type {
   ProviderAuthStatus,
 } from '@tilde/protocol';
 import { el, isSafeHttpUrl } from '../dom.js';
-import { buildShortcutGuide } from '../shortcuts.js';
 import type { WebAppState } from '../state.js';
 
 export type OnboardingStep = 1 | 2;
@@ -686,7 +685,6 @@ function renderStep2(
   callbacks: OnboardingCallbacks,
 ): HTMLElement {
   const profile = state.profile;
-  const guide = buildShortcutGuide(profile, 'tilde web --app');
   const systemdActive = profile?.systemdUserActive === true;
 
   const profileRows: Array<Node | null> = [];
@@ -755,32 +753,6 @@ function renderStep2(
         ),
   );
 
-  const shortcutSection = el(
-    doc,
-    'div',
-    { className: 'onboarding-card' },
-    el(
-      doc,
-      'div',
-      { className: 'onboarding-card-header' },
-      el(doc, 'h3', { className: 'section-heading', text: `Desktop shortcut (${guide.desktopLabel})` }),
-    ),
-    el(doc, 'p', { className: 'section-hint', text: guide.instructions }),
-    el(
-      doc,
-      'div',
-      { className: 'snippet-row' },
-      el(doc, 'code', { className: 'snippet-code', text: guide.snippet }),
-      el(doc, 'button', {
-        className: 'btn btn-secondary',
-        attrs: { type: 'button', 'aria-label': `Copy ${guide.snippet}` },
-        dataset: { action: 'copy-shortcut' },
-        text: 'Copy',
-        on: { click: () => callbacks.onCopyText(guide.snippet) },
-      }),
-    ),
-  );
-
   return el(
     doc,
     'div',
@@ -793,7 +765,6 @@ function renderStep2(
       el(doc, 'dl', { className: 'profile-grid' }, ...profileRows),
     ),
     systemdSection,
-    shortcutSection,
     el(
       doc,
       'div',
@@ -827,7 +798,7 @@ export function renderOnboarding(
   const stepLabel =
     callbacks.step === 1
       ? 'Step 1 of 2 · Provider & model'
-      : 'Step 2 of 2 · Machine profile & shortcut';
+      : 'Step 2 of 2 · Machine profile';
 
   const header = el(
     doc,

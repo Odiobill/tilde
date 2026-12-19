@@ -1,11 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import type { TildeEvent } from '@tilde/protocol';
-import {
-  createWebSocketTransport,
-  extractBootstrapCode,
-  type TransportStatus,
-} from '../client/transport.js';
+import { createWebSocketTransport, type TransportStatus } from '../client/transport.js';
 
 type WsListener = (event: { data?: unknown; code?: number; reason?: string }) => void;
 
@@ -71,109 +67,54 @@ class FakeWebSocket {
   }
 }
 
-function createFakeLocation(hash: string, pathname = '/'): Location {
+function createFakeLocation(protocol = 'http:', host = '127.0.0.1:4173'): Location {
   return {
-    protocol: 'http:',
-    host: '127.0.0.1:4173',
-    pathname,
-    hash,
+    protocol,
+    host,
+    pathname: '/',
+    hash: '',
   } as unknown as Location;
 }
 
-function createFakeHistory(): { history: History; calls: Array<{ url: string | URL | null | undefined }> } {
-  const calls: Array<{ url: string | URL | null | undefined }> = [];
-  const history = {
-    replaceState(_data: unknown, _unused: string, url?: string | URL | null): void {
-      calls.push({ url });
-    },
-  } as unknown as History;
-  return { history, calls };
-}
-
 describe('client transport', () => {
-  it('extracts #code fragment, immediately clears URL hash via replaceState, exchanges cookie via POST /api/auth/session, and connects WebSocket', async () => {
+  it('connects directly to ws://<host>/ws on http and wss://<host>/ws on https', async () => {
     FakeWebSocket.instances = [];
-    assert.equal(extractBootstrapCode('#code=secret_abc-123'), 'secret_abc-123');
-    assert.equal(extractBootstrapCode('#foo=bar&code=tok_9'), 'tok_9');
-    assert.equal(extractBootstrapCode('#code='), undefined);
-    assert.equal(extractBootstrapCode(''), undefined);
-
-    const loc = createFakeLocation('#code=boot-123', '/app');
-    const { history, calls } = createFakeHistory();
-    const fetchCalls: Array<{ input: string; init?: RequestInit }> = [];
-
+    const statuses: TransportStatus[] = [];
     const transport = createWebSocketTransport({
-      location: loc,
-      history,
-      fetchFn: (async (input: string | URL | Request, init?: RequestInit) => {
-        // Hash must already be stripped before fetch completes.
-        assert.equal(calls.length, 1);
-        assert.equal(calls[0]!.url, '/app');
-        fetchCalls.push({ input: String(input), init });
-        return new Response(JSON.stringify({ ok: true }), { status: 200 });
-      }) as typeof fetch,
+      location: createFakeLocation('http:', '127.0.0.1:4173'),
       WebSocketCtor: FakeWebSocket as unknown as typeof WebSocket,
     });
-
-    const statuses: TransportStatus[] = [];
     transport.onStatus((status) => statuses.push(status));
 
     const connectPromise = transport.connect();
-    await new Promise((resolve) => setImmediate(resolve));
-
-    assert.equal(fetchCalls.length, 1);
-    assert.equal(fetchCalls[0]!.input, '/api/auth/session');
-    assert.equal(fetchCalls[0]!.init?.method, 'POST');
-    assert.deepEqual(JSON.parse(String(fetchCalls[0]!.init?.body)), { code: 'boot-123' });
-
+    assert.deepEqual(statuses, ['connecting']);
     assert.equal(FakeWebSocket.instances.length, 1);
     const ws = FakeWebSocket.instances[0]!;
     assert.equal(ws.url, 'ws://127.0.0.1:4173/ws');
 
     ws.open();
     await connectPromise;
-    assert.equal(statuses.at(-1), 'connected');
-
+    assert.deepEqual(statuses, ['connecting', 'connected']);
     transport.close();
-  });
+    assert.equal(statuses.at(-1), 'disconnected');
 
-  it('enters auth_required status when session exchange returns 401 or /api/auth/status reports unauthenticated', async () => {
     FakeWebSocket.instances = [];
-
-    const statuses1: TransportStatus[] = [];
-    const { history: hist1 } = createFakeHistory();
-    const t1 = createWebSocketTransport({
-      location: createFakeLocation('#code=expired-code'),
-      history: hist1,
-      fetchFn: (async () => new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 })) as typeof fetch,
+    const tlsTransport = createWebSocketTransport({
+      location: createFakeLocation('https:', '127.0.0.1:8443'),
       WebSocketCtor: FakeWebSocket as unknown as typeof WebSocket,
     });
-    t1.onStatus((status) => statuses1.push(status));
-    await t1.connect();
-    assert.equal(statuses1.at(-1), 'auth_required');
-    assert.equal(FakeWebSocket.instances.length, 0);
-
-    const statuses2: TransportStatus[] = [];
-    const { history: hist2 } = createFakeHistory();
-    const t2 = createWebSocketTransport({
-      location: createFakeLocation(''),
-      history: hist2,
-      fetchFn: (async () => new Response(JSON.stringify({ authenticated: false }), { status: 200 })) as typeof fetch,
-      WebSocketCtor: FakeWebSocket as unknown as typeof WebSocket,
-    });
-    t2.onStatus((status) => statuses2.push(status));
-    await t2.connect();
-    assert.equal(statuses2.at(-1), 'auth_required');
-    assert.equal(FakeWebSocket.instances.length, 0);
+    const tlsConnect = tlsTransport.connect();
+    assert.equal(FakeWebSocket.instances.length, 1);
+    assert.equal(FakeWebSocket.instances[0]!.url, 'wss://127.0.0.1:8443/ws');
+    FakeWebSocket.instances[0]!.open();
+    await tlsConnect;
+    tlsTransport.close();
   });
 
   it('correlates concurrent RPC calls, dispatches TildeEvent notifications, and sends bridge.visibility', async () => {
     FakeWebSocket.instances = [];
-    const { history } = createFakeHistory();
     const transport = createWebSocketTransport({
-      location: createFakeLocation(''),
-      history,
-      fetchFn: (async () => new Response(JSON.stringify({ authenticated: true }), { status: 200 })) as typeof fetch,
+      location: createFakeLocation(),
       WebSocketCtor: FakeWebSocket as unknown as typeof WebSocket,
     });
 
@@ -181,14 +122,21 @@ describe('client transport', () => {
     transport.onEvent((event) => events.push(event));
 
     const connectPromise = transport.connect();
-    await new Promise((resolve) => setImmediate(resolve));
     const ws = FakeWebSocket.instances[0]!;
     ws.open();
     await connectPromise;
 
     transport.setVisible(false);
-    const visMsg = JSON.parse(ws.sent.at(-1)!) as { jsonrpc: string; method: string; params: { visible: boolean } };
-    assert.deepEqual(visMsg, { jsonrpc: '2.0', method: 'bridge.visibility', params: { visible: false } });
+    const visMsg = JSON.parse(ws.sent.at(-1)!) as {
+      jsonrpc: string;
+      method: string;
+      params: { visible: boolean };
+    };
+    assert.deepEqual(visMsg, {
+      jsonrpc: '2.0',
+      method: 'bridge.visibility',
+      params: { visible: false },
+    });
 
     const p1 = transport.call('health', undefined);
     const p2 = transport.call('conversations.list', undefined);
@@ -199,7 +147,7 @@ describe('client transport', () => {
     assert.equal(req2.method, 'conversations.list');
     assert.notEqual(req1.id, req2.id);
 
-    // Reply out of order to verify ID correlation
+    // Reply out of order to verify ID correlation.
     ws.receiveJson({ jsonrpc: '2.0', id: req2.id, result: [] });
     ws.receiveJson({ jsonrpc: '2.0', id: req1.id, result: { ok: true, pid: 42, version: '0.2.0' } });
 
@@ -218,78 +166,82 @@ describe('client transport', () => {
     transport.close();
   });
 
-  it('checks /api/auth/status on unexpected close and transitions to auth_required if session expired', async () => {
+  it('rejects pending RPC calls on unexpected close, reconnects with backoff, and replays visibility', async () => {
     FakeWebSocket.instances = [];
-    let authCalls = 0;
-    const { history } = createFakeHistory();
     const statuses: TransportStatus[] = [];
+    const events: TildeEvent[] = [];
 
     const transport = createWebSocketTransport({
-      location: createFakeLocation(''),
-      history,
+      location: createFakeLocation(),
       reconnectDelaysMs: [10],
-      fetchFn: (async () => {
-        authCalls += 1;
-        return new Response(JSON.stringify({ authenticated: authCalls === 1 }), { status: 200 });
-      }) as typeof fetch,
       WebSocketCtor: FakeWebSocket as unknown as typeof WebSocket,
     });
     transport.onStatus((status) => statuses.push(status));
+    transport.onEvent((event) => events.push(event));
 
     const connectPromise = transport.connect();
-    await new Promise((resolve) => setImmediate(resolve));
-    const ws = FakeWebSocket.instances[0]!;
-    ws.open();
+    const ws1 = FakeWebSocket.instances[0]!;
+    ws1.open();
     await connectPromise;
+    transport.setVisible(false);
 
     const pending = transport.call('health', undefined);
-    ws.close(1011, 'Bridge restarted');
+    ws1.close(1011, 'Bridge restarted');
     await assert.rejects(pending, /closed/i);
+    assert.equal(statuses.at(-1), 'reconnecting');
 
-    await new Promise((resolve) => setTimeout(resolve, 40));
-    assert.equal(authCalls, 2);
-    assert.equal(statuses.at(-1), 'auth_required');
+    await new Promise((resolve) => setTimeout(resolve, 35));
+    assert.equal(FakeWebSocket.instances.length, 2);
+
+    const ws2 = FakeWebSocket.instances[1]!;
+    ws2.open();
+    assert.equal(statuses.at(-1), 'connected');
+    assert.deepEqual(JSON.parse(ws2.sent.at(-1)!), {
+      jsonrpc: '2.0',
+      method: 'bridge.visibility',
+      params: { visible: false },
+    });
+
+    const sampleEvent: TildeEvent = {
+      type: 'text_delta',
+      conversationId: 'conv-1',
+      delta: 'reconnected',
+      timestamp: '2026-12-19T00:00:01.000Z',
+    };
+    ws2.receiveJson({ jsonrpc: '2.0', method: 'event', params: sampleEvent });
+    assert.deepEqual(events, [sampleEvent]);
+
+    transport.close();
   });
 
   it('allows connect() immediately after close() while a previous connect attempt is still in flight', async () => {
     FakeWebSocket.instances = [];
-    const deferreds: Array<(response: Response) => void> = [];
-    const { history } = createFakeHistory();
     const statuses: TransportStatus[] = [];
 
     const transport = createWebSocketTransport({
-      location: createFakeLocation(''),
-      history,
-      fetchFn: (() =>
-        new Promise<Response>((resolve) => {
-          deferreds.push(resolve);
-        })) as typeof fetch,
+      location: createFakeLocation(),
       WebSocketCtor: FakeWebSocket as unknown as typeof WebSocket,
     });
     transport.onStatus((status) => statuses.push(status));
 
     const p1 = transport.connect();
-    assert.equal(deferreds.length, 1);
+    assert.equal(FakeWebSocket.instances.length, 1);
+    const ws1 = FakeWebSocket.instances[0]!;
 
     transport.close();
     assert.equal(statuses.at(-1), 'disconnected');
 
     const p2 = transport.connect();
-    assert.equal(deferreds.length, 2);
+    assert.equal(FakeWebSocket.instances.length, 2);
+    const ws2 = FakeWebSocket.instances[1]!;
 
-    // Late resolution of the superseded connect attempt must not open a socket.
-    deferreds[0]!(new Response(JSON.stringify({ authenticated: true }), { status: 200 }));
+    // Late open on the superseded socket must not flip status to connected.
+    ws1.open();
     await p1;
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(FakeWebSocket.instances.length, 0);
     assert.notEqual(statuses.at(-1), 'connected');
 
-    // Second attempt opens cleanly and transitions to connected.
-    deferreds[1]!(new Response(JSON.stringify({ authenticated: true }), { status: 200 }));
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(FakeWebSocket.instances.length, 1);
-
-    FakeWebSocket.instances[0]!.open();
+    // Second socket opens cleanly and transitions to connected.
+    ws2.open();
     await p2;
     assert.equal(statuses.at(-1), 'connected');
 
@@ -298,48 +250,29 @@ describe('client transport', () => {
 
   it('coalesces connect() with an in-flight scheduled reconnect without opening duplicate WebSockets', async () => {
     FakeWebSocket.instances = [];
-    let authCalls = 0;
-    let resolveReconnectAuth: ((response: Response) => void) | undefined;
-    const { history } = createFakeHistory();
     const statuses: TransportStatus[] = [];
     const events: TildeEvent[] = [];
 
     const transport = createWebSocketTransport({
-      location: createFakeLocation(''),
-      history,
+      location: createFakeLocation(),
       reconnectDelaysMs: [10],
-      fetchFn: (() => {
-        authCalls += 1;
-        if (authCalls === 1) {
-          return Promise.resolve(new Response(JSON.stringify({ authenticated: true }), { status: 200 }));
-        }
-        return new Promise<Response>((resolve) => {
-          resolveReconnectAuth = resolve;
-        });
-      }) as typeof fetch,
       WebSocketCtor: FakeWebSocket as unknown as typeof WebSocket,
     });
     transport.onStatus((status) => statuses.push(status));
     transport.onEvent((event) => events.push(event));
 
     const p1 = transport.connect();
-    await new Promise((resolve) => setImmediate(resolve));
     const ws1 = FakeWebSocket.instances[0]!;
     ws1.open();
     await p1;
 
-    // Unexpected close triggers reconnect timer; wait until /api/auth/status is in flight.
+    // Unexpected close triggers reconnect timer; wait until reconnect WebSocket is opening.
     ws1.close(1011, 'Dropped');
     await new Promise((resolve) => setTimeout(resolve, 25));
-    assert.equal(authCalls, 2);
-    assert.ok(resolveReconnectAuth);
+    assert.equal(FakeWebSocket.instances.length, 2);
 
-    // Calling connect() while reconnect auth check is pending must not open a second concurrent socket.
+    // Calling connect() while reconnect socket is pending must not open a third socket.
     const p2 = transport.connect();
-    assert.equal(authCalls, 2);
-
-    resolveReconnectAuth(new Response(JSON.stringify({ authenticated: true }), { status: 200 }));
-    await new Promise((resolve) => setImmediate(resolve));
     assert.equal(FakeWebSocket.instances.length, 2);
 
     const ws2 = FakeWebSocket.instances[1]!;

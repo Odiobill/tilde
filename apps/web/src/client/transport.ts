@@ -4,7 +4,6 @@ export type TransportStatus =
   | 'connecting'
   | 'connected'
   | 'reconnecting'
-  | 'auth_required'
   | 'disconnected';
 
 export interface TildeTransport {
@@ -21,8 +20,6 @@ export interface TildeTransport {
 
 export interface WebSocketTransportDeps {
   location?: Location;
-  history?: History;
-  fetchFn?: typeof fetch;
   WebSocketCtor?: typeof WebSocket;
   reconnectDelaysMs?: readonly number[];
 }
@@ -51,19 +48,6 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/**
- * Extracts a bootstrap token from a URL fragment such as `#code=<value>`.
- */
-export function extractBootstrapCode(hash: string): string | undefined {
-  const raw = hash.startsWith('#') ? hash.slice(1) : hash;
-  if (raw.length === 0) {
-    return undefined;
-  }
-  const params = new URLSearchParams(raw);
-  const code = params.get('code');
-  return code && code.length > 0 ? code : undefined;
-}
-
 function buildWebSocketUrl(loc: Location): string {
   const scheme = loc.protocol === 'https:' ? 'wss:' : 'ws:';
   return `${scheme}//${loc.host}/ws`;
@@ -71,8 +55,6 @@ function buildWebSocketUrl(loc: Location): string {
 
 export function createWebSocketTransport(deps?: WebSocketTransportDeps): TildeTransport {
   const loc = deps?.location ?? globalThis.location;
-  const hist = deps?.history ?? globalThis.history;
-  const fetchFn: typeof fetch = deps?.fetchFn ?? ((input, init) => globalThis.fetch(input, init));
   const WebSocketCtor = deps?.WebSocketCtor ?? globalThis.WebSocket;
   const reconnectDelays =
     deps?.reconnectDelaysMs && deps.reconnectDelaysMs.length > 0
@@ -134,45 +116,6 @@ export function createWebSocketTransport(deps?: WebSocketTransportDeps): TildeTr
       );
     } catch {
       // Ignore send errors on closing sockets; close handler manages reconnection.
-    }
-  };
-
-  const exchangeBootstrapCode = async (code: string): Promise<'ok' | 'auth_required' | 'retry'> => {
-    try {
-      const response = await fetchFn('/api/auth/session', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code }),
-      });
-      if (response.status === 401 || response.status === 403) {
-        return 'auth_required';
-      }
-      return response.ok ? 'ok' : 'retry';
-    } catch {
-      return 'retry';
-    }
-  };
-
-  const checkAuthStatus = async (): Promise<'ok' | 'auth_required' | 'retry'> => {
-    try {
-      const response = await fetchFn('/api/auth/status', {
-        method: 'GET',
-        credentials: 'same-origin',
-      });
-      if (response.status === 401 || response.status === 403) {
-        return 'auth_required';
-      }
-      if (!response.ok) {
-        return 'retry';
-      }
-      const parsed: unknown = await response.json();
-      if (isPlainObject(parsed) && parsed.authenticated === true) {
-        return 'ok';
-      }
-      return 'auth_required';
-    } catch {
-      return 'retry';
     }
   };
 
@@ -307,33 +250,6 @@ export function createWebSocketTransport(deps?: WebSocketTransportDeps): TildeTr
       return;
     }
     setStatus(isReconnect ? 'reconnecting' : 'connecting');
-
-    let authResult: 'ok' | 'auth_required' | 'retry';
-    if (!isReconnect) {
-      const code = extractBootstrapCode(loc.hash);
-      if (code !== undefined) {
-        hist.replaceState(null, '', loc.pathname || '/');
-        authResult = await exchangeBootstrapCode(code);
-      } else {
-        authResult = await checkAuthStatus();
-      }
-    } else {
-      authResult = await checkAuthStatus();
-    }
-
-    if (closed || epoch !== connectEpoch) {
-      return;
-    }
-    if (authResult === 'auth_required') {
-      clearReconnectTimer();
-      setStatus('auth_required', 'Session expired or invalid bootstrap code');
-      return;
-    }
-    if (authResult === 'retry') {
-      scheduleReconnect();
-      return;
-    }
-
     await openSocket(epoch);
   };
 

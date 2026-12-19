@@ -5,7 +5,6 @@ import { createWebBridgeServer, type WebBridgeServer } from './server.js';
 interface CliOptions {
   port: number;
   notifications: boolean;
-  printBootstrap: boolean;
   help: boolean;
 }
 
@@ -19,7 +18,6 @@ function printHelp(): void {
       'Options:',
       '  --port <n>          Port on 127.0.0.1 to listen on (default: 0)',
       '  --no-notifications  Disable best-effort desktop notifications',
-      '  --print-bootstrap   Print JSON { port, url } with a one-time bootstrap URL',
       '  -h, --help          Print help and exit',
       '',
     ].join('\n'),
@@ -40,7 +38,6 @@ function parsePort(raw: string): number {
 function parseArgs(argv: string[]): CliOptions {
   let port = 0;
   let notifications = true;
-  let printBootstrap = false;
   let help = false;
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -49,8 +46,6 @@ function parseArgs(argv: string[]): CliOptions {
       help = true;
     } else if (arg === '--no-notifications') {
       notifications = false;
-    } else if (arg === '--print-bootstrap') {
-      printBootstrap = true;
     } else if (arg === '--port') {
       const value = argv[i + 1];
       if (value === undefined) {
@@ -65,7 +60,7 @@ function parseArgs(argv: string[]): CliOptions {
     }
   }
 
-  return { port, notifications, printBootstrap, help };
+  return { port, notifications, help };
 }
 
 async function main(): Promise<void> {
@@ -117,13 +112,7 @@ async function main(): Promise<void> {
 
   try {
     await server.start();
-    if (options.printBootstrap) {
-      process.stdout.write(
-        `${JSON.stringify({ port: server.port, url: server.mintBootstrapUrl() })}\n`,
-      );
-    } else {
-      process.stderr.write(`tilde-web listening on ${server.url}\n`);
-    }
+    process.stderr.write(`tilde-web listening on ${server.url}\n`);
   } catch (err) {
     await shutdown();
     throw err;

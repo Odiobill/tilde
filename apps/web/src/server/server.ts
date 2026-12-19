@@ -16,7 +16,6 @@ import {
 import { createDesktopNotifier, type NotificationSpawnFn } from './notifications.js';
 import {
   buildSecurityHeaders,
-  SESSION_COOKIE_NAME,
   validateFetchSite,
   validateLoopbackHost,
   validateLoopbackOrigin,
@@ -26,7 +25,6 @@ import { removeWebState, writeWebState } from './state-file.js';
 import { acceptWebSocketUpgrade, WebSocketHandshakeError, type WebSocketConnection } from './ws.js';
 
 const LOOPBACK_HOST = '127.0.0.1';
-const MAX_AUTH_BODY_BYTES = 4096;
 const MAX_PENDING_WS_MESSAGES = 64;
 const MAX_OAUTH_SECRET_SESSIONS = 16;
 const OBSERVER_INITIAL_BACKOFF_MS = 250;
@@ -93,7 +91,6 @@ export interface WebBridgeServer {
   readonly host: '127.0.0.1';
   readonly url: string;
   readonly adminSecret: string;
-  mintBootstrapUrl(): string;
   start(): Promise<void>;
   stop(): Promise<void>;
 }
@@ -103,7 +100,6 @@ export interface CreateWebBridgeServerOptions {
   port?: number;
   publicDir?: string;
   clientDistDir?: string;
-  bootstrapTtlMs?: number;
   notifications?: boolean;
   notificationSpawnFn?: NotificationSpawnFn;
   connectDaemonFn?: typeof connectDaemon;
@@ -159,57 +155,6 @@ function writeRawUpgradeError(socket: Duplex, statusCode: number, reason: string
   socket.end(response);
 }
 
-function readJsonBody(
-  req: http.IncomingMessage,
-  maxBytes: number,
-): Promise<{ status: 'ok'; body: unknown } | { status: 'too_large' } | { status: 'invalid' }> {
-  return new Promise((resolve) => {
-    const chunks: Buffer[] = [];
-    let totalBytes = 0;
-    let settled = false;
-
-    const finish = (
-      result: { status: 'ok'; body: unknown } | { status: 'too_large' } | { status: 'invalid' },
-    ): void => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      resolve(result);
-    };
-
-    req.on('data', (chunk: Buffer | string) => {
-      if (settled) {
-        return;
-      }
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      totalBytes += buf.length;
-      if (totalBytes > maxBytes) {
-        req.resume();
-        finish({ status: 'too_large' });
-        return;
-      }
-      chunks.push(buf);
-    });
-
-    req.on('end', () => {
-      if (settled) {
-        return;
-      }
-      const raw = Buffer.concat(chunks, totalBytes).toString('utf8');
-      try {
-        finish({ status: 'ok', body: JSON.parse(raw) });
-      } catch {
-        finish({ status: 'invalid' });
-      }
-    });
-
-    req.on('error', () => {
-      finish({ status: 'invalid' });
-    });
-  });
-}
-
 function isSafeRelativeAssetPath(relPath: string): { safe: true } | { safe: false; status: 403 | 404 } {
   if (relPath.length === 0 || relPath.includes('\0') || relPath.includes('\\')) {
     return { safe: false, status: 403 };
@@ -254,9 +199,7 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
   const shouldWriteState = options.writeState ?? true;
   const version = options.version ?? DEFAULT_VERSION;
 
-  const authStore = new WebAuthStore({
-    defaultBootstrapTtlMs: options.bootstrapTtlMs,
-  });
+  const authStore = new WebAuthStore();
 
   const notificationsEnabled = options.notifications ?? true;
   const notifier = createDesktopNotifier({
@@ -394,7 +337,7 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
     return countRawHeader(req, 'host') === 1 && validateLoopbackHost(req.headers.host, boundPort);
   };
 
-  const hasValidBrowserMutationHeaders = (req: http.IncomingMessage): boolean => {
+  const hasValidWsOriginHeaders = (req: http.IncomingMessage): boolean => {
     if (countRawHeader(req, 'origin') !== 1) {
       return false;
     }
@@ -562,93 +505,17 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
       return;
     }
 
-    // Auth endpoints
-    if (pathname === '/api/auth/status') {
+    // Liveness probe for the CLI bridge manager.
+    if (pathname === '/api/health') {
       if (method !== 'GET') {
         sendError(res, 405, 'Method not allowed');
         return;
       }
-      sendJson(res, 200, { authenticated: authStore.verifySessionCookie(req.headers.cookie) });
+      sendJson(res, 200, { ok: true, pid: process.pid, version });
       return;
     }
 
-    if (pathname === '/api/auth/session') {
-      if (method !== 'POST') {
-        sendError(res, 405, 'Method not allowed');
-        return;
-      }
-      if (!hasValidBrowserMutationHeaders(req)) {
-        sendError(res, 403, 'Forbidden');
-        return;
-      }
-      const bodyResult = await readJsonBody(req, MAX_AUTH_BODY_BYTES);
-      if (bodyResult.status === 'too_large') {
-        sendError(res, 413, 'Request body too large');
-        return;
-      }
-      if (
-        bodyResult.status === 'invalid' ||
-        !isPlainObject(bodyResult.body) ||
-        typeof bodyResult.body.code !== 'string' ||
-        bodyResult.body.code.length === 0
-      ) {
-        sendError(res, 400, 'Invalid request body');
-        return;
-      }
-      const token = authStore.exchangeBootstrapCode(bodyResult.body.code);
-      if (!token) {
-        sendError(res, 401, 'Invalid or expired bootstrap code');
-        return;
-      }
-      sendJson(
-        res,
-        200,
-        { ok: true },
-        {
-          'Set-Cookie': `${SESSION_COOKIE_NAME}=${token}; HttpOnly; SameSite=Strict; Path=/`,
-        },
-      );
-      return;
-    }
-
-    if (pathname === '/api/auth/logout') {
-      if (method !== 'POST') {
-        sendError(res, 405, 'Method not allowed');
-        return;
-      }
-      if (!hasValidBrowserMutationHeaders(req)) {
-        sendError(res, 403, 'Forbidden');
-        return;
-      }
-      authStore.revokeSessionCookie(req.headers.cookie);
-      sendJson(
-        res,
-        200,
-        { ok: true },
-        {
-          'Set-Cookie': `${SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`,
-        },
-      );
-      return;
-    }
-
-    // Internal daemon/CLI control endpoints
-    if (pathname === '/api/internal/bootstrap') {
-      const auth = hasValidInternalAuth(req);
-      if (!auth.ok) {
-        sendError(res, auth.status, auth.message);
-        return;
-      }
-      if (method !== 'POST') {
-        sendError(res, 405, 'Method not allowed');
-        return;
-      }
-      const { code, expiresAt } = authStore.mintBootstrapCode(options.bootstrapTtlMs);
-      const url = `http://${LOOPBACK_HOST}:${boundPort}/#code=${code}`;
-      sendJson(res, 200, { code, url, expiresAt });
-      return;
-    }
-
+    // Internal daemon/CLI control endpoints.
     if (pathname === '/api/internal/shutdown') {
       const auth = hasValidInternalAuth(req);
       if (!auth.ok) {
@@ -681,13 +548,8 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
       return;
     }
 
-    if (!hasValidBrowserMutationHeaders(req)) {
+    if (!hasValidWsOriginHeaders(req)) {
       writeRawUpgradeError(socket, 403, 'Forbidden');
-      return;
-    }
-
-    if (!authStore.verifySessionCookie(req.headers.cookie)) {
-      writeRawUpgradeError(socket, 401, 'Unauthorized');
       return;
     }
 
@@ -1070,10 +932,6 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
     },
     get adminSecret(): string {
       return authStore.adminSecret;
-    },
-    mintBootstrapUrl(): string {
-      const { code } = authStore.mintBootstrapCode(options.bootstrapTtlMs);
-      return `http://${LOOPBACK_HOST}:${boundPort}/#code=${code}`;
     },
     start,
     stop,

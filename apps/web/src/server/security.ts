@@ -1,21 +1,10 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 
-export const SESSION_COOKIE_NAME = 'tilde_session';
-export const DEFAULT_BOOTSTRAP_TTL_MS = 60_000;
-const MAX_BOOTSTRAP_CODES = 16;
-const MAX_SESSIONS = 32;
 const TOKEN_BYTE_LENGTH = 32;
 const BEARER_HEADER_RE = /^Bearer (\S+)$/;
 
 export interface WebAuthStoreOptions {
   adminSecret?: string;
-  defaultBootstrapTtlMs?: number;
-  now?: () => number;
-}
-
-export interface MintedBootstrapCode {
-  code: string;
-  expiresAt: number;
 }
 
 function generateToken(): string {
@@ -29,28 +18,6 @@ function timingSafeEqualString(a: string, b: string): boolean {
   const bHash = createHash('sha256').update(bBuf).digest();
   const equal = timingSafeEqual(aHash, bHash);
   return equal && aBuf.length === bBuf.length;
-}
-
-function parseSessionCookieValues(cookieHeader: string | undefined): string[] {
-  if (typeof cookieHeader !== 'string' || cookieHeader.length === 0) {
-    return [];
-  }
-  const values: string[] = [];
-  for (const part of cookieHeader.split(';')) {
-    const eqIdx = part.indexOf('=');
-    if (eqIdx === -1) {
-      continue;
-    }
-    const name = part.slice(0, eqIdx).trim();
-    if (name !== SESSION_COOKIE_NAME) {
-      continue;
-    }
-    const value = part.slice(eqIdx + 1).trim();
-    if (value.length > 0) {
-      values.push(value);
-    }
-  }
-  return values;
 }
 
 function isValidPort(port: number): boolean {
@@ -104,124 +71,16 @@ export function buildSecurityHeaders(port: number, contentType?: string): Record
 }
 
 /**
- * In-memory store for the web bridge's admin secret, single-use bootstrap codes,
- * and active browser session tokens.
+ * In-memory store for the web bridge's admin secret and secret redaction.
  */
 export class WebAuthStore {
   readonly adminSecret: string;
-  private readonly defaultBootstrapTtlMs: number;
-  private readonly now: () => number;
-  private readonly bootstrapCodes = new Map<string, number>();
-  private readonly sessions = new Set<string>();
 
   constructor(options: WebAuthStoreOptions = {}) {
     if (options.adminSecret !== undefined && options.adminSecret.length === 0) {
       throw new RangeError('adminSecret must be a non-empty string');
     }
-    const defaultTtl = options.defaultBootstrapTtlMs ?? DEFAULT_BOOTSTRAP_TTL_MS;
-    if (!Number.isFinite(defaultTtl) || defaultTtl <= 0) {
-      throw new RangeError(`defaultBootstrapTtlMs must be a positive finite number, got ${defaultTtl}`);
-    }
     this.adminSecret = options.adminSecret ?? generateToken();
-    this.defaultBootstrapTtlMs = defaultTtl;
-    this.now = options.now ?? Date.now;
-  }
-
-  private pruneExpiredBootstrapCodes(now: number): void {
-    for (const [code, expiresAt] of this.bootstrapCodes) {
-      if (expiresAt <= now) {
-        this.bootstrapCodes.delete(code);
-      }
-    }
-  }
-
-  mintBootstrapCode(ttlMs: number = this.defaultBootstrapTtlMs): MintedBootstrapCode {
-    if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
-      throw new RangeError(`ttlMs must be a positive finite number, got ${ttlMs}`);
-    }
-    const now = this.now();
-    this.pruneExpiredBootstrapCodes(now);
-
-    while (this.bootstrapCodes.size >= MAX_BOOTSTRAP_CODES) {
-      const oldest = this.bootstrapCodes.keys().next().value;
-      if (oldest === undefined) {
-        break;
-      }
-      this.bootstrapCodes.delete(oldest);
-    }
-
-    const code = generateToken();
-    const expiresAt = now + ttlMs;
-    this.bootstrapCodes.set(code, expiresAt);
-    return { code, expiresAt };
-  }
-
-  exchangeBootstrapCode(code: string): string | undefined {
-    if (typeof code !== 'string' || code.length === 0) {
-      return undefined;
-    }
-    const now = this.now();
-    this.pruneExpiredBootstrapCodes(now);
-
-    let matchedCode: string | undefined;
-    for (const [storedCode, expiresAt] of this.bootstrapCodes) {
-      const isMatch = timingSafeEqualString(storedCode, code);
-      if (isMatch && expiresAt > now && matchedCode === undefined) {
-        matchedCode = storedCode;
-      }
-    }
-
-    if (matchedCode === undefined) {
-      return undefined;
-    }
-
-    this.bootstrapCodes.delete(matchedCode);
-
-    while (this.sessions.size >= MAX_SESSIONS) {
-      const oldest = this.sessions.values().next().value;
-      if (oldest === undefined) {
-        break;
-      }
-      this.sessions.delete(oldest);
-    }
-
-    const token = generateToken();
-    this.sessions.add(token);
-    return token;
-  }
-
-  verifySessionCookie(cookieHeader: string | undefined): boolean {
-    const candidates = parseSessionCookieValues(cookieHeader);
-    if (candidates.length === 0) {
-      return false;
-    }
-    let matched = false;
-    for (const storedToken of this.sessions) {
-      for (const candidate of candidates) {
-        if (timingSafeEqualString(storedToken, candidate)) {
-          matched = true;
-        }
-      }
-    }
-    return matched;
-  }
-
-  revokeSessionCookie(cookieHeader: string | undefined): void {
-    const candidates = parseSessionCookieValues(cookieHeader);
-    if (candidates.length === 0) {
-      return;
-    }
-    const toDelete: string[] = [];
-    for (const storedToken of this.sessions) {
-      for (const candidate of candidates) {
-        if (timingSafeEqualString(storedToken, candidate)) {
-          toDelete.push(storedToken);
-        }
-      }
-    }
-    for (const token of toDelete) {
-      this.sessions.delete(token);
-    }
   }
 
   verifyAdminAuth(authHeader: string | undefined): boolean {
@@ -254,12 +113,6 @@ export class WebAuthStore {
     };
 
     addSecret(this.adminSecret);
-    for (const code of this.bootstrapCodes.keys()) {
-      addSecret(code);
-    }
-    for (const token of this.sessions) {
-      addSecret(token);
-    }
     for (const extra of extraSecrets) {
       if (typeof extra === 'string') {
         addSecret(extra);

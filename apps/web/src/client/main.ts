@@ -210,9 +210,6 @@ function shouldUpdateSettingsForAction(action: WebAction, prev: WebAppState, nex
   if (prev.settingsOpen !== next.settingsOpen) {
     return true;
   }
-  if ((prev.transportStatus === 'auth_required') !== (next.transportStatus === 'auth_required')) {
-    return true;
-  }
   if (!next.settingsOpen) {
     return false;
   }
@@ -233,9 +230,6 @@ function shouldUpdateSettingsForAction(action: WebAction, prev: WebAppState, nex
 
 function shouldUpdateOnboardingForAction(action: WebAction, prev: WebAppState, next: WebAppState): boolean {
   if (prev.onboardingOpen !== next.onboardingOpen) {
-    return true;
-  }
-  if ((prev.transportStatus === 'auth_required') !== (next.transportStatus === 'auth_required')) {
     return true;
   }
   if (!next.onboardingOpen) {
@@ -307,9 +301,7 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
   const store = createAppStore({ theme: initialTheme });
   const transport =
     deps?.transport ??
-    createWebSocketTransport(
-      win ? { location: win.location, history: win.history } : undefined,
-    );
+    createWebSocketTransport(win ? { location: win.location } : undefined);
 
   let destroyed = false;
   let hydrating = false;
@@ -699,29 +691,71 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
     );
   };
 
-  const renderRecoveryView = (): HTMLElement =>
-    el(
-      doc,
-      'main',
-      { className: 'workspace-main recovery-view' },
-      el(
-        doc,
-        'div',
-        { className: 'recovery-card', attrs: { role: 'alert' } },
-        el(doc, 'span', { className: 'empty-tilde', attrs: { 'aria-hidden': 'true' }, text: '~' }),
-        el(doc, 'h1', {
-          className: 'recovery-title',
-          text: 'Session expired — run tilde web to reopen',
-        }),
-        el(doc, 'p', {
-          className: 'recovery-hint',
-          text: 'Your running daemon tasks are unaffected. Open a fresh session from your terminal to reconnect.',
-        }),
-      ),
-    );
+  const renderConnectionBanner = (state: WebAppState): HTMLElement | null => {
+    if (state.transportStatus !== 'reconnecting' && state.transportStatus !== 'disconnected') {
+      return null;
+    }
+    const text =
+      state.transportStatus === 'reconnecting'
+        ? 'Reconnecting to Tilde…'
+        : 'Disconnected from Tilde.';
+    return el(doc, 'div', {
+      className: 'connection-banner inline-alert inline-alert--accent',
+      attrs: { role: 'status', 'aria-live': 'polite' },
+      dataset: { status: state.transportStatus },
+      text,
+    });
+  };
 
   const renderWorkspaceSlot = (state: WebAppState): void => {
     const focusSnapshot = captureFocusState(workspaceSlot, doc);
+    const conversationView = renderConversationView(doc, state, {
+      expandedPlanIds,
+      expandedActivityIds,
+      composerDraft,
+      onComposerDraftChange: (value) => {
+        composerDraft = value;
+      },
+      onSendMessage: (text) => {
+        void handleSendMessage(text);
+      },
+      onCancelRun: () => {
+        const activeId = store.getState().activeConversationId;
+        if (activeId) {
+          void transport.call('conversations.cancel', { conversationId: activeId }).catch(() => undefined);
+        }
+      },
+      onSelectModel: (providerId, modelId) => {
+        store.dispatch({ type: 'model_selected', providerId, modelId });
+      },
+      onPlanToggleInspect: (planId) => {
+        if (expandedPlanIds.has(planId)) {
+          expandedPlanIds.delete(planId);
+        } else {
+          expandedPlanIds.add(planId);
+        }
+        renderWorkspaceSlot(store.getState());
+      },
+      onPlanProceed: (planId) => {
+        void handlePlanDecision(planId, 'proceed');
+      },
+      onPlanSkip: (planId) => {
+        void handlePlanDecision(planId, 'skip');
+      },
+      onCopyAttach: (cmd) => copyText(cmd),
+      onToggleActivity: (activityId) => {
+        if (expandedActivityIds.has(activityId)) {
+          expandedActivityIds.delete(activityId);
+        } else {
+          expandedActivityIds.add(activityId);
+        }
+      },
+    });
+    const connectionBanner = renderConnectionBanner(state);
+    if (connectionBanner) {
+      conversationView.insertBefore(connectionBanner, conversationView.firstChild);
+    }
+
     const workspace = el(
       doc,
       'div',
@@ -741,50 +775,7 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
         className: 'rail-backdrop',
         on: { click: () => store.dispatch({ type: 'rail_set', open: false }) },
       }),
-      state.transportStatus === 'auth_required'
-        ? renderRecoveryView()
-        : renderConversationView(doc, state, {
-            expandedPlanIds,
-            expandedActivityIds,
-            composerDraft,
-            onComposerDraftChange: (value) => {
-              composerDraft = value;
-            },
-            onSendMessage: (text) => {
-              void handleSendMessage(text);
-            },
-            onCancelRun: () => {
-              const activeId = store.getState().activeConversationId;
-              if (activeId) {
-                void transport.call('conversations.cancel', { conversationId: activeId }).catch(() => undefined);
-              }
-            },
-            onSelectModel: (providerId, modelId) => {
-              store.dispatch({ type: 'model_selected', providerId, modelId });
-            },
-            onPlanToggleInspect: (planId) => {
-              if (expandedPlanIds.has(planId)) {
-                expandedPlanIds.delete(planId);
-              } else {
-                expandedPlanIds.add(planId);
-              }
-              renderWorkspaceSlot(store.getState());
-            },
-            onPlanProceed: (planId) => {
-              void handlePlanDecision(planId, 'proceed');
-            },
-            onPlanSkip: (planId) => {
-              void handlePlanDecision(planId, 'skip');
-            },
-            onCopyAttach: (cmd) => copyText(cmd),
-            onToggleActivity: (activityId) => {
-              if (expandedActivityIds.has(activityId)) {
-                expandedActivityIds.delete(activityId);
-              } else {
-                expandedActivityIds.add(activityId);
-              }
-            },
-          }),
+      conversationView,
     );
 
     clearElement(workspaceSlot);
@@ -795,7 +786,7 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
   const renderSettingsSlot = (state: WebAppState): void => {
     const focusSnapshot = captureFocusState(settingsSlot, doc);
     clearElement(settingsSlot);
-    if (state.settingsOpen && state.transportStatus !== 'auth_required') {
+    if (state.settingsOpen) {
       settingsSlot.appendChild(
         renderSettingsDrawer(doc, state, {
           memoryDraft,
@@ -889,7 +880,6 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
               .then(() => renderSettingsSlot(store.getState()))
               .catch(() => undefined);
           },
-          onCopyText: copyText,
           onClose: () => store.dispatch({ type: 'settings_set', open: false }),
         }),
       );
@@ -900,7 +890,7 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
   const renderOnboardingSlot = (state: WebAppState): void => {
     const focusSnapshot = captureFocusState(onboardingSlot, doc);
     clearElement(onboardingSlot);
-    if (state.onboardingOpen && state.transportStatus !== 'auth_required') {
+    if (state.onboardingOpen) {
       onboardingSlot.appendChild(
         renderOnboarding(doc, state, {
           step: onboardingStep,

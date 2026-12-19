@@ -4,40 +4,25 @@ set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 UNIT_TEMPLATE="$REPO_ROOT/packaging/systemd/tilde-agentd.service"
-DESKTOP_TEMPLATE="$REPO_ROOT/packaging/desktop/tilde.desktop"
-ICON_SOURCE="$REPO_ROOT/apps/web/public/tilde.svg"
 
-MODE="headless"
 PREFIX=""
 USE_SYSTEMD=1
 PRINT_UNIT=0
-PRINT_DESKTOP=0
 
 usage() {
   cat <<'EOF'
 Usage: scripts/install.sh [options]
 
 Options:
-  --headless       Install the pure-TypeScript daemon, CLI, TUI, and local web UI (default)
-  --desktop        Same pure-TS install plus .desktop launcher, icon, and shortcut hint
   --prefix DIR     Install prefix (default: $HOME/.local)
   --no-systemd     Do not install or enable the systemd --user unit
   --print-unit     Print the rendered systemd --user unit for --prefix and exit
-  --print-desktop  Print the rendered desktop entry for --prefix and exit
   -h, --help       Show this help
 EOF
 }
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --headless)
-      MODE="headless"
-      shift
-      ;;
-    --desktop)
-      MODE="desktop"
-      shift
-      ;;
     --prefix)
       if [ "$#" -lt 2 ] || [ -z "$2" ]; then
         printf 'install.sh: --prefix requires a directory argument\n' >&2
@@ -60,10 +45,6 @@ while [ "$#" -gt 0 ]; do
       ;;
     --print-unit)
       PRINT_UNIT=1
-      shift
-      ;;
-    --print-desktop)
-      PRINT_DESKTOP=1
       shift
       ;;
     -h|--help)
@@ -93,49 +74,18 @@ done
 if [ "$PREFIX" = "/" ]; then
   LIB="/lib/tilde"
   BIN="/bin"
-  SHARE="/share"
 else
   LIB="$PREFIX/lib/tilde"
   BIN="$PREFIX/bin"
-  SHARE="$PREFIX/share"
 fi
 
 dquote() {
   printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\$/\\$/g' -e 's/`/\\`/g'
 }
 
-desktop_exec_arg() {
-  val="$1"
-  escaped=""
-  rest="$val"
-  while :; do
-    case "$rest" in
-      *%*)
-        escaped="${escaped}${rest%%\%*}%%"
-        rest="${rest#*\%}"
-        ;;
-      *)
-        escaped="${escaped}${rest}"
-        break
-        ;;
-    esac
-  done
-  case "$escaped" in
-    *' '*|*'	'*|*'"'*|*"'"*|*"\\"*|*'$'*|*'`'*|*'<'*|*'>'*|*'~'*|*'|'*|*'&'*|*';'*|*'*'*|*'?'*|*'#'*|*'('*|*')'*)
-      # Freedesktop applies string unescaping before Exec double-quote unescaping,
-      # so double backslashes once more after dquote().
-      printf '"%s"' "$(dquote "$escaped" | sed 's/\\/\\\\/g')"
-      ;;
-    *)
-      printf '%s' "$escaped"
-      ;;
-  esac
-}
-
-render_template() {
-  template="$1"
-  placeholder="$2"
-  value="$3"
+render_unit() {
+  placeholder="@TILDE_AGENTD_BIN@"
+  value="$1"
   while IFS= read -r line || [ -n "$line" ]; do
     out=""
     rest="$line"
@@ -152,63 +102,11 @@ render_template() {
       esac
     done
     printf '%s\n' "$out"
-  done < "$template"
-}
-
-render_unit() {
-  render_template "$UNIT_TEMPLATE" "@TILDE_AGENTD_BIN@" "$1"
-}
-
-render_desktop() {
-  render_template "$DESKTOP_TEMPLATE" "@TILDE_BIN@" "$(desktop_exec_arg "$1")"
-}
-
-print_desktop_shortcut_hint() {
-  tilde_bin="$1"
-  exec_cmd="$tilde_bin web --app"
-  case "$tilde_bin" in
-    *' '*|*'	'*|*'"'*|*"'"*|*'$'*|*'`'*)
-      exec_cmd="\"$(dquote "$tilde_bin")\" web --app"
-      ;;
-  esac
-  desktop_id=$(printf '%s %s' "${XDG_CURRENT_DESKTOP:-}" "${DESKTOP_SESSION:-}" | tr '[:upper:]' '[:lower:]')
-  if [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
-    desktop_id="hyprland $desktop_id"
-  fi
-  if [ -n "${SWAYSOCK:-}" ]; then
-    desktop_id="sway $desktop_id"
-  fi
-  case "$desktop_id" in
-    *hyprland*)
-      printf 'Shortcut hint (Hyprland — ~/.config/hypr/hyprland.conf):\n'
-      printf '  bind = SUPER ALT, T, exec, %s\n' "$exec_cmd"
-      ;;
-    *sway*)
-      printf 'Shortcut hint (Sway — ~/.config/sway/config):\n'
-      printf '  bindsym $mod+Alt+t exec %s\n' "$exec_cmd"
-      ;;
-    *gnome*)
-      printf 'Shortcut hint (GNOME — Settings -> Keyboard -> Custom Shortcuts):\n'
-      printf '  Command: %s\n' "$exec_cmd"
-      ;;
-    *kde*|*plasma*)
-      printf 'Shortcut hint (KDE Plasma — System Settings -> Keyboard -> Shortcuts):\n'
-      printf '  Command: %s\n' "$exec_cmd"
-      ;;
-    *)
-      printf 'Shortcut hint — bind a keyboard shortcut to:\n'
-      printf '  %s\n' "$exec_cmd"
-      ;;
-  esac
+  done < "$UNIT_TEMPLATE"
 }
 
 if [ "$PRINT_UNIT" -eq 1 ]; then
   render_unit "$BIN/tilde-agentd"
-  exit 0
-fi
-
-if [ "$PRINT_DESKTOP" -eq 1 ]; then
-  render_desktop "$BIN/tilde"
   exit 0
 fi
 
@@ -248,14 +146,12 @@ PREFIX=$(CDPATH= cd -- "$PREFIX" && pwd)
 if [ "$PREFIX" = "/" ]; then
   LIB="/lib/tilde"
   BIN="/bin"
-  SHARE="/share"
 else
   LIB="$PREFIX/lib/tilde"
   BIN="$PREFIX/bin"
-  SHARE="$PREFIX/share"
 fi
 
-printf 'Building Tilde (%s)...\n' "$MODE"
+printf 'Building Tilde...\n'
 (
   cd "$REPO_ROOT"
   npm ci --ignore-scripts --no-audit --no-fund
@@ -316,21 +212,6 @@ write_launcher() {
 
 write_launcher "tilde" "$LIB/apps/cli/dist/main.js"
 write_launcher "tilde-agentd" "$LIB/apps/daemon/dist/main.js"
-
-if [ "$MODE" = "desktop" ]; then
-  APP_DIR="$SHARE/applications"
-  ICON_DIR="$SHARE/icons/hicolor/scalable/apps"
-  mkdir -p "$APP_DIR" "$ICON_DIR"
-  render_desktop "$BIN/tilde" > "$APP_DIR/tilde.desktop.new"
-  chmod 0644 "$APP_DIR/tilde.desktop.new"
-  mv -f "$APP_DIR/tilde.desktop.new" "$APP_DIR/tilde.desktop"
-  cp "$ICON_SOURCE" "$ICON_DIR/tilde.svg.new"
-  chmod 0644 "$ICON_DIR/tilde.svg.new"
-  mv -f "$ICON_DIR/tilde.svg.new" "$ICON_DIR/tilde.svg"
-  printf 'Installed desktop entry: %s\n' "$APP_DIR/tilde.desktop"
-  printf 'Installed icon: %s\n' "$ICON_DIR/tilde.svg"
-  print_desktop_shortcut_hint "$BIN/tilde"
-fi
 
 if [ "$USE_SYSTEMD" -eq 1 ]; then
   if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then

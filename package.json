@@ -15,7 +15,7 @@
     "build:core": "npm run build",
     "typecheck": "tsc -b --emitDeclarationOnly",
     "test": "npm run build && node scripts/run-tests.mjs",
-    "clean": "rm -rf packages/*/dist apps/*/dist packages/*/tsconfig.tsbuildinfo apps/*/tsconfig.tsbuildinfo"
+    "clean": "rm -rf packages/*/dist apps/*/dist packages/*/tsconfig*.tsbuildinfo apps/*/tsconfig*.tsbuildinfo"
   },
   "dependencies": {
     "@earendil-works/chord": "^1.10.0",

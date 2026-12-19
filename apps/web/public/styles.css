@@ -1521,6 +1521,12 @@ a {
   color: var(--color-ink);
 }
 
+.connection-banner {
+  flex: 0 0 auto;
+  margin: 10px 16px 0;
+  text-align: center;
+}
+
 .settings-backdrop {
   justify-content: flex-end;
   padding: 0;

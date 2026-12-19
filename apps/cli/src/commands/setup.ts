@@ -33,7 +33,7 @@ const MIN_REDACT_LEN = 3;
 const USAGE_NON_TTY_MESSAGE =
   'setup is interactive; for scripts use --provider <id> --api-key-stdin [--model <id>]';
 const FINISH_MESSAGE = 'You\'re all set. Try: tilde ask "what is using my disk?"';
-const SYSTEMD_INSTALL_HINT = 'scripts/install.sh --headless installs the optional unit';
+const SYSTEMD_INSTALL_HINT = 'scripts/install.sh installs the optional unit';
 
 type OAuthFlowInternalResult = 'completed' | 'cancelled' | 'other';
 
