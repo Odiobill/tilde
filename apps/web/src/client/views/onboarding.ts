@@ -44,6 +44,7 @@ export interface OnboardingCallbacks {
   onCancelOAuth(sessionId: string): void;
   onSubmitApiKey(providerId: string, apiKey: string): void;
   onProbeLocal(baseUrl?: string): void;
+  onLocalBaseUrlChange?(baseUrl: string): void;
   onSaveLocalCandidate(candidate: LocalModelCandidate): void;
   onContinueToStep2(defaultProvider: string, defaultModel: string): void;
   onBackToStep1(): void;
@@ -69,14 +70,17 @@ function resolveEffectiveProviderId(
   preferred: string | undefined,
   mode: OnboardingAuthMode,
 ): string {
+  if (mode === 'oauth') {
+    const oauthProviders = providers.filter((p) => p.supportsOAuth);
+    if (oauthProviders.length > 0) {
+      if (preferred && oauthProviders.some((p) => p.providerId === preferred)) {
+        return preferred;
+      }
+      return oauthProviders[0]!.providerId;
+    }
+  }
   if (preferred && providers.some((p) => p.providerId === preferred)) {
     return preferred;
-  }
-  if (mode === 'oauth') {
-    const oauthProvider = providers.find((p) => p.supportsOAuth);
-    if (oauthProvider) {
-      return oauthProvider.providerId;
-    }
   }
   const configured = providers.find((p) => p.configured);
   if (configured) {
@@ -167,16 +171,18 @@ function renderStep1(
 ): HTMLElement {
   const mode: OnboardingAuthMode = callbacks.authMode ?? 'oauth';
   const providers = state.providers;
-  const selectedProviderId = resolveEffectiveProviderId(
-    providers,
-    callbacks.selectedProviderId ?? state.selectedProviderId ?? state.config?.defaultProvider,
-    mode,
-  );
+  const preferredProviderId =
+    callbacks.selectedProviderId ?? state.selectedProviderId ?? state.config?.defaultProvider;
+  const selectedProviderId = resolveEffectiveProviderId(providers, preferredProviderId, mode);
   let activeProviderId = selectedProviderId;
+  const preferredModelId =
+    preferredProviderId === undefined || selectedProviderId === preferredProviderId
+      ? (callbacks.selectedModelId ?? state.selectedModelId ?? state.config?.defaultModel)
+      : undefined;
   let activeModelId = resolveEffectiveModelId(
     providers,
     selectedProviderId,
-    callbacks.selectedModelId ?? state.selectedModelId ?? state.config?.defaultModel,
+    preferredModelId,
   );
 
   const children: Array<Node | null> = [];
@@ -240,7 +246,7 @@ function renderStep1(
   if (mode === 'oauth') {
     const oauthProviders = providers.filter((p) => p.supportsOAuth);
     const list = oauthProviders.length > 0 ? oauthProviders : providers;
-    const oauthProviderId = resolveEffectiveProviderId(list, activeProviderId, 'oauth');
+    const oauthProviderId = activeProviderId;
     let currentOAuthProvider = oauthProviderId;
 
     const providerSelect = el(
@@ -484,6 +490,9 @@ function renderStep1(
       dataset: { field: 'local-base-url' },
     });
     baseUrlInput.value = callbacks.localBaseUrl ?? '';
+    baseUrlInput.addEventListener('input', () => {
+      callbacks.onLocalBaseUrlChange?.(baseUrlInput.value);
+    });
 
     authPanelChildren.push(
       el(

@@ -127,6 +127,15 @@ a {
   height: 100%;
 }
 
+.slot-workspace {
+  height: 100%;
+}
+
+.slot-settings,
+.slot-onboarding {
+  display: contents;
+}
+
 /* Workspace shell */
 
 .workspace {

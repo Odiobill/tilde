@@ -5,7 +5,7 @@ import type {
   TildeEvent,
 } from '@tilde/protocol';
 import { clearElement, el } from './dom.js';
-import { createAppStore, type ThemePreference, type WebAppState } from './state.js';
+import { createAppStore, type ThemePreference, type WebAction, type WebAppState } from './state.js';
 import { createWebSocketTransport, type TildeTransport } from './transport.js';
 import { renderConversationView } from './views/conversation.js';
 import {
@@ -128,6 +128,135 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+interface FocusSnapshot {
+  selector: string;
+  selectionStart?: number;
+  selectionEnd?: number;
+}
+
+function isDescendant(root: Node, candidate: Node): boolean {
+  let current: Node | null = candidate;
+  while (current) {
+    if (current === root) {
+      return true;
+    }
+    current = current.parentNode;
+  }
+  return false;
+}
+
+function selectorForElement(element: Element): string | undefined {
+  const id = element.getAttribute('id');
+  if (id && /^[A-Za-z0-9_-]+$/.test(id)) {
+    return `#${id}`;
+  }
+  const field = element.getAttribute('data-field');
+  if (field && /^[A-Za-z0-9_-]+$/.test(field)) {
+    return `[data-field="${field}"]`;
+  }
+  if (element.classList.contains('composer-input')) {
+    return '.composer-input';
+  }
+  return undefined;
+}
+
+function captureFocusState(container: Element, doc: Document): FocusSnapshot | undefined {
+  const active = (doc as { activeElement?: Element | null }).activeElement;
+  if (!active || !isDescendant(container, active)) {
+    return undefined;
+  }
+  const selector = selectorForElement(active);
+  if (!selector) {
+    return undefined;
+  }
+  const inputLike = active as { selectionStart?: number | null; selectionEnd?: number | null };
+  return {
+    selector,
+    selectionStart:
+      typeof inputLike.selectionStart === 'number' ? inputLike.selectionStart : undefined,
+    selectionEnd:
+      typeof inputLike.selectionEnd === 'number' ? inputLike.selectionEnd : undefined,
+  };
+}
+
+function restoreFocusState(container: Element, snapshot: FocusSnapshot | undefined): void {
+  if (!snapshot) {
+    return;
+  }
+  const target = container.querySelector(snapshot.selector) as
+    | (Element & {
+        focus?: () => void;
+        setSelectionRange?: (start: number, end: number) => void;
+      })
+    | null;
+  if (!target) {
+    return;
+  }
+  target.focus?.();
+  if (
+    typeof snapshot.selectionStart === 'number' &&
+    typeof snapshot.selectionEnd === 'number' &&
+    typeof target.setSelectionRange === 'function'
+  ) {
+    try {
+      target.setSelectionRange(snapshot.selectionStart, snapshot.selectionEnd);
+    } catch {
+      // Some input types (e.g. password, select) reject setSelectionRange.
+    }
+  }
+}
+
+function shouldUpdateSettingsForAction(action: WebAction, prev: WebAppState, next: WebAppState): boolean {
+  if (prev.settingsOpen !== next.settingsOpen) {
+    return true;
+  }
+  if ((prev.transportStatus === 'auth_required') !== (next.transportStatus === 'auth_required')) {
+    return true;
+  }
+  if (!next.settingsOpen) {
+    return false;
+  }
+  switch (action.type) {
+    case 'hydrate':
+    case 'memory_updated':
+    case 'profile_updated':
+    case 'providers_updated':
+    case 'config_updated':
+    case 'theme_set':
+    case 'settings_set':
+    case 'settings_toggle':
+      return true;
+    default:
+      return false;
+  }
+}
+
+function shouldUpdateOnboardingForAction(action: WebAction, prev: WebAppState, next: WebAppState): boolean {
+  if (prev.onboardingOpen !== next.onboardingOpen) {
+    return true;
+  }
+  if ((prev.transportStatus === 'auth_required') !== (next.transportStatus === 'auth_required')) {
+    return true;
+  }
+  if (!next.onboardingOpen) {
+    return false;
+  }
+  switch (action.type) {
+    case 'hydrate':
+    case 'profile_updated':
+    case 'providers_updated':
+    case 'config_updated':
+    case 'onboarding_set':
+    case 'oauth_started':
+    case 'oauth_cleared':
+      return true;
+    case 'event':
+      return action.event.type === 'oauth_completed' || action.event.type === 'oauth_failed';
+    default:
+      return false;
+  }
+}
+
 function shouldNotifyEvent(event: TildeEvent): { title: string; body: string } | undefined {
   switch (event.type) {
     case 'plan_pending':
@@ -163,6 +292,14 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
   if (!mountRoot) {
     return { destroy: () => undefined };
   }
+
+  const workspaceSlot = el(doc, 'div', { className: 'slot-workspace' });
+  const settingsSlot = el(doc, 'div', { className: 'slot-settings' });
+  const onboardingSlot = el(doc, 'div', { className: 'slot-onboarding' });
+  clearElement(mountRoot);
+  mountRoot.appendChild(workspaceSlot);
+  mountRoot.appendChild(settingsSlot);
+  mountRoot.appendChild(onboardingSlot);
 
   const initialTheme = readStoredTheme(win);
   applyThemeToDocument(doc, initialTheme);
@@ -320,9 +457,14 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
       });
 
       const currentState = store.getState();
+      const preferredOAuth =
+        onboardingAuthMode === 'oauth'
+          ? currentState.providers.find((p) => p.supportsOAuth)?.providerId
+          : undefined;
       onboardingProviderId =
         onboardingProviderId ??
         currentState.config?.defaultProvider ??
+        preferredOAuth ??
         currentState.providers.find((p) => p.configured)?.providerId ??
         currentState.providers[0]?.providerId;
       if (!onboardingModelId && onboardingProviderId) {
@@ -563,12 +705,8 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
       ),
     );
 
-  const render = (): void => {
-    if (destroyed) {
-      return;
-    }
-    const state = store.getState();
-
+  const renderWorkspaceSlot = (state: WebAppState): void => {
+    const focusSnapshot = captureFocusState(workspaceSlot, doc);
     const workspace = el(
       doc,
       'div',
@@ -615,7 +753,7 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
               } else {
                 expandedPlanIds.add(planId);
               }
-              render();
+              renderWorkspaceSlot(store.getState());
             },
             onPlanProceed: (planId) => {
               void handlePlanDecision(planId, 'proceed');
@@ -634,8 +772,16 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
           }),
     );
 
+    clearElement(workspaceSlot);
+    workspaceSlot.appendChild(workspace);
+    restoreFocusState(workspaceSlot, focusSnapshot);
+  };
+
+  const renderSettingsSlot = (state: WebAppState): void => {
+    const focusSnapshot = captureFocusState(settingsSlot, doc);
+    clearElement(settingsSlot);
     if (state.settingsOpen && state.transportStatus !== 'auth_required') {
-      workspace.appendChild(
+      settingsSlot.appendChild(
         renderSettingsDrawer(doc, state, {
           memoryDraft,
           memorySaving,
@@ -648,7 +794,7 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
           onSaveMemory: (content) => {
             memorySaving = true;
             memoryError = undefined;
-            render();
+            renderSettingsSlot(store.getState());
             void transport
               .call('memory.set', { content })
               .then(() => {
@@ -663,7 +809,7 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
               })
               .finally(() => {
                 memorySaving = false;
-                render();
+                renderSettingsSlot(store.getState());
               });
           },
           onReloadMemory: () => {
@@ -676,16 +822,16 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
                 }
                 memoryDraft = res.content;
                 store.dispatch({ type: 'memory_updated', content: res.content });
-                render();
+                renderSettingsSlot(store.getState());
               })
               .catch((err: unknown) => {
                 memoryError = errorMessage(err);
-                render();
+                renderSettingsSlot(store.getState());
               });
           },
           onRefreshProfile: () => {
             profileRefreshing = true;
-            render();
+            renderSettingsSlot(store.getState());
             void transport
               .call('profile.refresh', undefined)
               .then((profile) => {
@@ -697,7 +843,7 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
               .catch(() => undefined)
               .finally(() => {
                 profileRefreshing = false;
-                render();
+                renderSettingsSlot(store.getState());
               });
           },
           onSelectDefaultModel: (providerId, modelId) => {
@@ -725,17 +871,22 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
               return;
             }
             void NotificationCtor.requestPermission()
-              .then(() => render())
+              .then(() => renderSettingsSlot(store.getState()))
               .catch(() => undefined);
           },
           onCopyText: copyText,
           onClose: () => store.dispatch({ type: 'settings_set', open: false }),
         }),
       );
+      restoreFocusState(settingsSlot, focusSnapshot);
     }
+  };
 
+  const renderOnboardingSlot = (state: WebAppState): void => {
+    const focusSnapshot = captureFocusState(onboardingSlot, doc);
+    clearElement(onboardingSlot);
     if (state.onboardingOpen && state.transportStatus !== 'auth_required') {
-      workspace.appendChild(
+      onboardingSlot.appendChild(
         renderOnboarding(doc, state, {
           step: onboardingStep,
           authMode: onboardingAuthMode,
@@ -752,7 +903,18 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
           onSelectAuthMode: (mode) => {
             onboardingAuthMode = mode;
             onboardingAuthError = undefined;
-            render();
+            if (mode === 'oauth') {
+              const providers = store.getState().providers;
+              const oauthProviders = providers.filter((p) => p.supportsOAuth);
+              if (
+                oauthProviders.length > 0 &&
+                !oauthProviders.some((p) => p.providerId === onboardingProviderId)
+              ) {
+                onboardingProviderId = oauthProviders[0]!.providerId;
+                onboardingModelId = oauthProviders[0]!.defaultModel ?? oauthProviders[0]!.models?.[0];
+              }
+            }
+            renderOnboardingSlot(store.getState());
           },
           onContinueWithPiAuth: () => {
             const current = store.getState();
@@ -768,7 +930,7 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
             onboardingProviderId = providerId;
             const match = store.getState().providers.find((p) => p.providerId === providerId);
             onboardingModelId = match?.defaultModel ?? match?.models?.[0];
-            render();
+            renderOnboardingSlot(store.getState());
           },
           onSelectModel: (modelId) => {
             onboardingModelId = modelId;
@@ -792,11 +954,11 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
                   status: 'pending',
                 };
                 store.dispatch({ type: 'oauth_started', sessionId: res.sessionId, providerId });
-                render();
+                renderOnboardingSlot(store.getState());
               })
               .catch((err: unknown) => {
                 onboardingAuthError = errorMessage(err);
-                render();
+                renderOnboardingSlot(store.getState());
               });
           },
           onSubmitOAuthCode: (sessionId, code) => {
@@ -805,7 +967,7 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
               .call('auth.submitOAuthCode', { sessionId, code })
               .catch((err: unknown) => {
                 onboardingAuthError = errorMessage(err);
-                render();
+                renderOnboardingSlot(store.getState());
               });
           },
           onCancelOAuth: (sessionId) => {
@@ -817,7 +979,7 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
                 }
                 oauthView = undefined;
                 store.dispatch({ type: 'oauth_cleared' });
-                render();
+                renderOnboardingSlot(store.getState());
               });
           },
           onSubmitApiKey: (providerId, apiKey) => {
@@ -830,8 +992,11 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
                 onboardingAuthError = errorMessage(err);
               })
               .finally(() => {
-                render();
+                renderOnboardingSlot(store.getState());
               });
+          },
+          onLocalBaseUrlChange: (baseUrl) => {
+            localBaseUrl = baseUrl;
           },
           onProbeLocal: (baseUrl) => {
             localProbing = true;
@@ -839,7 +1004,7 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
             if (baseUrl !== undefined) {
               localBaseUrl = baseUrl;
             }
-            render();
+            renderOnboardingSlot(store.getState());
             const params = baseUrl
               ? { endpoints: [{ name: 'Custom', baseUrl }] }
               : undefined;
@@ -859,7 +1024,7 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
               })
               .finally(() => {
                 localProbing = false;
-                render();
+                renderOnboardingSlot(store.getState());
               });
           },
           onSaveLocalCandidate: (candidate) => {
@@ -898,7 +1063,7 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
                 onboardingAuthError = errorMessage(err);
               })
               .finally(() => {
-                render();
+                renderOnboardingSlot(store.getState());
               });
           },
           onContinueToStep2: (defaultProvider, defaultModel) => {
@@ -906,7 +1071,7 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
           },
           onBackToStep1: () => {
             onboardingStep = 1;
-            render();
+            renderOnboardingSlot(store.getState());
           },
           onFinish: () => {
             onboardingStep = 1;
@@ -916,10 +1081,18 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
           onCopyText: copyText,
         }),
       );
+      restoreFocusState(onboardingSlot, focusSnapshot);
     }
+  };
 
-    clearElement(mountRoot);
-    mountRoot.appendChild(workspace);
+  const render = (): void => {
+    if (destroyed) {
+      return;
+    }
+    const state = store.getState();
+    renderWorkspaceSlot(state);
+    renderSettingsSlot(state);
+    renderOnboardingSlot(state);
   };
 
   const onVisibilityChange = (): void => {
@@ -953,7 +1126,18 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
     }
   };
 
-  const unsubStore = store.subscribe(() => render());
+  const unsubStore = store.subscribe((next, prev, action) => {
+    if (destroyed) {
+      return;
+    }
+    renderWorkspaceSlot(next);
+    if (shouldUpdateSettingsForAction(action, prev, next)) {
+      renderSettingsSlot(next);
+    }
+    if (shouldUpdateOnboardingForAction(action, prev, next)) {
+      renderOnboardingSlot(next);
+    }
+  });
   const unsubStatus = transport.onStatus((status, detail) => {
     store.dispatch({ type: 'transport_status', status, detail });
     if (status === 'connected') {
@@ -968,12 +1152,12 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
         oauthView = { ...oauthView, status: 'completed', error: undefined };
       }
       onboardingProviderId = event.providerId;
-      void refreshProviders().then(() => render());
+      void refreshProviders().then(() => renderOnboardingSlot(store.getState()));
     } else if (event.type === 'oauth_failed') {
       if (oauthView && oauthView.sessionId === event.sessionId) {
         oauthView = { ...oauthView, status: 'failed', error: event.error };
       }
-      render();
+      renderOnboardingSlot(store.getState());
     } else {
       emitBrowserNotification(event);
     }

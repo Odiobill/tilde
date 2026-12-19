@@ -446,6 +446,65 @@ describe('renderOnboarding', () => {
     assert.equal(wentBack, true);
     assert.equal(finished, true);
   });
+
+  it('keeps OAuth provider dropdown, default model picker, and Continue payload in sync when a non-OAuth provider is first and selected', () => {
+    const doc = createFakeDocument();
+    const events: string[] = [];
+    const nonOAuthFirst: ProviderAuthStatus[] = [
+      {
+        providerId: 'anthropic',
+        name: 'Anthropic',
+        kind: 'builtin',
+        configured: false,
+        supportsOAuth: false,
+        models: ['claude-sonnet-4-5', 'claude-opus-4-1'],
+        defaultModel: 'claude-sonnet-4-5',
+      },
+      {
+        providerId: 'openai-codex',
+        name: 'OpenAI Codex',
+        kind: 'builtin',
+        configured: false,
+        supportsOAuth: true,
+        models: ['gpt-5-codex', 'gpt-5'],
+        defaultModel: 'gpt-5-codex',
+      },
+    ];
+
+    const view = renderOnboarding(
+      doc.asDocument(),
+      makeState({
+        onboardingOpen: true,
+        providers: nonOAuthFirst,
+        selectedProviderId: 'anthropic',
+        selectedModelId: 'claude-sonnet-4-5',
+      }),
+      makeOnboardingCallbacks({
+        step: 1,
+        authMode: 'oauth',
+        selectedProviderId: 'anthropic',
+        selectedModelId: 'claude-sonnet-4-5',
+        onContinueToStep2: (provider, model) => events.push(`next:${provider}:${model}`),
+      }),
+    ) as unknown as FakeElement;
+
+    const oauthSelect = view.querySelector('select[aria-label="OAuth provider"]');
+    assert.ok(oauthSelect);
+    assert.equal(oauthSelect.value, 'openai-codex');
+
+    const modelSelect = view.querySelector('select[data-field="default-model"]');
+    assert.ok(modelSelect);
+    assert.equal(modelSelect.value, 'gpt-5-codex');
+    assert.deepEqual(
+      modelSelect.querySelectorAll('option').map((opt) => opt.getAttribute('value')),
+      ['gpt-5-codex', 'gpt-5'],
+    );
+
+    const continueBtn = view.querySelector('button[data-action="onboarding-continue"]');
+    assert.ok(continueBtn);
+    click(continueBtn);
+    assert.deepEqual(events, ['next:openai-codex:gpt-5-codex']);
+  });
 });
 
 describe('renderSettingsDrawer', () => {
@@ -587,5 +646,157 @@ describe('mountTildeWebApp', () => {
 
     app.destroy();
     assert.equal(fakeTransport.isClosed(), true);
+  });
+
+  it('preserves composer focus/selection and onboarding inputs across background text_delta events and preserves localBaseUrl across onboarding re-renders', async () => {
+    const doc = createFakeDocument();
+    const root = doc.createElement('div');
+    root.setAttribute('id', 'app');
+    doc.body.appendChild(root);
+
+    // Wire minimal activeElement/focus/selectionRange hooks on fake document for focus regression testing.
+    let activeEl: FakeElement | null = null;
+    const rawDoc = doc.asDocument() as Document & {
+      hidden?: boolean;
+      activeElement?: FakeElement | null;
+    };
+    rawDoc.hidden = false;
+    Object.defineProperty(rawDoc, 'activeElement', {
+      configurable: true,
+      get: () => activeEl,
+    });
+    const attachFocusProps = (node: FakeElement, start?: number, end?: number): void => {
+      const target = node as FakeElement & {
+        selectionStart?: number;
+        selectionEnd?: number;
+        focus?: () => void;
+        setSelectionRange?: (s: number, e: number) => void;
+      };
+      target.selectionStart = start;
+      target.selectionEnd = end;
+      target.focus = () => {
+        activeEl = node;
+      };
+      target.setSelectionRange = (s: number, e: number) => {
+        target.selectionStart = s;
+        target.selectionEnd = e;
+      };
+    };
+
+    const fakeWin = {
+      localStorage: {
+        getItem: () => null,
+        setItem: () => undefined,
+        removeItem: () => undefined,
+      },
+    } as unknown as Window;
+
+    const fakeTransport = createFakeTransport();
+    const origCall = fakeTransport.transport.call.bind(fakeTransport.transport);
+    fakeTransport.transport.call = async (method, params) => {
+      if (method === 'config.get') {
+        return {} as never;
+      }
+      if (method === 'auth.listProviders') {
+        // Non-OAuth provider at index 0 to also exercise hydrate() ordering end-to-end.
+        return [
+          {
+            providerId: 'anthropic',
+            name: 'Anthropic',
+            kind: 'builtin',
+            configured: false,
+            supportsOAuth: false,
+            models: ['claude-sonnet-4-5'],
+            defaultModel: 'claude-sonnet-4-5',
+          },
+          {
+            providerId: 'openai-codex',
+            name: 'OpenAI Codex',
+            kind: 'builtin',
+            configured: false,
+            supportsOAuth: true,
+            models: ['gpt-5-codex'],
+            defaultModel: 'gpt-5-codex',
+          },
+        ] as never;
+      }
+      if (method === 'auth.probeLocal') {
+        return [] as never;
+      }
+      return origCall(method, params);
+    };
+
+    const app = mountTildeWebApp({
+      doc: rawDoc,
+      win: fakeWin,
+      transport: fakeTransport.transport,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    // Hydrate with non-OAuth provider first still selects OAuth provider and matching model on Step 1.
+    const oauthSelect = root.querySelector('select[aria-label="OAuth provider"]');
+    const modelSelect = root.querySelector('select[data-field="default-model"]');
+    assert.ok(oauthSelect && modelSelect);
+    assert.equal(oauthSelect.value, 'openai-codex');
+    assert.equal(modelSelect.value, 'gpt-5-codex');
+
+    // API key input survives background text_delta because onboardingSlot is not torn down.
+    const apiTab = root.querySelector('button[data-auth-mode="apikey"]');
+    assert.ok(apiTab);
+    click(apiTab);
+    const apiInput = root.querySelector('input[type="password"]');
+    assert.ok(apiInput);
+    apiInput.value = 'sk-unsaved-live-typing';
+    fakeTransport.emitEvent({
+      type: 'text_delta',
+      conversationId: 'bg-conv',
+      delta: 'hello',
+      timestamp: '2026-12-19T08:00:00.000Z',
+    });
+    assert.equal(root.querySelector('input[type="password"]'), apiInput);
+    assert.equal(apiInput.value, 'sk-unsaved-live-typing');
+
+    // localBaseUrl input survives both background text_delta and explicit onboarding re-renders.
+    const localTab = root.querySelector('button[data-auth-mode="local"]');
+    assert.ok(localTab);
+    click(localTab);
+    const baseUrlInput = root.querySelector('input[data-field="local-base-url"]');
+    assert.ok(baseUrlInput);
+    baseUrlInput.value = 'http://127.0.0.1:9999/v1';
+    baseUrlInput.dispatchEvent(new FakeEvent('input', { bubbles: true }));
+    const probeBtn = root.querySelector('button[data-action="probe-local"]');
+    assert.ok(probeBtn);
+    click(probeBtn);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const baseUrlAfterProbe = root.querySelector('input[data-field="local-base-url"]');
+    assert.ok(baseUrlAfterProbe);
+    assert.equal(baseUrlAfterProbe.value, 'http://127.0.0.1:9999/v1');
+
+    // Composer focus & selectionStart/selectionEnd survive workspace re-render on event dispatch.
+    const origCreateElement = doc.createElement.bind(doc);
+    doc.createElement = (tagName: string) => {
+      const created = origCreateElement(tagName);
+      if (tagName.toLowerCase() === 'textarea') {
+        attachFocusProps(created);
+      }
+      return created;
+    };
+    const finishOrBack = root.querySelector('button[data-action="onboarding-continue"]');
+    assert.ok(finishOrBack);
+    // Trigger a workspace re-render via Ctrl+B while composer is focused with a selection range.
+    const initialComposer = root.querySelector('.composer-input');
+    assert.ok(initialComposer);
+    attachFocusProps(initialComposer, 2, 5);
+    activeEl = initialComposer;
+    doc.dispatchEvent(new FakeKeyboardEvent('b', { ctrlKey: true }));
+    const restoredComposer = root.querySelector('.composer-input') as
+      | (FakeElement & { selectionStart?: number; selectionEnd?: number })
+      | null;
+    assert.ok(restoredComposer);
+    assert.equal(activeEl, restoredComposer);
+    assert.equal(restoredComposer.selectionStart, 2);
+    assert.equal(restoredComposer.selectionEnd, 5);
+
+    app.destroy();
   });
 });
