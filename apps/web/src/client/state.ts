@@ -1,0 +1,752 @@
+import type {
+  ActivityItem,
+  ConversationMessage,
+  ConversationStatus,
+  ConversationSummary,
+  MachineProfile,
+  PlanCheckPayload,
+  PlanStatus,
+  ProviderAuthStatus,
+  TaskSummary,
+  TildeConfig,
+  TildeEvent,
+} from '@tilde/protocol';
+import type { TransportStatus } from './transport.js';
+
+export type ThemePreference = 'system' | 'dark' | 'light';
+
+export interface ActiveOAuthState {
+  sessionId: string;
+  providerId: string;
+  status: 'pending' | 'completed' | 'failed';
+  error?: string;
+}
+
+export interface AppSnapshot {
+  config?: TildeConfig;
+  profile?: MachineProfile;
+  providers?: ProviderAuthStatus[];
+  memory?: string;
+  conversations?: ConversationSummary[];
+  tasks?: TaskSummary[];
+  activeConversationId?: string;
+  messages?: ConversationMessage[];
+  pendingPlans?: PlanCheckPayload[];
+}
+
+export interface WebAppState {
+  transportStatus: TransportStatus;
+  transportDetail?: string;
+  hydrated: boolean;
+  railOpen: boolean;
+  settingsOpen: boolean;
+  onboardingOpen: boolean;
+  theme: ThemePreference;
+  config?: TildeConfig;
+  profile?: MachineProfile;
+  providers: ProviderAuthStatus[];
+  memory: string;
+  conversations: ConversationSummary[];
+  tasks: TaskSummary[];
+  activeConversationId?: string;
+  messages: ConversationMessage[];
+  pendingPlans: PlanCheckPayload[];
+  streamingText: string;
+  liveActivities: ActivityItem[];
+  runError?: string;
+  selectedProviderId?: string;
+  selectedModelId?: string;
+  oauth?: ActiveOAuthState;
+}
+
+export type WebAction =
+  | { type: 'transport_status'; status: TransportStatus; detail?: string }
+  | { type: 'hydrate'; snapshot: AppSnapshot }
+  | {
+      type: 'conversation_loaded';
+      summary: ConversationSummary;
+      messages: ConversationMessage[];
+      pendingPlans: PlanCheckPayload[];
+    }
+  | { type: 'conversation_selected'; conversationId: string | undefined }
+  | { type: 'message_appended'; message: ConversationMessage }
+  | { type: 'config_updated'; config: TildeConfig }
+  | { type: 'profile_updated'; profile: MachineProfile }
+  | { type: 'providers_updated'; providers: ProviderAuthStatus[] }
+  | { type: 'memory_updated'; content: string }
+  | { type: 'model_selected'; providerId?: string; modelId?: string }
+  | { type: 'rail_set'; open: boolean }
+  | { type: 'rail_toggle' }
+  | { type: 'settings_set'; open: boolean }
+  | { type: 'settings_toggle' }
+  | { type: 'onboarding_set'; open: boolean }
+  | { type: 'theme_set'; theme: ThemePreference }
+  | { type: 'oauth_started'; sessionId: string; providerId: string }
+  | { type: 'oauth_cleared' }
+  | { type: 'event'; event: TildeEvent };
+
+export interface AppStore {
+  getState(): WebAppState;
+  dispatch(action: WebAction): WebAppState;
+  subscribe(listener: (state: WebAppState, prev: WebAppState, action: WebAction) => void): () => void;
+}
+
+function createDefaultState(initial?: Partial<WebAppState>): WebAppState {
+  const onboardingOpen =
+    initial?.onboardingOpen ?? (initial?.config ? !initial.config.defaultProvider : false);
+  return {
+    transportStatus: initial?.transportStatus ?? 'disconnected',
+    transportDetail: initial?.transportDetail,
+    hydrated: initial?.hydrated ?? false,
+    railOpen: initial?.railOpen ?? false,
+    settingsOpen: initial?.settingsOpen ?? false,
+    onboardingOpen,
+    theme: initial?.theme ?? 'system',
+    config: initial?.config,
+    profile: initial?.profile,
+    providers: initial?.providers ? [...initial.providers] : [],
+    memory: initial?.memory ?? '',
+    conversations: initial?.conversations ? [...initial.conversations] : [],
+    tasks: initial?.tasks ? [...initial.tasks] : [],
+    activeConversationId: initial?.activeConversationId,
+    messages: initial?.messages ? [...initial.messages] : [],
+    pendingPlans: initial?.pendingPlans ? [...initial.pendingPlans] : [],
+    streamingText: initial?.streamingText ?? '',
+    liveActivities: initial?.liveActivities ? [...initial.liveActivities] : [],
+    runError: initial?.runError,
+    selectedProviderId: initial?.selectedProviderId ?? initial?.config?.defaultProvider,
+    selectedModelId: initial?.selectedModelId ?? initial?.config?.defaultModel,
+    oauth: initial?.oauth,
+  };
+}
+
+function sortConversations(items: readonly ConversationSummary[]): ConversationSummary[] {
+  return [...items].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
+function upsertConversation(
+  conversations: readonly ConversationSummary[],
+  summary: ConversationSummary,
+): ConversationSummary[] {
+  const idx = conversations.findIndex((item) => item.id === summary.id);
+  const next =
+    idx === -1
+      ? [...conversations, summary]
+      : conversations.map((item, i) => (i === idx ? summary : item));
+  return sortConversations(next);
+}
+
+function setConversationStatus(
+  conversations: readonly ConversationSummary[],
+  conversationId: string,
+  status: ConversationStatus,
+  updatedAt: string,
+): ConversationSummary[] {
+  const idx = conversations.findIndex((item) => item.id === conversationId);
+  if (idx === -1) {
+    return conversations as ConversationSummary[];
+  }
+  return conversations.map((item, i) =>
+    i === idx ? { ...item, status, updatedAt } : item,
+  );
+}
+
+function upsertTaskStatus(
+  tasks: readonly TaskSummary[],
+  conversations: readonly ConversationSummary[],
+  conversationId: string,
+  status: ConversationStatus,
+  updatedAt: string,
+  options?: { activePlanId?: string; clearActivePlanId?: boolean; title?: string },
+): TaskSummary[] {
+  const idx = tasks.findIndex((task) => task.conversationId === conversationId);
+  const convTitle =
+    options?.title ??
+    conversations.find((conv) => conv.id === conversationId)?.title ??
+    conversationId;
+
+  if (idx === -1) {
+    if (status === 'idle') {
+      return tasks as TaskSummary[];
+    }
+    const created: TaskSummary = {
+      conversationId,
+      title: convTitle,
+      status,
+      updatedAt,
+      ...(options?.activePlanId !== undefined ? { activePlanId: options.activePlanId } : {}),
+    };
+    return [...tasks, created];
+  }
+
+  return tasks.map((task, i) => {
+    if (i !== idx) {
+      return task;
+    }
+    const nextPlanId = options?.clearActivePlanId
+      ? undefined
+      : options?.activePlanId !== undefined
+        ? options.activePlanId
+        : status === 'idle'
+          ? undefined
+          : task.activePlanId;
+    const updated: TaskSummary = {
+      conversationId: task.conversationId,
+      title: options?.title ?? task.title,
+      status,
+      updatedAt,
+      ...(nextPlanId !== undefined ? { activePlanId: nextPlanId } : {}),
+    };
+    return updated;
+  });
+}
+
+function upsertActivity(
+  activities: readonly ActivityItem[],
+  activity: ActivityItem,
+): ActivityItem[] {
+  const idx = activities.findIndex((item) => item.id === activity.id);
+  if (idx === -1) {
+    return [...activities, activity];
+  }
+  return activities.map((item, i) => (i === idx ? activity : item));
+}
+
+function upsertPlan(
+  plans: readonly PlanCheckPayload[],
+  plan: PlanCheckPayload,
+): PlanCheckPayload[] {
+  const idx = plans.findIndex((item) => item.planId === plan.planId);
+  if (idx === -1) {
+    return [...plans, plan];
+  }
+  return plans.map((item, i) => (i === idx ? plan : item));
+}
+
+function upsertMessage(
+  messages: readonly ConversationMessage[],
+  message: ConversationMessage,
+): ConversationMessage[] {
+  const idx = messages.findIndex((item) => item.id === message.id);
+  if (idx === -1) {
+    return [...messages, message];
+  }
+  return messages.map((item, i) => (i === idx ? message : item));
+}
+
+function conversationStatusForPlanStatus(planStatus: PlanStatus): ConversationStatus | undefined {
+  switch (planStatus) {
+    case 'pending':
+      return 'awaiting_plan';
+    case 'awaiting_elevation':
+      return 'awaiting_elevation';
+    case 'running':
+      return 'running';
+    case 'failed':
+    case 'interrupted':
+      return 'error';
+    case 'completed':
+    case 'skipped':
+      return 'running';
+  }
+}
+
+function isTerminalPlanStatus(planStatus: PlanStatus): boolean {
+  return (
+    planStatus === 'completed' ||
+    planStatus === 'failed' ||
+    planStatus === 'skipped' ||
+    planStatus === 'interrupted'
+  );
+}
+
+function reduceEvent(state: WebAppState, event: TildeEvent): WebAppState {
+  switch (event.type) {
+    case 'run_started': {
+      const isActive = event.conversationId === state.activeConversationId;
+      const conversations = setConversationStatus(
+        state.conversations,
+        event.conversationId,
+        'running',
+        event.timestamp,
+      );
+      const tasks = upsertTaskStatus(
+        state.tasks,
+        conversations,
+        event.conversationId,
+        'running',
+        event.timestamp,
+      );
+      if (!isActive) {
+        return { ...state, conversations, tasks };
+      }
+      return {
+        ...state,
+        conversations,
+        tasks,
+        streamingText: '',
+        liveActivities: [],
+        runError: undefined,
+      };
+    }
+
+    case 'text_delta': {
+      if (event.conversationId !== state.activeConversationId) {
+        return state;
+      }
+      return {
+        ...state,
+        streamingText: state.streamingText + event.delta,
+      };
+    }
+
+    case 'activity_started': {
+      if (event.conversationId !== state.activeConversationId) {
+        return state;
+      }
+      return {
+        ...state,
+        liveActivities: upsertActivity(state.liveActivities, event.activity),
+      };
+    }
+
+    case 'activity_output': {
+      if (event.conversationId !== state.activeConversationId) {
+        return state;
+      }
+      const idx = state.liveActivities.findIndex((item) => item.id === event.activityId);
+      if (idx === -1) {
+        return state;
+      }
+      return {
+        ...state,
+        liveActivities: state.liveActivities.map((item, i) =>
+          i === idx ? { ...item, output: (item.output ?? '') + event.chunk } : item,
+        ),
+      };
+    }
+
+    case 'activity_completed': {
+      if (event.conversationId !== state.activeConversationId) {
+        return state;
+      }
+      return {
+        ...state,
+        liveActivities: upsertActivity(state.liveActivities, event.activity),
+      };
+    }
+
+    case 'plan_pending': {
+      const convStatus: ConversationStatus =
+        event.plan.status === 'awaiting_elevation' ? 'awaiting_elevation' : 'awaiting_plan';
+      const conversations = setConversationStatus(
+        state.conversations,
+        event.conversationId,
+        convStatus,
+        event.timestamp,
+      );
+      const tasks = upsertTaskStatus(
+        state.tasks,
+        conversations,
+        event.conversationId,
+        convStatus,
+        event.timestamp,
+        { activePlanId: event.plan.planId },
+      );
+      if (event.conversationId !== state.activeConversationId) {
+        return { ...state, conversations, tasks };
+      }
+      return {
+        ...state,
+        conversations,
+        tasks,
+        pendingPlans: upsertPlan(state.pendingPlans, event.plan),
+      };
+    }
+
+    case 'plan_updated': {
+      const convStatus = conversationStatusForPlanStatus(event.plan.status);
+      const terminal = isTerminalPlanStatus(event.plan.status);
+      const conversations = convStatus
+        ? setConversationStatus(state.conversations, event.conversationId, convStatus, event.timestamp)
+        : state.conversations;
+      const tasks = convStatus
+        ? upsertTaskStatus(
+            state.tasks,
+            conversations,
+            event.conversationId,
+            convStatus,
+            event.timestamp,
+            terminal ? { clearActivePlanId: true } : { activePlanId: event.plan.planId },
+          )
+        : state.tasks;
+      if (event.conversationId !== state.activeConversationId) {
+        return { ...state, conversations, tasks };
+      }
+      return {
+        ...state,
+        conversations,
+        tasks,
+        pendingPlans: upsertPlan(state.pendingPlans, event.plan),
+      };
+    }
+
+    case 'elevation_handoff': {
+      const conversations = setConversationStatus(
+        state.conversations,
+        event.conversationId,
+        'awaiting_elevation',
+        event.timestamp,
+      );
+      const tasks = upsertTaskStatus(
+        state.tasks,
+        conversations,
+        event.conversationId,
+        'awaiting_elevation',
+        event.timestamp,
+        { activePlanId: event.handoff.planId },
+      );
+      return { ...state, conversations, tasks };
+    }
+
+    case 'run_completed': {
+      const conversations = setConversationStatus(
+        state.conversations,
+        event.conversationId,
+        'idle',
+        event.timestamp,
+      );
+      const tasks = upsertTaskStatus(
+        state.tasks,
+        conversations,
+        event.conversationId,
+        'idle',
+        event.timestamp,
+        { clearActivePlanId: true },
+      );
+      if (event.conversationId !== state.activeConversationId) {
+        return { ...state, conversations, tasks };
+      }
+      let nextMessages = state.messages;
+      if (event.message) {
+        const finalizedMessage =
+          event.message.activities === undefined && state.liveActivities.length > 0
+            ? { ...event.message, activities: state.liveActivities }
+            : event.message;
+        nextMessages = upsertMessage(state.messages, finalizedMessage);
+      }
+      return {
+        ...state,
+        conversations,
+        tasks,
+        messages: nextMessages,
+        streamingText: '',
+        liveActivities: [],
+        runError: undefined,
+      };
+    }
+
+    case 'run_failed': {
+      const conversations = setConversationStatus(
+        state.conversations,
+        event.conversationId,
+        'error',
+        event.timestamp,
+      );
+      const tasks = upsertTaskStatus(
+        state.tasks,
+        conversations,
+        event.conversationId,
+        'error',
+        event.timestamp,
+      );
+      if (event.conversationId !== state.activeConversationId) {
+        return { ...state, conversations, tasks };
+      }
+      return {
+        ...state,
+        conversations,
+        tasks,
+        runError: event.error,
+      };
+    }
+
+    case 'run_cancelled': {
+      const conversations = setConversationStatus(
+        state.conversations,
+        event.conversationId,
+        'idle',
+        event.timestamp,
+      );
+      const tasks = upsertTaskStatus(
+        state.tasks,
+        conversations,
+        event.conversationId,
+        'idle',
+        event.timestamp,
+        { clearActivePlanId: true },
+      );
+      if (event.conversationId !== state.activeConversationId) {
+        return { ...state, conversations, tasks };
+      }
+      return {
+        ...state,
+        conversations,
+        tasks,
+        streamingText: '',
+        liveActivities: [],
+      };
+    }
+
+    case 'conversation_updated': {
+      const conversations = upsertConversation(state.conversations, event.conversation);
+      const tasks = upsertTaskStatus(
+        state.tasks,
+        conversations,
+        event.conversation.id,
+        event.conversation.status,
+        event.conversation.updatedAt,
+        {
+          title: event.conversation.title,
+          ...(event.conversation.status === 'idle' ? { clearActivePlanId: true } : {}),
+        },
+      );
+      return { ...state, conversations, tasks };
+    }
+
+    case 'oauth_completed': {
+      return {
+        ...state,
+        oauth: {
+          sessionId: event.sessionId,
+          providerId: event.providerId,
+          status: 'completed',
+        },
+      };
+    }
+
+    case 'oauth_failed': {
+      return {
+        ...state,
+        oauth: {
+          sessionId: event.sessionId,
+          providerId: event.providerId,
+          status: 'failed',
+          error: event.error,
+        },
+      };
+    }
+  }
+}
+
+export function reduceState(state: WebAppState, action: WebAction): WebAppState {
+  switch (action.type) {
+    case 'transport_status': {
+      if (state.transportStatus === action.status && state.transportDetail === action.detail) {
+        return state;
+      }
+      return {
+        ...state,
+        transportStatus: action.status,
+        transportDetail: action.detail,
+      };
+    }
+
+    case 'hydrate': {
+      const snap = action.snapshot;
+      const nextConfig = snap.config ?? state.config;
+      const onboardingOpen =
+        snap.config !== undefined ? !snap.config.defaultProvider : state.onboardingOpen;
+      return {
+        ...state,
+        hydrated: true,
+        config: nextConfig,
+        onboardingOpen,
+        profile: snap.profile ?? state.profile,
+        providers: snap.providers ? [...snap.providers] : state.providers,
+        memory: snap.memory ?? state.memory,
+        conversations: snap.conversations
+          ? sortConversations(snap.conversations)
+          : state.conversations,
+        tasks: snap.tasks ? [...snap.tasks] : state.tasks,
+        activeConversationId:
+          snap.activeConversationId !== undefined
+            ? snap.activeConversationId
+            : state.activeConversationId,
+        messages: snap.messages ? [...snap.messages] : state.messages,
+        pendingPlans: snap.pendingPlans ? [...snap.pendingPlans] : state.pendingPlans,
+        selectedProviderId: state.selectedProviderId ?? nextConfig?.defaultProvider,
+        selectedModelId: state.selectedModelId ?? nextConfig?.defaultModel,
+      };
+    }
+
+    case 'conversation_loaded': {
+      const conversations = upsertConversation(state.conversations, action.summary);
+      const tasks = upsertTaskStatus(
+        state.tasks,
+        conversations,
+        action.summary.id,
+        action.summary.status,
+        action.summary.updatedAt,
+        { title: action.summary.title },
+      );
+      return {
+        ...state,
+        conversations,
+        tasks,
+        activeConversationId: action.summary.id,
+        messages: [...action.messages],
+        pendingPlans: [...action.pendingPlans],
+        streamingText: '',
+        liveActivities: [],
+        runError: undefined,
+      };
+    }
+
+    case 'conversation_selected': {
+      if (state.activeConversationId === action.conversationId) {
+        return state;
+      }
+      return {
+        ...state,
+        activeConversationId: action.conversationId,
+        messages: [],
+        pendingPlans: [],
+        streamingText: '',
+        liveActivities: [],
+        runError: undefined,
+      };
+    }
+
+    case 'message_appended': {
+      if (action.message.conversationId !== state.activeConversationId) {
+        return state;
+      }
+      return {
+        ...state,
+        messages: upsertMessage(state.messages, action.message),
+      };
+    }
+
+    case 'config_updated': {
+      return {
+        ...state,
+        config: action.config,
+        onboardingOpen: !action.config.defaultProvider,
+        selectedProviderId: state.selectedProviderId ?? action.config.defaultProvider,
+        selectedModelId: state.selectedModelId ?? action.config.defaultModel,
+      };
+    }
+
+    case 'profile_updated': {
+      return { ...state, profile: action.profile };
+    }
+
+    case 'providers_updated': {
+      return { ...state, providers: [...action.providers] };
+    }
+
+    case 'memory_updated': {
+      return { ...state, memory: action.content };
+    }
+
+    case 'model_selected': {
+      return {
+        ...state,
+        selectedProviderId: action.providerId,
+        selectedModelId: action.modelId,
+      };
+    }
+
+    case 'rail_set': {
+      if (state.railOpen === action.open) {
+        return state;
+      }
+      return { ...state, railOpen: action.open };
+    }
+
+    case 'rail_toggle': {
+      return { ...state, railOpen: !state.railOpen };
+    }
+
+    case 'settings_set': {
+      if (state.settingsOpen === action.open) {
+        return state;
+      }
+      return { ...state, settingsOpen: action.open };
+    }
+
+    case 'settings_toggle': {
+      return { ...state, settingsOpen: !state.settingsOpen };
+    }
+
+    case 'onboarding_set': {
+      if (state.onboardingOpen === action.open) {
+        return state;
+      }
+      return { ...state, onboardingOpen: action.open };
+    }
+
+    case 'theme_set': {
+      if (state.theme === action.theme) {
+        return state;
+      }
+      return { ...state, theme: action.theme };
+    }
+
+    case 'oauth_started': {
+      return {
+        ...state,
+        oauth: {
+          sessionId: action.sessionId,
+          providerId: action.providerId,
+          status: 'pending',
+        },
+      };
+    }
+
+    case 'oauth_cleared': {
+      if (state.oauth === undefined) {
+        return state;
+      }
+      return { ...state, oauth: undefined };
+    }
+
+    case 'event': {
+      return reduceEvent(state, action.event);
+    }
+  }
+}
+
+export function createAppStore(initial?: Partial<WebAppState>): AppStore {
+  let state = createDefaultState(initial);
+  const listeners = new Set<(next: WebAppState, prev: WebAppState, action: WebAction) => void>();
+
+  return {
+    getState(): WebAppState {
+      return state;
+    },
+
+    dispatch(action: WebAction): WebAppState {
+      const prev = state;
+      const next = reduceState(prev, action);
+      if (next === prev) {
+        return state;
+      }
+      state = next;
+      for (const listener of [...listeners]) {
+        listener(next, prev, action);
+      }
+      return next;
+    },
+
+    subscribe(
+      listener: (next: WebAppState, prev: WebAppState, action: WebAction) => void,
+    ): () => void {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+}

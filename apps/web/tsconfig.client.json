@@ -1,0 +1,13 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src/client",
+    "outDir": "dist/client",
+    "lib": ["ES2024", "DOM", "DOM.Iterable"],
+    "types": []
+  },
+  "references": [
+    { "path": "../../packages/protocol" }
+  ],
+  "include": ["src/client/**/*.ts"]
+}
