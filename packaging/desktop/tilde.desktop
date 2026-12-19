@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Tilde
+Comment=Local Linux personal assistant
+Exec=@TILDE_BIN@ web --app
+Icon=tilde
+Terminal=false
+Type=Application
+Categories=Utility;System;
+StartupWMClass=tilde

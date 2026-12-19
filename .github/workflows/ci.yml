@@ -64,4 +64,13 @@ jobs:
             node -e 'const fs = require("node:fs"); const report = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); if (!report || !report.daemon || report.daemon.running !== true) { console.error(report); process.exit(1); }' "$HOME/doctor.json"
             tilde tasks --json
             tilde daemon stop
+            ./scripts/install.sh --desktop --prefix "$HOME/.local" --no-systemd
+            test -f "$HOME/.local/share/applications/tilde.desktop"
+            test -f "$HOME/.local/share/icons/hicolor/scalable/apps/tilde.svg"
+            grep -qF "Exec=$HOME/.local/bin/tilde web --app" "$HOME/.local/share/applications/tilde.desktop"
+            tilde web --no-open
+            tilde web status --json > "$HOME/web-status.json"
+            node -e 'const fs = require("node:fs"); const status = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); if (!status || status.running !== true) { console.error(status); process.exit(1); } for (const key of Object.keys(status)) { if (/secret|token|cookie|bootstrap|code/i.test(key)) { console.error("Unexpected secret key in web status:", key, status); process.exit(1); } }' "$HOME/web-status.json"
+            tilde web stop
+            tilde daemon stop
           EOF
