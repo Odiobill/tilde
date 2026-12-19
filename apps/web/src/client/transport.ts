@@ -90,6 +90,7 @@ export function createWebSocketTransport(deps?: WebSocketTransportDeps): TildeTr
   let closed = true;
   let reconnectAttempt = 0;
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  let connectEpoch = 0;
   let connectPromise: Promise<void> | undefined;
   let currentVisible = true;
   let hasExplicitVisibility = false;
@@ -185,10 +186,10 @@ export function createWebSocketTransport(deps?: WebSocketTransportDeps): TildeTr
     setStatus('reconnecting');
     reconnectTimer = setTimeout(() => {
       reconnectTimer = undefined;
-      if (closed) {
+      if (closed || connectPromise) {
         return;
       }
-      void performConnect(true);
+      void startConnect(true);
     }, delayMs);
   };
 
@@ -230,8 +231,21 @@ export function createWebSocketTransport(deps?: WebSocketTransportDeps): TildeTr
     }
   };
 
-  const openSocket = (): Promise<void> => {
-    if (closed) {
+  const openSocket = (epoch: number): Promise<void> => {
+    if (closed || epoch !== connectEpoch) {
+      return Promise.resolve();
+    }
+    const prior = activeWs;
+    if (prior) {
+      activeWs = undefined;
+      rejectAllPending(new Error('WebSocket connection replaced'));
+      try {
+        prior.close(1000, 'Replaced by new connection');
+      } catch {
+        // Ignore close errors on already closed sockets.
+      }
+    }
+    if (closed || epoch !== connectEpoch) {
       return Promise.resolve();
     }
     const ws = new WebSocketCtor(buildWebSocketUrl(loc));
@@ -247,7 +261,7 @@ export function createWebSocketTransport(deps?: WebSocketTransportDeps): TildeTr
       };
 
       ws.addEventListener('open', () => {
-        if (closed || activeWs !== ws) {
+        if (closed || epoch !== connectEpoch || activeWs !== ws) {
           settle();
           return;
         }
@@ -288,8 +302,8 @@ export function createWebSocketTransport(deps?: WebSocketTransportDeps): TildeTr
     });
   };
 
-  const performConnect = async (isReconnect: boolean): Promise<void> => {
-    if (closed) {
+  const performConnect = async (isReconnect: boolean, epoch: number): Promise<void> => {
+    if (closed || epoch !== connectEpoch) {
       return;
     }
     setStatus(isReconnect ? 'reconnecting' : 'connecting');
@@ -307,7 +321,7 @@ export function createWebSocketTransport(deps?: WebSocketTransportDeps): TildeTr
       authResult = await checkAuthStatus();
     }
 
-    if (closed) {
+    if (closed || epoch !== connectEpoch) {
       return;
     }
     if (authResult === 'auth_required') {
@@ -320,7 +334,18 @@ export function createWebSocketTransport(deps?: WebSocketTransportDeps): TildeTr
       return;
     }
 
-    await openSocket();
+    await openSocket(epoch);
+  };
+
+  const startConnect = (isReconnect: boolean): Promise<void> => {
+    const epoch = ++connectEpoch;
+    const run = performConnect(isReconnect, epoch).finally(() => {
+      if (connectPromise === run) {
+        connectPromise = undefined;
+      }
+    });
+    connectPromise = run;
+    return run;
   };
 
   return {
@@ -392,15 +417,13 @@ export function createWebSocketTransport(deps?: WebSocketTransportDeps): TildeTr
       closed = false;
       clearReconnectTimer();
       reconnectAttempt = 0;
-      const run = performConnect(false).finally(() => {
-        connectPromise = undefined;
-      });
-      connectPromise = run;
-      return run;
+      return startConnect(false);
     },
 
     close(): void {
       closed = true;
+      connectEpoch += 1;
+      connectPromise = undefined;
       clearReconnectTimer();
       rejectAllPending(new Error('Transport closed'));
       const ws = activeWs;

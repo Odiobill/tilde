@@ -250,4 +250,112 @@ describe('client transport', () => {
     assert.equal(authCalls, 2);
     assert.equal(statuses.at(-1), 'auth_required');
   });
+
+  it('allows connect() immediately after close() while a previous connect attempt is still in flight', async () => {
+    FakeWebSocket.instances = [];
+    const deferreds: Array<(response: Response) => void> = [];
+    const { history } = createFakeHistory();
+    const statuses: TransportStatus[] = [];
+
+    const transport = createWebSocketTransport({
+      location: createFakeLocation(''),
+      history,
+      fetchFn: (() =>
+        new Promise<Response>((resolve) => {
+          deferreds.push(resolve);
+        })) as typeof fetch,
+      WebSocketCtor: FakeWebSocket as unknown as typeof WebSocket,
+    });
+    transport.onStatus((status) => statuses.push(status));
+
+    const p1 = transport.connect();
+    assert.equal(deferreds.length, 1);
+
+    transport.close();
+    assert.equal(statuses.at(-1), 'disconnected');
+
+    const p2 = transport.connect();
+    assert.equal(deferreds.length, 2);
+
+    // Late resolution of the superseded connect attempt must not open a socket.
+    deferreds[0]!(new Response(JSON.stringify({ authenticated: true }), { status: 200 }));
+    await p1;
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(FakeWebSocket.instances.length, 0);
+    assert.notEqual(statuses.at(-1), 'connected');
+
+    // Second attempt opens cleanly and transitions to connected.
+    deferreds[1]!(new Response(JSON.stringify({ authenticated: true }), { status: 200 }));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(FakeWebSocket.instances.length, 1);
+
+    FakeWebSocket.instances[0]!.open();
+    await p2;
+    assert.equal(statuses.at(-1), 'connected');
+
+    transport.close();
+  });
+
+  it('coalesces connect() with an in-flight scheduled reconnect without opening duplicate WebSockets', async () => {
+    FakeWebSocket.instances = [];
+    let authCalls = 0;
+    let resolveReconnectAuth: ((response: Response) => void) | undefined;
+    const { history } = createFakeHistory();
+    const statuses: TransportStatus[] = [];
+    const events: TildeEvent[] = [];
+
+    const transport = createWebSocketTransport({
+      location: createFakeLocation(''),
+      history,
+      reconnectDelaysMs: [10],
+      fetchFn: (() => {
+        authCalls += 1;
+        if (authCalls === 1) {
+          return Promise.resolve(new Response(JSON.stringify({ authenticated: true }), { status: 200 }));
+        }
+        return new Promise<Response>((resolve) => {
+          resolveReconnectAuth = resolve;
+        });
+      }) as typeof fetch,
+      WebSocketCtor: FakeWebSocket as unknown as typeof WebSocket,
+    });
+    transport.onStatus((status) => statuses.push(status));
+    transport.onEvent((event) => events.push(event));
+
+    const p1 = transport.connect();
+    await new Promise((resolve) => setImmediate(resolve));
+    const ws1 = FakeWebSocket.instances[0]!;
+    ws1.open();
+    await p1;
+
+    // Unexpected close triggers reconnect timer; wait until /api/auth/status is in flight.
+    ws1.close(1011, 'Dropped');
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(authCalls, 2);
+    assert.ok(resolveReconnectAuth);
+
+    // Calling connect() while reconnect auth check is pending must not open a second concurrent socket.
+    const p2 = transport.connect();
+    assert.equal(authCalls, 2);
+
+    resolveReconnectAuth(new Response(JSON.stringify({ authenticated: true }), { status: 200 }));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(FakeWebSocket.instances.length, 2);
+
+    const ws2 = FakeWebSocket.instances[1]!;
+    ws2.open();
+    await p2;
+    assert.equal(statuses.at(-1), 'connected');
+
+    const sampleEvent: TildeEvent = {
+      type: 'text_delta',
+      conversationId: 'conv-1',
+      delta: 'reconnected',
+      timestamp: '2026-12-19T00:00:01.000Z',
+    };
+    ws2.receiveJson({ jsonrpc: '2.0', method: 'event', params: sampleEvent });
+    assert.deepEqual(events, [sampleEvent]);
+
+    transport.close();
+  });
 });
