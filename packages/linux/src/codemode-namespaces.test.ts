@@ -51,7 +51,7 @@ function makeFakeToolApi() {
 }
 
 describe('createLinuxCodemodeTools', () => {
-  it('registers all 6 read-only Linux tools under the linux namespace with replay safe', () => {
+  it('excludes arbitrary shell commands from automatic replay', () => {
     const tools = createLinuxCodemodeTools({
       profile: async () => SAMPLE_PROFILE,
     });
@@ -67,7 +67,7 @@ describe('createLinuxCodemodeTools', () => {
     ]);
 
     for (const tool of tools) {
-      assert.equal(tool.replay, 'safe');
+      assert.equal(tool.replay, tool.name === 'linux_command' ? 'unsafe' : 'safe');
       assert.equal(tool.namespace?.name, 'linux');
     }
 

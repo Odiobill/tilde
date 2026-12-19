@@ -18,7 +18,12 @@ import {
 import { runUserShell } from './shell.js';
 
 const DEFAULT_TTY_POLL_INTERVAL_MS = 100;
-const KILL_GRACE_MS = 250;
+const PKEXEC_SUPERVISOR = [
+  '"$1" /bin/sh "$2" >>"$3" 2>&1',
+  'rc=$?',
+  'umask 077',
+  'printf "%s\\n" "$rc" >"$4.tmp" && mv -f -- "$4.tmp" "$4"',
+].join('; ');
 
 export interface ExecutePlanOptions {
   mode: ElevationMode;
@@ -376,237 +381,56 @@ export class ElevationBroker {
       });
     }
 
-    let logHandle: fs.FileHandle;
+    // The unprivileged wrapper owns the log and atomic receipt. Neither depends
+    // on daemon pipes or a Node 'close' callback surviving a restart.
+    const pkexecBin = options.pkexecBin ?? 'pkexec';
+    let child: ReturnType<typeof spawn>;
     try {
+      if (pkexecBin.includes('/')) await fs.access(pkexecBin, fs.constants.X_OK);
       await this.prepareScriptAndLog(plan);
-      logHandle = await fs.open(logPath, 'w', 0o600);
-      try {
-        await logHandle.chmod(0o600);
-      } catch (chmodErr) {
-        await logHandle.close().catch(() => undefined);
-        throw chmodErr;
+      if (options.signal?.aborted || options.detachSignal?.aborted) {
+        return await this.planStore.transition(plan.planId, 'running', {
+          status: 'interrupted', exitCode: null, error: 'Plan interrupted before pkexec launch',
+        });
       }
+      child = spawn('/bin/sh', [
+        '-c', PKEXEC_SUPERVISOR, 'tilde-pkexec', pkexecBin, scriptPath, logPath, exitPath,
+      ], {
+        detached: true,
+        stdio: 'ignore',
+      });
+      await new Promise<void>((resolve, reject) => {
+        child.once('error', reject);
+        child.once('spawn', resolve);
+      });
     } catch (err) {
       return await this.planStore.transition(plan.planId, 'running', {
-        status: 'failed',
-        exitCode: null,
-        outputTail: '',
-        error: errorMessage(err),
+        status: 'failed', exitCode: null, outputTail: '', error: errorMessage(err),
       });
     }
 
-    if (options.detachSignal?.aborted) {
-      await logHandle.close().catch(() => undefined);
-      return (await this.planStore.get(plan.planId)) ?? plan;
-    }
-
-    const pkexecBin = options.pkexecBin ?? 'pkexec';
-    let outputTail = '';
-    let writeQueue: Promise<unknown> = Promise.resolve();
-    const stdoutDecoder = new StringDecoder('utf8');
-    const stderrDecoder = new StringDecoder('utf8');
-
-    const appendChunk = (buf: Buffer, decoder: StringDecoder) => {
-      if (buf.length === 0) return;
-      const text = decoder.write(buf);
-      if (text.length > 0) {
-        outputTail = appendTail(outputTail, text, this.maxOutputTailBytes);
-        options.onOutput?.(text);
+    child.unref();
+    const pid = child.pid!;
+    const running = await this.planStore.transition(plan.planId, 'running', { pid });
+    const abort = () => {
+      try {
+        process.kill(-pid, 'SIGTERM');
+      } catch {
+        // Already exited, or polkit no longer permits signalling the process.
       }
-      const copy = Buffer.from(buf);
-      writeQueue = writeQueue
-        .then(() => logHandle.writeFile(copy))
-        .catch(() => undefined);
     };
-
-    return await new Promise<PlanCheckPayload>((resolve, reject) => {
-      const child = spawn(pkexecBin, ['/bin/sh', scriptPath], {
-        detached: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        env: process.env,
+    if (options.signal?.aborted) abort();
+    options.signal?.addEventListener('abort', abort, { once: true });
+    try {
+      return await this.watchPlanLogAndExit(running, logPath, exitPath, {
+        signal: options.signal,
+        detachSignal: options.detachSignal,
+        onOutput: options.onOutput,
+        checkPidDeath: true,
       });
-
-      const pidWritePromise =
-        child.pid !== undefined
-          ? this.planStore
-              .transition(plan.planId, 'running', { pid: child.pid })
-              .catch(() => undefined)
-          : Promise.resolve();
-
-      let terminationStarted = false;
-      let escalationTimer: NodeJS.Timeout | undefined;
-      let settled = false;
-
-      const sendGroupSignal = (sig: NodeJS.Signals) => {
-        if (child.pid === undefined) return;
-        try {
-          process.kill(-child.pid, sig);
-        } catch {
-          try {
-            child.kill(sig);
-          } catch {
-            // Process already exited or EPERM on setuid pkexec
-          }
-        }
-      };
-
-      const onAbort = () => {
-        if (settled || terminationStarted) return;
-        terminationStarted = true;
-        sendGroupSignal('SIGTERM');
-        escalationTimer = setTimeout(() => {
-          sendGroupSignal('SIGKILL');
-        }, KILL_GRACE_MS);
-        escalationTimer.unref();
-      };
-
-      const onDetach = () => {
-        void detachChild();
-      };
-
-      const cleanup = () => {
-        if (escalationTimer) {
-          clearTimeout(escalationTimer);
-          escalationTimer = undefined;
-        }
-        options.signal?.removeEventListener('abort', onAbort);
-        options.detachSignal?.removeEventListener('abort', onDetach);
-      };
-
-      const detachChild = async () => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        child.removeAllListeners();
-        child.stdout.removeAllListeners();
-        child.stderr.removeAllListeners();
-        child.on('error', () => undefined);
-        child.stdout.on('error', () => undefined);
-        child.stderr.on('error', () => undefined);
-        child.stdout.resume();
-        child.stderr.resume();
-        child.unref();
-        (child.stdout as { unref?: () => void }).unref?.();
-        (child.stderr as { unref?: () => void }).unref?.();
-
-        try {
-          await pidWritePromise;
-          await writeQueue;
-          await logHandle.close().catch(() => undefined);
-          const current = await this.planStore.get(plan.planId);
-          resolve(current ?? plan);
-        } catch (handlerErr) {
-          reject(handlerErr);
-        }
-      };
-
-      options.signal?.addEventListener('abort', onAbort, { once: true });
-      options.detachSignal?.addEventListener('abort', onDetach, { once: true });
-
-      child.stdout.on('data', (chunk: Buffer) => appendChunk(chunk, stdoutDecoder));
-      child.stderr.on('data', (chunk: Buffer) => appendChunk(chunk, stderrDecoder));
-
-      child.on('error', async (err) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        try {
-          await pidWritePromise;
-          await writeQueue;
-          await logHandle.close().catch(() => undefined);
-          const failed = await this.planStore.transition(plan.planId, 'running', {
-            status: 'failed',
-            exitCode: null,
-            outputTail,
-            error: errorMessage(err),
-          });
-          resolve(failed);
-        } catch (handlerErr) {
-          reject(handlerErr);
-        }
-      });
-
-      child.on('close', async (exitCode, signal) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-
-        try {
-          const tailOut = stdoutDecoder.end();
-          if (tailOut.length > 0) {
-            outputTail = appendTail(outputTail, tailOut, this.maxOutputTailBytes);
-            options.onOutput?.(tailOut);
-          }
-          const tailErr = stderrDecoder.end();
-          if (tailErr.length > 0) {
-            outputTail = appendTail(outputTail, tailErr, this.maxOutputTailBytes);
-            options.onOutput?.(tailErr);
-          }
-
-          await pidWritePromise;
-          await writeQueue;
-          await logHandle.close().catch(() => undefined);
-
-          if (options.signal?.aborted) {
-            try {
-              const interrupted = await this.planStore.transition(plan.planId, 'running', {
-                status: 'interrupted',
-                exitCode: exitCode ?? null,
-                outputTail,
-                error: 'Plan execution aborted',
-              });
-              resolve(interrupted);
-            } catch (err) {
-              if (err instanceof PlanAlreadySettledError) {
-                const latest = await this.planStore.get(plan.planId);
-                if (latest && isTerminalPlanStatus(latest.status)) {
-                  resolve(latest);
-                  return;
-                }
-              }
-              throw err;
-            }
-            return;
-          }
-
-          if (exitCode !== null) {
-            await writeFileAtomically(exitPath, `${exitCode}\n`, 0o600);
-          }
-
-          const ok = exitCode === 0;
-          const result = await this.planStore.transition(plan.planId, 'running', {
-            status: ok ? 'completed' : 'failed',
-            exitCode: exitCode ?? null,
-            outputTail,
-            ...(ok
-              ? {}
-              : {
-                  error:
-                    signal !== null
-                      ? `pkexec terminated by signal ${signal}`
-                      : `pkexec exited with code ${exitCode}`,
-                }),
-          });
-          resolve(result);
-        } catch (handlerErr) {
-          try {
-            const failed = await this.planStore.transition(plan.planId, 'running', {
-              status: 'failed',
-              exitCode: exitCode ?? null,
-              outputTail,
-              error: errorMessage(handlerErr),
-            });
-            resolve(failed);
-          } catch {
-            reject(handlerErr);
-          }
-        }
-      });
-
-      if (options.detachSignal?.aborted) {
-        onDetach();
-      }
-    });
+    } finally {
+      options.signal?.removeEventListener('abort', abort);
+    }
   }
 
   private async executeTtySudoPlan(

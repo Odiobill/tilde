@@ -438,6 +438,42 @@ export class PlanStore {
     return plans;
   }
 
+  // A single rename consumes the permit. Skip, mode changes and all terminals
+  // compete for the same file, including across restart or a long sudo prompt.
+  private async updateHandoffPermit(
+    current: PlanCheckPayload,
+    updated: PlanCheckPayload,
+    expectedStatus: PlanStatus | readonly PlanStatus[],
+  ): Promise<void> {
+    const wasWaiting = current.status === 'awaiting_elevation' && current.elevationMode === 'tty_sudo';
+    const isWaiting = updated.status === 'awaiting_elevation' && updated.elevationMode === 'tty_sudo';
+    if (wasWaiting === isWaiting) return;
+
+    const exit = this.getExitPath(current.planId);
+    const ready = `${exit}.ready`;
+    if (isWaiting) {
+      await fs.writeFile(ready, '', { flag: 'wx', mode: 0o600 });
+      return;
+    }
+    try {
+      await fs.unlink(ready);
+      return;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    }
+
+    // A terminal can win the claim before it has reported its PID. Allow
+    // acknowledgement and completion, but never skip or start another launcher.
+    if (updated.status !== 'skipped' && updated.elevationMode === 'tty_sudo') return;
+    try {
+      await fs.stat(`${exit}.claimed`);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw err;
+    }
+    throw new PlanAlreadySettledError(current.planId, 'running', expectedStatus);
+  }
+
   async transition(
     planId: string,
     expectedStatus: PlanStatus | readonly PlanStatus[],
@@ -487,6 +523,7 @@ export class PlanStore {
         updated.completedAt = now;
       }
 
+      await this.updateHandoffPermit(current, updated, expectedStatus);
       await writeFileAtomically(
         this.getPlanPath(planId),
         `${JSON.stringify(updated, null, 2)}\n`,

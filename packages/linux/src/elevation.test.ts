@@ -481,6 +481,28 @@ describe('ElevationBroker', () => {
     assert.equal(settled.outputTail, `${expectedLine}tail-part\n`);
   });
 
+  it('retains the pkexec log and receipt across detach and reattachment', async () => {
+    const root = await makeTempDir();
+    const store = new PlanStore(path.join(root, 'runs'));
+    const pkexecBin = path.join(root, 'test pkexec');
+    await fs.writeFile(pkexecBin, '#!/bin/sh\nexec "$@"\n', { mode: 0o700 });
+    const plan = await store.create({
+      conversationId: '1', summary: 'Desktop restart', requiresRoot: true,
+      steps: [{ kind: 'shell', command: 'echo before; sleep 0.3; echo after >&2; exit 9' }],
+    });
+    const detach = new AbortController();
+    const result = await new ElevationBroker(store).executePlan(plan.planId, {
+      mode: 'pkexec', pkexecBin, detachSignal: detach.signal,
+      onOutput: () => detach.abort(),
+    });
+    assert.equal(result.status, 'running');
+    const recovered = await new ElevationBroker(store).watchRunningPlan(plan.planId);
+    assert.equal(recovered.status, 'failed');
+    assert.equal(recovered.exitCode, 9);
+    assert.equal(recovered.outputTail, 'before\nafter\n');
+    assert.equal(await fs.readFile(store.getExitPath(plan.planId), 'utf8'), '9\n');
+  });
+
   it('detaches tty_sudo and pkexec via detachSignal without mutating status and re-attaches via watchRunningPlan', async () => {
     const root = await makeTempDir();
     const runsDir = path.join(root, 'runs');

@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   createModels,
   fauxAssistantMessage,
@@ -556,6 +557,93 @@ describe('TildeEngine', () => {
     const reconciled = await planStore.get(crashedPlan.planId);
     assert.equal(reconciled?.status, 'interrupted');
     await assert.rejects(() => fs.stat(crashedMarker), { code: 'ENOENT' });
+  });
+
+  it('reads each plan once per listing and keeps task ownership separate', async (t) => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    const engine = await createTildeEngine({
+      paths, config, auth: createAuthManager({ paths, config, env: {} }),
+      memory: createMemoryStore(paths.memoryPath), profile: SAMPLE_PROFILE,
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+    const store = new PlanStore(paths.runsDir);
+    const expected = new Map<string, string>();
+    for (let i = 0; i < 4; i++) {
+      const { id } = await engine.createConversation();
+      if (i % 2 === 0) {
+        const plan = await store.create({ conversationId: id, summary: 'Check', requiresRoot: false,
+          steps: [{ kind: 'shell', command: 'echo ok' }] });
+        expected.set(id, plan.planId);
+      }
+    }
+    const reads = t.mock.method(fs, 'readFile');
+    const planReads = () => reads.mock.calls.filter(({ arguments: args }) =>
+      String(args[0]).startsWith(paths.runsDir + path.sep)).length;
+    const history = await engine.listConversations();
+    assert.equal(history.filter(c => c.status === 'awaiting_plan').length, 2);
+    assert.equal(planReads(), 2);
+    reads.mock.resetCalls();
+    const tasks = await engine.listActiveTasks();
+    assert.deepEqual(new Map(tasks.map(t => [t.conversationId, t.activePlanId])), expected);
+    assert.equal(planReads(), 2);
+  });
+
+  it('names untitled conversations from the first prompt and keeps the title on follow-up', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({ defaultProvider: 'faux', defaultModel: 'faux-model' });
+    const models = buildFauxModels('faux', () => fauxAssistantMessage('Response'));
+    const engine = await createTildeEngine({
+      paths, config, auth: createAuthManager({ paths, config, env: {} }),
+      memory: createMemoryStore(paths.memoryPath), profile: SAMPLE_PROFILE, modelsFactory: async () => models,
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+    const { id } = await engine.createConversation();
+    for (const prompt of ['  Diagnose   audio\nMore context', 'What next?']) {
+      const done = waitForEvent([], engine, () => true, 'run_completed');
+      await engine.sendMessage(id, prompt);
+      await done;
+      assert.equal((await engine.getConversation(id)).summary.title, 'Diagnose audio');
+    }
+  });
+
+  it('does not repeat an interrupted CodeMode shell mutation when reopening SQLite', async () => {
+    const { root, paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({ defaultProvider: 'faux', defaultModel: 'faux-model' });
+    const marker = path.join(root, 'count');
+    const code = 'return await tools.linux_command(' + JSON.stringify({
+      cwd: root, command: 'echo record >> count; sleep 1',
+    }) + ');';
+    // Stop a separate process after the write, before the tool can checkpoint its result.
+    const child = spawn(process.execPath, [
+      fileURLToPath(new URL('./codemode-crash.fixture.js', import.meta.url)),
+      JSON.stringify({ paths, profile: SAMPLE_PROFILE, code }),
+    ], { stdio: 'inherit' });
+    const exited = new Promise<void>(resolve => child.once('exit', () => resolve()));
+    try {
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline && child.exitCode === null && !(await fs.stat(marker).catch(() => undefined))) {
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      assert.equal(await fs.readFile(marker, 'utf8'), 'record\n');
+    } finally {
+      child.kill('SIGKILL');
+      await exited;
+    }
+    const models = buildFauxModels('faux', () => fauxAssistantMessage('Recovered'));
+    const engine = await createTildeEngine({
+      paths, config, auth: createAuthManager({ paths, config, env: {} }),
+      memory: createMemoryStore(paths.memoryPath), profile: SAMPLE_PROFILE, modelsFactory: async () => models,
+    });
+    enginesToClose.push(engine);
+    const done = waitForEvent([], engine, () => true, 'run_completed');
+    await engine.start();
+    await done;
+    assert.equal(await fs.readFile(marker, 'utf8'), 'record\n');
   });
 
   it('wires CodeMode with the linux namespace and executes tools.linux_machine_profile() inside QuickJS', async () => {

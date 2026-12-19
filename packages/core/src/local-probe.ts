@@ -87,9 +87,8 @@ async function probeSingleEndpoint(
   normalizedBaseUrl: string,
   timeoutMs: number,
 ): Promise<LocalModelCandidate[]> {
-  const modelsUrl = normalizedBaseUrl.endsWith('/v1')
-    ? `${normalizedBaseUrl}/models`
-    : `${normalizedBaseUrl}/v1/models`;
+  const baseUrl = normalizedBaseUrl.endsWith('/v1') ? normalizedBaseUrl : `${normalizedBaseUrl}/v1`;
+  const modelsUrl = `${baseUrl}/models`;
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -113,7 +112,7 @@ async function probeSingleEndpoint(
 
     return modelIds.map((modelId) => ({
       name: endpoint.name,
-      baseUrl: normalizedBaseUrl,
+      baseUrl,
       modelId,
       providerId,
     }));

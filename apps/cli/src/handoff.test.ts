@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
-import { renderPlanShellScript } from '@tilde/linux';
+import { ElevationBroker, PlanAlreadySettledError, PlanStore, renderPlanShellScript } from '@tilde/linux';
 import type { PlanCheckPayload, PlanStep } from '@tilde/protocol';
 import {
   buildSudoArgv,
@@ -85,6 +85,7 @@ async function createFixture(
 
   await fs.writeFile(scriptPath, renderPlanShellScript(steps), { mode: 0o700 });
   await fs.writeFile(logPath, '', { mode: 0o600 });
+  await fs.writeFile(`${exitPath}.ready`, '', { mode: 0o600 });
 
   const argvLogPath = path.join(tmpDir, 'sudo-argv.log');
   const sudoBin = path.join(tmpDir, 'fake-sudo');
@@ -397,10 +398,7 @@ describe('verifyHandoffArtifacts and buildSudoArgv', () => {
     assert.equal(argv[1], '--');
     assert.equal(argv[2], '/bin/sh');
     assert.equal(argv[3], '-c');
-    assert.equal(
-      argv[4],
-      'exec "$1" -f /bin/sh -c "$2" tilde-plan "$3" "$4" "$5" "$6" </dev/null >/dev/null 2>&1',
-    );
+    assert.ok(!argv[4].includes(runsDir));
     assert.equal(argv[5], 'tilde-handoff');
     assert.equal(argv[6], '/usr/bin/setsid');
     assert.equal(
@@ -418,6 +416,62 @@ describe(
   'runSudoHandoff detached execution',
   { skip: realSetsid ? false : 'setsid binary not found in PATH' },
   () => {
+    async function preparePausedHandoff() {
+      const fixture = await createFixture([]);
+      const store = new PlanStore(fixture.runsDir);
+      const plan = await store.create({
+        conversationId: '1',
+        summary: 'Test handoff',
+        requiresRoot: true,
+        steps: [{ kind: 'shell', command: 'echo once; sleep 0.1' }],
+      });
+      const detach = new AbortController();
+      const awaiting = await new ElevationBroker(store).executePlan(plan.planId, {
+        mode: 'tty_sudo',
+        detachSignal: detach.signal,
+        onElevationHandoff: () => detach.abort(),
+      });
+      const request = handoffFromPlan(awaiting)!;
+      const run = (sudoBin = fixture.sudoBin) => runSudoHandoff(request, {
+        runsDir: fixture.runsDir,
+        env: process.env,
+        sudoBin,
+        setsidBin: realSetsid!,
+        hasTty: true,
+      });
+      return { store, request, run, argvLogPath: fixture.argvLogPath };
+    }
+
+    it('revokes an outstanding launch when the daemon skips a paused plan', async () => {
+      const { store, request, run, argvLogPath } = await preparePausedHandoff();
+      await store.transition(request.planId, 'awaiting_elevation', { status: 'skipped' });
+      assert.equal((await run()).status, 'rejected');
+      assert.equal(await pathExists(argvLogPath), false);
+    });
+
+    it('executes a shared handoff once across simultaneous terminals and stale retries', async () => {
+      const { store, request, run } = await preparePausedHandoff();
+      assert.equal((await run('/bin/false')).status, 'auth_failed');
+      const results = await Promise.all([run(), run()]);
+      assert.deepEqual(results.map((result) => result.status).sort(), ['rejected', 'started']);
+      await assert.rejects(
+        store.transition(request.planId, 'awaiting_elevation', { status: 'skipped' }),
+        PlanAlreadySettledError,
+      );
+      await assert.rejects(
+        store.transition(request.planId, 'awaiting_elevation', { status: 'running', elevationMode: 'pkexec' }),
+        PlanAlreadySettledError,
+      );
+      await waitForFile(request.exitPath, 2000);
+      assert.equal(await fs.readFile(request.logPath, 'utf8'), 'once\n');
+      const pidPath = path.join(store.runsDir, `${request.planId}.pid`);
+      const pid = await fs.readFile(pidPath, 'utf8');
+      assert.equal((await run()).status, 'rejected');
+      assert.equal(await fs.readFile(pidPath, 'utf8'), pid);
+      const settled = await new ElevationBroker(store).watchRunningPlan(request.planId);
+      assert.equal(settled.status, 'completed');
+    });
+
     it('runs the frozen script detached and writes log, exit receipt, and pid', async () => {
       const fixture = await createFixture([
         { kind: 'shell', command: 'echo hello-root; exit 3' },

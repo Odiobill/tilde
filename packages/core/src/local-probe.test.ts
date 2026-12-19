@@ -167,7 +167,7 @@ describe('probeLocalEndpoints', () => {
       assert.deepEqual(candidates, [
         {
           name: 'llamacpp',
-          baseUrl: `http://127.0.0.1:${healthyAddr.port}`,
+          baseUrl: `http://127.0.0.1:${healthyAddr.port}/v1`,
           modelId: 'mistral-7b',
           providerId: 'llamacpp',
         },

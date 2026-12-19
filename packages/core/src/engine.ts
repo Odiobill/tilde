@@ -38,7 +38,6 @@ import {
   type TaskId,
 } from '@earendil-works/pi-durable';
 import { createCodemodeExtension } from '@earendil-works/pi-durable/codemode';
-import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node';
 import {
   collectMachineProfile,
   createLinuxCodemodeTools,
@@ -492,6 +491,12 @@ interface ActiveElevationRun {
   mode: ElevationMode;
 }
 
+async function openStateDatabase(dbPath: string): Promise<Storage> {
+  // CLI help and duplicate daemon processes never need to initialize node:sqlite.
+  const { openNodeSqliteStorage } = await import('@earendil-works/pi-durable/storage/sqlite/node');
+  return openNodeSqliteStorage(dbPath);
+}
+
 const DIRECT_OUTPUT_TOOLS = new Set(['shell_run', 'propose_plan']);
 
 /**
@@ -655,9 +660,20 @@ export async function createTildeEngine(
     return 'idle';
   }
 
+  async function groupPlans(): Promise<Map<string, PlanCheckPayload[]>> {
+    const grouped = new Map<string, PlanCheckPayload[]>();
+    for (const plan of await planStore.list()) {
+      const group = grouped.get(plan.conversationId);
+      if (group) group.push(plan);
+      else grouped.set(plan.conversationId, [plan]);
+    }
+    return grouped;
+  }
+
   async function buildSummary(
     activeHarness: Harness,
     piId: ConversationId,
+    knownPlans?: readonly PlanCheckPayload[],
   ): Promise<ConversationSummary> {
     const convId = String(piId);
     const [meta, agent, live, inbox, plans] = await Promise.all([
@@ -665,7 +681,7 @@ export async function createTildeEngine(
       activeHarness.snapshot(AgentDoc, piId, BACKGROUND_CONTEXT),
       activeHarness.snapshot(LiveDoc, piId, BACKGROUND_CONTEXT),
       activeHarness.snapshot(InboxDoc, piId, BACKGROUND_CONTEXT),
-      planStore.list(convId),
+      knownPlans ?? planStore.list(convId),
     ]);
 
     const status = deriveStatus(plans, live, inbox?.items.length ?? 0);
@@ -1443,7 +1459,7 @@ export async function createTildeEngine(
       const reconciledPlans = await planStore.reconcileInterrupted();
 
       const openedStorage =
-        options.storage ?? (await openNodeSqliteStorage(options.paths.stateDbPath));
+        options.storage ?? (await openStateDatabase(options.paths.stateDbPath));
       storage = openedStorage;
 
       const codemodeSandbox = new CodemodeSandbox({
@@ -1710,9 +1726,9 @@ export async function createTildeEngine(
 
     async listConversations(): Promise<ConversationSummary[]> {
       const activeHarness = assertStarted();
-      const records = await scanAllConversations(activeHarness);
+      const [records, plans] = await Promise.all([scanAllConversations(activeHarness), groupPlans()]);
       const summaries = await Promise.all(
-        records.map((rec) => buildSummary(activeHarness, rec.id)),
+        records.map((rec) => buildSummary(activeHarness, rec.id, plans.get(String(rec.id)) ?? [])),
       );
       summaries.sort((a, b) => {
         if (a.updatedAt > b.updatedAt) return -1;
@@ -1784,11 +1800,11 @@ export async function createTildeEngine(
         throw new ConversationNotFoundError(conversationId);
       }
 
-      const [summary, entries, live, plans] = await Promise.all([
-        buildSummary(activeHarness, piId),
+      const plans = await planStore.list(conversationId);
+      const [summary, entries, live] = await Promise.all([
+        buildSummary(activeHarness, piId, plans),
         scanAllEntries(conversation),
         activeHarness.snapshot(LiveDoc, piId, BACKGROUND_CONTEXT),
-        planStore.list(conversationId),
       ]);
 
       const messages = buildMessagesFromEntries(conversationId, entries, live?.tools, plans);
@@ -1850,6 +1866,10 @@ export async function createTildeEngine(
       await activeHarness.commit(async (tx) => {
         const meta = await tx.doc(TildeMetaDoc, piId);
         meta.updatedAt = nowIso();
+        if (meta.title === 'New conversation' && meta.lastMessagePreview === undefined) {
+          const firstLine = content.trim().split(/\r?\n/, 1)[0];
+          meta.title = truncatePreview(firstLine, 72) || meta.title;
+        }
         meta.lastMessagePreview = truncatePreview(content);
       }, BACKGROUND_CONTEXT);
 
@@ -2137,15 +2157,13 @@ export async function createTildeEngine(
 
     async listActiveTasks(): Promise<TaskSummary[]> {
       const activeHarness = assertStarted();
-      const records = await scanAllConversations(activeHarness);
+      const [records, grouped] = await Promise.all([scanAllConversations(activeHarness), groupPlans()]);
       const tasks: TaskSummary[] = [];
 
       for (const rec of records) {
         const convId = String(rec.id);
-        const [summary, plans] = await Promise.all([
-          buildSummary(activeHarness, rec.id),
-          planStore.list(convId),
-        ]);
+        const plans = grouped.get(convId) ?? [];
+        const summary = await buildSummary(activeHarness, rec.id, plans);
         if (summary.status === 'idle' || summary.status === 'error') {
           continue;
         }

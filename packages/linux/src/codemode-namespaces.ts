@@ -331,7 +331,8 @@ export function createLinuxCodemodeTools(deps: LinuxCodemodeDeps): ToolRegistrat
     description:
       'Run a read-only Linux diagnostic command in the user environment (no TTY, SUDO_ASKPASS=/bin/false).',
     namespace: LINUX_CODEMODE_NAMESPACE,
-    replay: 'safe',
+    // A diagnostic shell command can still mutate state. Never retry an uncertain execution.
+    replay: 'unsafe',
     callers: ['tools'],
     parameters: linuxCommandParameters,
     structuredOutputSchema: linuxCommandOutput,

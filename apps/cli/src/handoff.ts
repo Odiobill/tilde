@@ -12,7 +12,12 @@ const DEFAULT_PID_WAIT_MS = 3000;
 const PID_POLL_INTERVAL_MS = 50;
 const HANDOFF_SIGNALS = ['SIGINT', 'SIGQUIT', 'SIGTSTP'] as const;
 
-const OUTER_SH = 'exec "$1" -f /bin/sh -c "$2" tilde-plan "$3" "$4" "$5" "$6" </dev/null >/dev/null 2>&1';
+// Claim after authentication, before detaching. Only the winner may touch the PID.
+const OUTER_SH = [
+  'mv -T -- "$5.ready" "$5.claimed" 2>/dev/null || exit 73',
+  'rm -f -- "$6" || exit 73',
+  'exec "$1" -f /bin/sh -c "$2" tilde-plan "$3" "$4" "$5" "$6" </dev/null >/dev/null 2>&1',
+].join('; ');
 const INNER_SH = 'echo $$ >"$4"; "$1" </dev/null >>"$2" 2>&1; rc=$?; printf "%s\\n" "$rc" >"$3.tmp"; chown "${SUDO_UID:-0}:${SUDO_GID:-0}" "$3.tmp" "$4" 2>/dev/null; mv -f "$3.tmp" "$3"';
 
 export interface HandoffRequest {
@@ -365,7 +370,10 @@ export async function runSudoHandoff(
   }
 
   const pidPath = getPidPath(request);
-  await fs.rm(pidPath, { force: true });
+  const permit = await fs.lstat(`${request.exitPath}.ready`).catch(() => undefined);
+  if (!permit?.isFile() || permit.uid !== uid) {
+    return { status: 'rejected', reason: 'Plan is no longer available for launch.' };
+  }
 
   const argv = buildSudoArgv(request, { sudo: sudoBin, setsid: setsidBin }, pidPath);
   const runOutcome = await runSudoProcess(argv, options.env);
@@ -376,6 +384,9 @@ export async function runSudoHandoff(
     };
   }
 
+  if (runOutcome.exitCode === 73) {
+    return { status: 'rejected', reason: 'Plan was already claimed or withdrawn.' };
+  }
   if (runOutcome.exitCode !== 0) {
     return {
       status: 'auth_failed',
