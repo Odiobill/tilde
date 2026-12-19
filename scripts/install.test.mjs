@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -13,6 +15,24 @@ function runInstall(args = [], env = process.env) {
   return spawnSync(INSTALL_SCRIPT, args, {
     encoding: 'utf8',
     env,
+  });
+}
+
+function runInstallAsync(args = [], env = process.env) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(INSTALL_SCRIPT, args, { env });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk.toString('utf8');
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk.toString('utf8');
+    });
+    child.once('error', reject);
+    child.once('close', (status) => {
+      resolve({ status, stdout, stderr });
+    });
   });
 }
 
@@ -61,6 +81,8 @@ test('--help exits 0 and documents unified installer flags only', () => {
   assert.match(result.stdout, /--prefix/);
   assert.match(result.stdout, /--no-systemd/);
   assert.match(result.stdout, /--print-unit/);
+  assert.match(result.stdout, /--portable-node/);
+  assert.match(result.stdout, /--system-node/);
   assert.doesNotMatch(result.stdout, /--desktop/);
   assert.doesNotMatch(result.stdout, /--headless/);
   assert.doesNotMatch(result.stdout, /--print-desktop/);
@@ -131,4 +153,186 @@ test('install.sh contains no native toolchain or GUI library references', async 
       `scripts/install.sh must not mention "${term}"`,
     );
   }
+});
+
+function currentNodeArch() {
+  if (process.arch === 'x64') return 'x64';
+  if (process.arch === 'arm64') return 'arm64';
+  return undefined;
+}
+
+async function createFakePortableNodeArchive(tmpDir, npmLog, ext) {
+  const arch = currentNodeArch();
+  assert.ok(arch, `unsupported test arch: ${process.arch}`);
+  const folder = `node-v22.24.0-linux-${arch}`;
+  const stageRoot = path.join(tmpDir, 'node-stage');
+  const binDir = path.join(stageRoot, folder, 'bin');
+  await fs.mkdir(binDir, { recursive: true });
+
+  await fs.writeFile(
+    path.join(binDir, 'node'),
+    `#!/bin/sh\nif [ "\${1:-}" = "-v" ]; then printf 'v22.24.0\\n'; exit 0; fi\nexec "${process.execPath}" "$@"\n`,
+    { mode: 0o755 },
+  );
+  await fs.writeFile(
+    path.join(binDir, 'npm'),
+    `#!/bin/sh\nprintf '%s\\n' "$*" >> "${npmLog}"\nexit 0\n`,
+    { mode: 0o755 },
+  );
+
+  const tarballName = `${folder}.${ext}`;
+  const tarballPath = path.join(tmpDir, tarballName);
+  const tarFlag = ext === 'tar.xz' ? '-cJf' : '-czf';
+  const pack = spawnSync('tar', [tarFlag, tarballPath, '-C', stageRoot, folder], {
+    encoding: 'utf8',
+  });
+  assert.equal(pack.status, 0, pack.stderr);
+
+  const bytes = await fs.readFile(tarballPath);
+  const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
+  return { tarballName, bytes, sha256 };
+}
+
+test('--system-node fails clearly when system node is older than 22.19.0 without downloading', async () => {
+  await withTempInstallEnv(async ({ tmpDir, homeDir, prefixDir }) => {
+    const oldBin = path.join(tmpDir, 'old-bin');
+    await fs.mkdir(oldBin, { recursive: true });
+    await fs.writeFile(
+      path.join(oldBin, 'node'),
+      '#!/bin/sh\nif [ "${1:-}" = "-v" ]; then printf "v20.19.0\\n"; exit 0; fi\nexit 1\n',
+      { mode: 0o755 },
+    );
+    await fs.writeFile(path.join(oldBin, 'npm'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
+    const env = {
+      ...process.env,
+      HOME: homeDir,
+      XDG_CONFIG_HOME: path.join(homeDir, '.config'),
+      PATH: `${oldBin}:/usr/bin:/bin`,
+      TILDE_NODE_DIST_URL: 'http://127.0.0.1:1',
+    };
+
+    const result = runInstall(['--prefix', prefixDir, '--no-systemd', '--system-node'], env);
+    assert.equal(result.status, 1, `${result.stdout}\n${result.stderr}`);
+    assert.match(result.stderr, /older than 22\.19\.0/i);
+    assert.match(result.stderr, /Debian 12\/13/i);
+  });
+});
+
+test('fetches checksum-verified portable Node 22 when system node is v20 and reuses it on upgrade', async () => {
+  const arch = currentNodeArch();
+  if (!arch) return;
+
+  await withTempInstallEnv(async ({ tmpDir, homeDir, prefixDir, npmLog }) => {
+    const hasXz = spawnSync('sh', ['-c', 'command -v xz >/dev/null 2>&1']).status === 0;
+    const ext = hasXz ? 'tar.xz' : 'tar.gz';
+    const archive = await createFakePortableNodeArchive(tmpDir, npmLog, ext);
+    const shasums = `${archive.sha256}  ${archive.tarballName}\n`;
+
+    let tarballHits = 0;
+    const server = http.createServer((req, res) => {
+      if (req.url === '/latest-v22.x/SHASUMS256.txt') {
+        res.writeHead(200, { 'content-type': 'text/plain' });
+        res.end(shasums);
+        return;
+      }
+      if (req.url === `/latest-v22.x/${archive.tarballName}`) {
+        tarballHits += 1;
+        res.writeHead(200, { 'content-type': 'application/octet-stream' });
+        res.end(archive.bytes);
+        return;
+      }
+      res.writeHead(404);
+      res.end('not found');
+    });
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+
+    try {
+      const oldBin = path.join(tmpDir, 'old-bin');
+      await fs.mkdir(oldBin, { recursive: true });
+      await fs.writeFile(
+        path.join(oldBin, 'node'),
+        '#!/bin/sh\nif [ "${1:-}" = "-v" ]; then printf "v20.19.0\\n"; exit 0; fi\nexit 1\n',
+        { mode: 0o755 },
+      );
+      await fs.writeFile(path.join(oldBin, 'npm'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
+      const env = {
+        ...process.env,
+        HOME: homeDir,
+        XDG_CONFIG_HOME: path.join(homeDir, '.config'),
+        PATH: `${oldBin}:/usr/bin:/bin`,
+        TILDE_NODE_DIST_URL: `http://127.0.0.1:${port}`,
+      };
+
+      const first = await runInstallAsync(['--prefix', prefixDir, '--no-systemd'], env);
+      assert.equal(first.status, 0, `${first.stdout}\n${first.stderr}`);
+      assert.equal(tarballHits, 1, 'should download portable Node tarball once');
+
+      const portableNodeBin = path.join(prefixDir, 'lib', 'tilde-node', 'bin', 'node');
+      await fs.access(portableNodeBin);
+      const tildeLauncher = await fs.readFile(path.join(prefixDir, 'bin', 'tilde'), 'utf8');
+      const agentdLauncher = await fs.readFile(path.join(prefixDir, 'bin', 'tilde-agentd'), 'utf8');
+      assert.ok(tildeLauncher.includes(portableNodeBin), tildeLauncher);
+      assert.ok(agentdLauncher.includes(portableNodeBin), agentdLauncher);
+
+      const second = await runInstallAsync(['--prefix', prefixDir, '--no-systemd'], env);
+      assert.equal(second.status, 0, `${second.stdout}\n${second.stderr}`);
+      assert.equal(tarballHits, 1, 'should reuse existing portable Node without re-downloading');
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+});
+
+test('rejects portable Node tarball when SHA-256 checksum does not match', async () => {
+  const arch = currentNodeArch();
+  if (!arch) return;
+
+  await withTempInstallEnv(async ({ tmpDir, homeDir, prefixDir, npmLog }) => {
+    const hasXz = spawnSync('sh', ['-c', 'command -v xz >/dev/null 2>&1']).status === 0;
+    const ext = hasXz ? 'tar.xz' : 'tar.gz';
+    const archive = await createFakePortableNodeArchive(tmpDir, npmLog, ext);
+    const badShasums = `${'0'.repeat(64)}  ${archive.tarballName}\n`;
+
+    const server = http.createServer((req, res) => {
+      if (req.url === '/latest-v22.x/SHASUMS256.txt') {
+        res.writeHead(200, { 'content-type': 'text/plain' });
+        res.end(badShasums);
+        return;
+      }
+      if (req.url === `/latest-v22.x/${archive.tarballName}`) {
+        res.writeHead(200, { 'content-type': 'application/octet-stream' });
+        res.end(archive.bytes);
+        return;
+      }
+      res.writeHead(404);
+      res.end('not found');
+    });
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+
+    try {
+      const env = {
+        ...process.env,
+        HOME: homeDir,
+        XDG_CONFIG_HOME: path.join(homeDir, '.config'),
+        PATH: '/usr/bin:/bin',
+        TILDE_NODE_DIST_URL: `http://127.0.0.1:${port}`,
+      };
+
+      const result = await runInstallAsync(['--prefix', prefixDir, '--no-systemd', '--portable-node'], env);
+      assert.equal(result.status, 1, `${result.stdout}\n${result.stderr}`);
+      assert.match(result.stderr, /checksum/i);
+      await assert.rejects(
+        fs.access(path.join(prefixDir, 'lib', 'tilde-node', 'bin', 'node')),
+        { code: 'ENOENT' },
+      );
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
 });

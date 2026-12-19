@@ -229,7 +229,7 @@ Target workspace layout:
 
 ### 6.7 Portability & Source Installation
 - **Unified Pure-TS Install (`./scripts/install.sh`):**
-  - Requires **only `node >= 22.19.0` and `npm`**—**zero GUI libraries, zero Rust, zero C++ compiler, zero CMake, zero install scripts**.
+  - Uses system `node >= 22.19.0` and `npm` when present, or automatically downloads and SHA-256-verifies a private portable Node.js 22 LTS runtime (Linux `x64`/`arm64`, `.tar.xz` with `.tar.gz` fallback) under `<prefix>/lib/tilde-node` so distros shipping older Node (such as Debian 12/13 and Ubuntu LTS) install cleanly without `sudo` or modifying system Node—**zero GUI libraries, zero Rust, zero C++ compiler, zero CMake, zero install scripts**. Supports `--portable-node` and `--system-node` overrides.
   - Builds `packages/*`, `apps/daemon`, `apps/cli`, and `apps/web` (pure TypeScript, including `apps/web/public`) and installs `tilde` and `tilde-agentd` launchers to `~/.local/bin` (or configurable `--prefix`), optionally enabling `systemd --user` if active (`--no-systemd` to skip, `--print-unit` to preview).
   - There are no `--headless` or `--desktop` modes; `.desktop` entry, icon installation, and DE/WM shortcut setup are deferred with the optional Tauri v2 wrapper to Milestone 4 / v0.3.
   - `scripts/check-headless-deps.mjs` scans `packages`, `apps/daemon`, `apps/cli`, `apps/web`, and `node_modules` to guarantee zero `.node` binaries (outside `@earendil-works/pi-tui/native/`), zero `Cargo.toml`/`CMakeLists.txt`/`binding.gyp`, and zero disallowed `hasInstallScript` packages across the entire repository.

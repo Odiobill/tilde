@@ -8,7 +8,7 @@ It runs as a pure-TypeScript background daemon (`tilde-agentd`) over a user-priv
 
 ## Install
 
-Requires **Node.js `>=22.19.0`** and `npm`:
+Uses your system **Node.js `>=22.19.0`** and `npm` when available, or automatically downloads a checksum-verified portable Node.js 22 LTS runtime into `~/.local/lib/tilde-node` (leaving system Node, e.g. Debian 13's Node 20, untouched):
 
 ```sh
 ./scripts/install.sh
@@ -21,6 +21,8 @@ Useful flags:
 - `--prefix DIR` — install into `DIR/bin` and `DIR/lib/tilde` instead of `~/.local`
 - `--no-systemd` — skip installing or enabling the `systemd --user` unit (Tilde starts `tilde-agentd` on demand)
 - `--print-unit` — print the rendered `systemd --user` unit for `--prefix` and exit
+- `--portable-node` — always install/use a private Node.js 22 LTS runtime under `<prefix>/lib/tilde-node`
+- `--system-node` — require system `node >= 22.19.0` and `npm` on `PATH` (never download Node.js)
 
 If `~/.local/bin` is not already on your `PATH`, add it in your shell profile (`export PATH="$HOME/.local/bin:$PATH"`).
 

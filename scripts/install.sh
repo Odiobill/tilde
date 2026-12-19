@@ -8,16 +8,19 @@ UNIT_TEMPLATE="$REPO_ROOT/packaging/systemd/tilde-agentd.service"
 PREFIX=""
 USE_SYSTEMD=1
 PRINT_UNIT=0
+NODE_MODE="auto"
 
 usage() {
   cat <<'EOF'
 Usage: scripts/install.sh [options]
 
 Options:
-  --prefix DIR     Install prefix (default: $HOME/.local)
-  --no-systemd     Do not install or enable the systemd --user unit
-  --print-unit     Print the rendered systemd --user unit for --prefix and exit
-  -h, --help       Show this help
+  --prefix DIR       Install prefix (default: $HOME/.local)
+  --no-systemd       Do not install or enable the systemd --user unit
+  --print-unit       Print the rendered systemd --user unit for --prefix and exit
+  --portable-node    Download and use a private Node.js 22 LTS runtime under <prefix>/lib/tilde-node
+  --system-node      Require system Node.js >= 22.19.0 and npm on PATH (never download Node.js)
+  -h, --help         Show this help
 EOF
 }
 
@@ -45,6 +48,22 @@ while [ "$#" -gt 0 ]; do
       ;;
     --print-unit)
       PRINT_UNIT=1
+      shift
+      ;;
+    --portable-node)
+      if [ "$NODE_MODE" = "system" ]; then
+        printf 'install.sh: cannot combine --portable-node and --system-node\n' >&2
+        exit 2
+      fi
+      NODE_MODE="portable"
+      shift
+      ;;
+    --system-node)
+      if [ "$NODE_MODE" = "portable" ]; then
+        printf 'install.sh: cannot combine --portable-node and --system-node\n' >&2
+        exit 2
+      fi
+      NODE_MODE="system"
       shift
       ;;
     -h|--help)
@@ -114,41 +133,229 @@ print_node_hints() {
   cat >&2 <<'EOF'
 Tilde requires Node.js >= 22.19.0 and npm.
 
-Install them for your distribution:
+Install them for your distribution (or re-run without --system-node to fetch
+a private portable Node.js 22 LTS runtime automatically):
   Arch / CachyOS:  sudo pacman -S nodejs npm
   Debian / Ubuntu: sudo apt install nodejs npm
-                   (Debian 12 / Ubuntu 22.04 default repos ship an older Node.js;
-                    install Node.js 22+ from NodeSource or a Node version manager.)
+                   (Debian 12/13 and Ubuntu 22.04/24.04 default repos ship an older Node.js;
+                    re-run install.sh without --system-node for portable Node.js 22 LTS,
+                    or install Node.js 22+ via NodeSource / nvm / mise.)
   Fedora:          sudo dnf install nodejs
   openSUSE:        sudo zypper install nodejs22
 EOF
 }
 
-if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
-  print_node_hints
-  exit 1
-fi
+node_version_ok() {
+  candidate="$1"
+  [ -x "$candidate" ] || return 1
+  "$candidate" -e '
+    const parts = process.versions.node.split(".").map((n) => Number.parseInt(n, 10));
+    const [maj = 0, min = 0, pat = 0] = parts;
+    const ok = maj > 22 || (maj === 22 && (min > 19 || (min === 19 && pat >= 0)));
+    process.exit(ok ? 0 : 1);
+  ' >/dev/null 2>&1
+}
 
-NODE_BIN=$(command -v node)
-if ! "$NODE_BIN" -e '
-  const parts = process.versions.node.split(".").map((n) => Number.parseInt(n, 10));
-  const [maj = 0, min = 0, pat = 0] = parts;
-  const ok = maj > 22 || (maj === 22 && (min > 19 || (min === 19 && pat >= 0)));
-  process.exit(ok ? 0 : 1);
-'; then
-  printf 'Found Node.js %s, which is older than 22.19.0.\n\n' "$("$NODE_BIN" -v 2>/dev/null || printf 'unknown')" >&2
-  print_node_hints
-  exit 1
-fi
+download_file() {
+  url="$1"
+  dest="$2"
+  if command -v curl >/dev/null 2>&1; then
+    case "$url" in
+      https://*)
+        curl -fsSL --proto '=https' --tlsv1.2 -o "$dest" "$url"
+        ;;
+      *)
+        curl -fsSL -o "$dest" "$url"
+        ;;
+    esac
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q -O "$dest" "$url"
+  else
+    printf 'install.sh: curl or wget is required to download portable Node.js\n' >&2
+    return 1
+  fi
+}
+
+sha256_file() {
+  file="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$file" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$file" | awk '{print $1}'
+  else
+    printf 'install.sh: sha256sum or shasum is required to verify portable Node.js\n' >&2
+    return 1
+  fi
+}
 
 mkdir -p "$PREFIX"
 PREFIX=$(CDPATH= cd -- "$PREFIX" && pwd)
 if [ "$PREFIX" = "/" ]; then
   LIB="/lib/tilde"
+  NODE_LIB="/lib/tilde-node"
   BIN="/bin"
 else
   LIB="$PREFIX/lib/tilde"
+  NODE_LIB="$PREFIX/lib/tilde-node"
   BIN="$PREFIX/bin"
+fi
+
+LIB_NEW="$LIB.new"
+LIB_OLD="$LIB.old"
+NODE_LIB_NEW="$NODE_LIB.new"
+NODE_LIB_OLD="$NODE_LIB.old"
+NODE_TMP=""
+
+cleanup() {
+  rm -rf "$LIB_NEW" "$NODE_LIB_NEW"
+  if [ -n "$NODE_TMP" ]; then
+    rm -rf "$NODE_TMP"
+  fi
+}
+trap cleanup EXIT
+
+install_portable_node() {
+  if [ "$(uname -s)" != "Linux" ]; then
+    printf 'install.sh: portable Node.js auto-download supports Linux only.\n' >&2
+    return 1
+  fi
+
+  case "$(uname -m)" in
+    x86_64|amd64)
+      node_arch="x64"
+      ;;
+    aarch64|arm64)
+      node_arch="arm64"
+      ;;
+    *)
+      printf 'install.sh: unsupported Linux architecture "%s" for portable Node.js.\n' "$(uname -m)" >&2
+      return 1
+      ;;
+  esac
+
+  if ! command -v tar >/dev/null 2>&1; then
+    printf 'install.sh: tar is required to extract portable Node.js.\n' >&2
+    return 1
+  fi
+
+  if command -v xz >/dev/null 2>&1; then
+    node_ext="tar.xz"
+    tar_flag="-xJf"
+  elif command -v gzip >/dev/null 2>&1; then
+    node_ext="tar.gz"
+    tar_flag="-xzf"
+  else
+    printf 'install.sh: xz or gzip is required to extract portable Node.js.\n' >&2
+    return 1
+  fi
+
+  dist_url="${TILDE_NODE_DIST_URL:-https://nodejs.org/dist}"
+  dist_url="${dist_url%/}"
+  channel="${TILDE_NODE_VERSION:-latest-v22.x}"
+
+  mkdir -p "$PREFIX/lib"
+  NODE_TMP=$(mktemp -d "$PREFIX/lib/.tilde-node-tmp.XXXXXX")
+  shasums_path="$NODE_TMP/SHASUMS256.txt"
+
+  printf 'Fetching portable Node.js 22 LTS (%s, %s)...\n' "$node_arch" "$node_ext"
+  if ! download_file "$dist_url/$channel/SHASUMS256.txt" "$shasums_path"; then
+    printf 'install.sh: failed to download %s/%s/SHASUMS256.txt\n' "$dist_url" "$channel" >&2
+    return 1
+  fi
+
+  matched=$(awk -v arch="$node_arch" -v ext="$node_ext" '
+    $1 ~ /^[0-9a-f]{64}$/ && $2 ~ ("^node-v22\\.[0-9]+\\.[0-9]+-linux-" arch "\\." ext "$") {
+      print $1 " " $2
+      exit 0
+    }
+  ' "$shasums_path")
+
+  if [ -z "$matched" ]; then
+    printf 'install.sh: could not find a Node.js 22 Linux %s (%s) entry in SHASUMS256.txt\n' "$node_arch" "$node_ext" >&2
+    return 1
+  fi
+
+  expected_sha="${matched%% *}"
+  tarball_name="${matched#* }"
+  tarball_path="$NODE_TMP/$tarball_name"
+  node_folder="${tarball_name%.$node_ext}"
+
+  if ! download_file "$dist_url/$channel/$tarball_name" "$tarball_path"; then
+    printf 'install.sh: failed to download %s/%s/%s\n' "$dist_url" "$channel" "$tarball_name" >&2
+    return 1
+  fi
+
+  actual_sha=$(sha256_file "$tarball_path") || return 1
+  if [ "$actual_sha" != "$expected_sha" ]; then
+    printf 'install.sh: SHA-256 checksum mismatch for %s\n' "$tarball_name" >&2
+    printf '  expected: %s\n  actual:   %s\n' "$expected_sha" "$actual_sha" >&2
+    return 1
+  fi
+
+  mkdir -p "$NODE_TMP/extract" "$PREFIX/lib"
+  tar "$tar_flag" "$tarball_path" -C "$NODE_TMP/extract"
+
+  extracted_dir="$NODE_TMP/extract/$node_folder"
+  if [ ! -x "$extracted_dir/bin/node" ] || [ ! -x "$extracted_dir/bin/npm" ]; then
+    printf 'install.sh: extracted portable Node.js archive is missing bin/node or bin/npm\n' >&2
+    return 1
+  fi
+  if ! node_version_ok "$extracted_dir/bin/node"; then
+    printf 'install.sh: downloaded Node.js binary does not satisfy >= 22.19.0\n' >&2
+    return 1
+  fi
+
+  rm -rf "$NODE_LIB_NEW" "$NODE_LIB_OLD"
+  mv "$extracted_dir" "$NODE_LIB_NEW"
+
+  if [ -e "$NODE_LIB" ] || [ -L "$NODE_LIB" ]; then
+    mv "$NODE_LIB" "$NODE_LIB_OLD"
+  fi
+  if ! mv "$NODE_LIB_NEW" "$NODE_LIB"; then
+    if [ -e "$NODE_LIB_OLD" ] || [ -L "$NODE_LIB_OLD" ]; then
+      mv "$NODE_LIB_OLD" "$NODE_LIB"
+    fi
+    return 1
+  fi
+  rm -rf "$NODE_LIB_OLD"
+  rm -rf "$NODE_TMP"
+  NODE_TMP=""
+  printf 'Installed portable Node.js %s to %s\n' "$("$NODE_LIB/bin/node" -v 2>/dev/null || printf '22.x')" "$NODE_LIB"
+}
+
+NODE_BIN=""
+if [ "$NODE_MODE" != "portable" ]; then
+  if command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1; then
+    sys_node=$(command -v node)
+    if node_version_ok "$sys_node"; then
+      NODE_BIN="$sys_node"
+    elif [ "$NODE_MODE" = "system" ]; then
+      printf 'Found Node.js %s, which is older than 22.19.0.\n\n' "$("$sys_node" -v 2>/dev/null || printf 'unknown')" >&2
+      print_node_hints
+      exit 1
+    else
+      printf 'System Node.js %s is older than 22.19.0; using private portable Node.js 22 LTS.\n' "$("$sys_node" -v 2>/dev/null || printf 'unknown')"
+    fi
+  elif [ "$NODE_MODE" = "system" ]; then
+    print_node_hints
+    exit 1
+  else
+    printf 'Node.js >= 22.19.0 not found on PATH; using private portable Node.js 22 LTS.\n'
+  fi
+fi
+
+if [ -z "$NODE_BIN" ]; then
+  if [ -x "$NODE_LIB/bin/node" ] && [ -x "$NODE_LIB/bin/npm" ] && node_version_ok "$NODE_LIB/bin/node"; then
+    printf 'Reusing portable Node.js %s at %s\n' "$("$NODE_LIB/bin/node" -v 2>/dev/null || printf '22.x')" "$NODE_LIB"
+  else
+    if ! install_portable_node; then
+      print_node_hints
+      exit 1
+    fi
+  fi
+  NODE_BIN="$NODE_LIB/bin/node"
+  PATH="$NODE_LIB/bin:$PATH"
+  export PATH
 fi
 
 printf 'Building Tilde...\n'
@@ -162,13 +369,6 @@ if [ -x "$BIN/tilde" ]; then
   "$BIN/tilde" web stop >/dev/null 2>&1 || true
   "$BIN/tilde" daemon stop || true
 fi
-
-LIB_NEW="$LIB.new"
-LIB_OLD="$LIB.old"
-cleanup() {
-  rm -rf "$LIB_NEW"
-}
-trap cleanup EXIT
 
 rm -rf "$LIB_NEW" "$LIB_OLD"
 mkdir -p "$PREFIX/lib" "$BIN"
