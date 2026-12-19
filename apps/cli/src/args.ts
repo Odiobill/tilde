@@ -11,6 +11,15 @@ export type CliCommand =
   | { kind: 'doctor'; json: boolean }
   | { kind: 'memory'; action: 'print' | 'edit' | 'path' }
   | { kind: 'daemon'; action: 'start' | 'stop' | 'status' | 'foreground' }
+  | {
+      kind: 'web';
+      action: 'open' | 'start' | 'stop' | 'status';
+      app: boolean;
+      foreground: boolean;
+      noOpen: boolean;
+      port?: number;
+      json: boolean;
+    }
   | { kind: 'help'; topic?: string }
   | { kind: 'version' };
 
@@ -26,6 +35,7 @@ export class UsageError extends Error {
 const CONVERSATION_ID_RE = /^[1-9][0-9]*$/;
 const MEMORY_ACTIONS = new Set(['print', 'edit', 'path']);
 const DAEMON_ACTIONS = new Set(['start', 'stop', 'status', 'foreground']);
+const WEB_ACTIONS = new Set(['open', 'start', 'stop', 'status']);
 
 function runParseArgs<T extends ParseArgsOptionsConfig>(
   args: string[],
@@ -279,6 +289,60 @@ function parseDaemon(args: string[]): CliCommand {
   };
 }
 
+function parsePort(raw: string): number {
+  if (!/^\d+$/.test(raw)) {
+    throw new UsageError(`Invalid --port value "${raw}": expected an integer between 0 and 65535`);
+  }
+  const port = Number(raw);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new UsageError(`Invalid --port value "${raw}": expected an integer between 0 and 65535`);
+  }
+  return port;
+}
+
+function parseWeb(args: string[]): CliCommand {
+  const { values, positionals } = runParseArgs(
+    args,
+    {
+      app: { type: 'boolean' },
+      foreground: { type: 'boolean' },
+      'no-open': { type: 'boolean' },
+      port: { type: 'string' },
+      json: { type: 'boolean' },
+      help: { type: 'boolean', short: 'h' },
+    },
+    true,
+  );
+  if (values.help) {
+    return { kind: 'help', topic: 'web' };
+  }
+  if (positionals.length > 1) {
+    throw new UsageError(`Unexpected argument "${positionals[1]}" for web`);
+  }
+  const action = positionals[0] ?? 'open';
+  if (!WEB_ACTIONS.has(action)) {
+    throw new UsageError(
+      `Unknown web action "${action}": expected open, start, stop, or status`,
+    );
+  }
+  if (values.foreground && (action === 'stop' || action === 'status')) {
+    throw new UsageError(`Cannot combine --foreground with web ${action}`);
+  }
+  if (values.json && action !== 'status' && action !== 'start' && action !== 'open') {
+    throw new UsageError(`Cannot combine --json with web ${action}`);
+  }
+  const port = values.port !== undefined ? parsePort(values.port) : undefined;
+  return {
+    kind: 'web',
+    action: action as 'open' | 'start' | 'stop' | 'status',
+    app: Boolean(values.app),
+    foreground: Boolean(values.foreground),
+    noOpen: Boolean(values['no-open']),
+    ...(port !== undefined ? { port } : {}),
+    json: Boolean(values.json),
+  };
+}
+
 function parseHelp(args: string[]): CliCommand {
   const { positionals } = runParseArgs(
     args,
@@ -307,6 +371,7 @@ const SUBCOMMAND_PARSERS: Record<string, (args: string[]) => CliCommand> = {
   doctor: parseDoctor,
   memory: parseMemory,
   daemon: parseDaemon,
+  web: parseWeb,
   help: parseHelp,
 };
 
@@ -433,6 +498,19 @@ const TOPIC_HELP: Record<string, string> = {
     '',
     'Manage the background tilde-agentd daemon (defaults to status).',
   ].join('\n'),
+  web: [
+    'Usage: tilde web [start|stop|status] [options]',
+    '',
+    'Manage and open the local Tilde web UI bridge (defaults to open).',
+    '',
+    'Options:',
+    '      --app                Open in a Chromium-family --app window when available',
+    '      --foreground         Run the web bridge server in the foreground',
+    '      --no-open            Do not open a browser window',
+    '      --port <0-65535>     Bind 127.0.0.1:<port> (defaults to ephemeral port)',
+    '      --json               Emit JSON output (open, start, status)',
+    '  -h, --help               Show this help',
+  ].join('\n'),
 };
 
 export function helpText(topic?: string): string {
@@ -454,6 +532,7 @@ export function helpText(topic?: string): string {
     '  doctor                   Check daemon, auth, and system health',
     '  memory [print|edit|path] Inspect or edit persistent machine memory',
     '  daemon [action]          Manage the background daemon (start|stop|status|foreground)',
+    '  web [action]             Manage and open the local web UI (start|stop|status)',
     '  help [command]           Show help for a command',
     '',
     'Options:',

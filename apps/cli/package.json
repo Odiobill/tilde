@@ -17,6 +17,7 @@
     "@earendil-works/pi-tui": "^1.10.0",
     "@tilde/daemon": "*",
     "@tilde/linux": "*",
-    "@tilde/protocol": "*"
+    "@tilde/protocol": "*",
+    "@tilde/web": "*"
   }
 }

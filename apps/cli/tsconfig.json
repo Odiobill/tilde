@@ -8,7 +8,8 @@
   "references": [
     { "path": "../../packages/protocol" },
     { "path": "../../packages/linux" },
-    { "path": "../../apps/daemon" }
+    { "path": "../../apps/daemon" },
+    { "path": "../../apps/web/tsconfig.server.json" }
   ],
   "include": ["src/**/*.ts"]
 }

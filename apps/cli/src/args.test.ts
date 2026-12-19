@@ -153,6 +153,114 @@ describe('parseCli', () => {
       expected: { kind: 'daemon', action: 'foreground' },
     },
     {
+      name: 'web defaults to open',
+      argv: ['web'],
+      expected: {
+        kind: 'web',
+        action: 'open',
+        app: false,
+        foreground: false,
+        noOpen: false,
+        json: false,
+      },
+    },
+    {
+      name: 'web with --app',
+      argv: ['web', '--app'],
+      expected: {
+        kind: 'web',
+        action: 'open',
+        app: true,
+        foreground: false,
+        noOpen: false,
+        json: false,
+      },
+    },
+    {
+      name: 'web with --no-open and --port',
+      argv: ['web', '--no-open', '--port', '4321'],
+      expected: {
+        kind: 'web',
+        action: 'open',
+        app: false,
+        foreground: false,
+        noOpen: true,
+        port: 4321,
+        json: false,
+      },
+    },
+    {
+      name: 'web with explicit open action and --json',
+      argv: ['web', 'open', '--json'],
+      expected: {
+        kind: 'web',
+        action: 'open',
+        app: false,
+        foreground: false,
+        noOpen: false,
+        json: true,
+      },
+    },
+    {
+      name: 'web start with --foreground',
+      argv: ['web', 'start', '--foreground'],
+      expected: {
+        kind: 'web',
+        action: 'start',
+        app: false,
+        foreground: true,
+        noOpen: false,
+        json: false,
+      },
+    },
+    {
+      name: 'web start with --json and --port 0',
+      argv: ['web', 'start', '--json', '--port', '0'],
+      expected: {
+        kind: 'web',
+        action: 'start',
+        app: false,
+        foreground: false,
+        noOpen: false,
+        port: 0,
+        json: true,
+      },
+    },
+    {
+      name: 'web status with --json',
+      argv: ['web', 'status', '--json'],
+      expected: {
+        kind: 'web',
+        action: 'status',
+        app: false,
+        foreground: false,
+        noOpen: false,
+        json: true,
+      },
+    },
+    {
+      name: 'web stop',
+      argv: ['web', 'stop'],
+      expected: {
+        kind: 'web',
+        action: 'stop',
+        app: false,
+        foreground: false,
+        noOpen: false,
+        json: false,
+      },
+    },
+    {
+      name: 'help web',
+      argv: ['help', 'web'],
+      expected: { kind: 'help', topic: 'web' },
+    },
+    {
+      name: 'web --help routes to help topic',
+      argv: ['web', '--help'],
+      expected: { kind: 'help', topic: 'web' },
+    },
+    {
       name: '--version flag',
       argv: ['--version'],
       expected: { kind: 'version' },
@@ -232,6 +340,41 @@ describe('parseCli', () => {
       match: /restart/,
     },
     {
+      name: 'web invalid non-numeric port',
+      argv: ['web', '--port', 'abc'],
+      match: /port/i,
+    },
+    {
+      name: 'web port above 65535',
+      argv: ['web', '--port', '70000'],
+      match: /port/i,
+    },
+    {
+      name: 'web negative port',
+      argv: ['web', '--port', '-1'],
+      match: /port|-1/i,
+    },
+    {
+      name: 'web stop combined with --foreground',
+      argv: ['web', 'stop', '--foreground'],
+      match: /foreground/i,
+    },
+    {
+      name: 'web status combined with --foreground',
+      argv: ['web', 'status', '--foreground'],
+      match: /foreground/i,
+    },
+    {
+      name: 'web stop combined with --json',
+      argv: ['web', 'stop', '--json'],
+      match: /json/i,
+    },
+    {
+      name: 'web unknown action',
+      argv: ['web', 'restart'],
+      match: /restart/,
+    },
+    {
       name: 'memory unsupported action',
       argv: ['memory', 'wipe'],
       match: /wipe/,
@@ -281,7 +424,7 @@ describe('parseCli', () => {
 describe('helpText', () => {
   it('lists top-level commands', () => {
     const text = helpText();
-    for (const cmd of ['tui', 'ask', 'tasks', 'attach', 'logs', 'cancel', 'setup', 'doctor', 'memory', 'daemon']) {
+    for (const cmd of ['tui', 'ask', 'tasks', 'attach', 'logs', 'cancel', 'setup', 'doctor', 'memory', 'daemon', 'web']) {
       assert.ok(text.includes(cmd), `Expected helpText() to include ${cmd}`);
     }
   });
@@ -291,5 +434,13 @@ describe('helpText', () => {
     assert.ok(askHelp.includes('ask'));
     assert.ok(askHelp.includes('--bg'));
     assert.ok(askHelp.includes('--json'));
+
+    const webHelp = helpText('web');
+    assert.ok(webHelp.includes('web'));
+    assert.ok(webHelp.includes('--app'));
+    assert.ok(webHelp.includes('--foreground'));
+    assert.ok(webHelp.includes('--no-open'));
+    assert.ok(webHelp.includes('--port'));
+    assert.ok(webHelp.includes('--json'));
   });
 });

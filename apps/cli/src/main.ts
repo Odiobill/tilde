@@ -11,6 +11,7 @@ import { runLogs } from './commands/logs.js';
 import { runMemory } from './commands/memory.js';
 import { runSetup } from './commands/setup.js';
 import { runTasks } from './commands/tasks.js';
+import { runWebCommand } from './commands/web.js';
 import { CLI_VERSION, createCliContext, ExitCode, type CliContext } from './context.js';
 import { runTui } from './tui/app.js';
 
@@ -26,6 +27,8 @@ async function dispatchCommand(cmd: CliCommand, ctx: CliContext): Promise<number
       return ExitCode.Ok;
     case 'daemon':
       return await runDaemonCommand(ctx, cmd.action);
+    case 'web':
+      return await runWebCommand(ctx, cmd);
     case 'tasks':
       return await runTasks(ctx, cmd);
     case 'logs':
