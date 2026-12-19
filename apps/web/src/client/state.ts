@@ -70,6 +70,7 @@ export type WebAction =
     }
   | { type: 'conversation_selected'; conversationId: string | undefined }
   | { type: 'message_appended'; message: ConversationMessage }
+  | { type: 'run_error_set'; conversationId?: string; error: string | undefined }
   | { type: 'config_updated'; config: TildeConfig }
   | { type: 'profile_updated'; profile: MachineProfile }
   | { type: 'providers_updated'; providers: ProviderAuthStatus[] }
@@ -575,6 +576,9 @@ export function reduceState(state: WebAppState, action: WebAction): WebAppState 
             : state.activeConversationId,
         messages: snap.messages ? [...snap.messages] : state.messages,
         pendingPlans: snap.pendingPlans ? [...snap.pendingPlans] : state.pendingPlans,
+        streamingText: '',
+        liveActivities: [],
+        runError: undefined,
         selectedProviderId: state.selectedProviderId ?? nextConfig?.defaultProvider,
         selectedModelId: state.selectedModelId ?? nextConfig?.defaultModel,
       };
@@ -625,6 +629,19 @@ export function reduceState(state: WebAppState, action: WebAction): WebAppState 
       return {
         ...state,
         messages: upsertMessage(state.messages, action.message),
+      };
+    }
+
+    case 'run_error_set': {
+      if (action.conversationId !== undefined && action.conversationId !== state.activeConversationId) {
+        return state;
+      }
+      if (state.runError === action.error) {
+        return state;
+      }
+      return {
+        ...state,
+        runError: action.error,
       };
     }
 

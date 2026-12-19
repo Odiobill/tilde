@@ -253,6 +253,28 @@ describe('renderPlanCard', () => {
     assert.ok(findButtonByText(headlessCard, /^Skip$/));
   });
 
+  it('for awaiting_elevation with undefined elevationMode defaults to none instead of claiming pkexec', () => {
+    const doc = createFakeDocument();
+    const plan = makePlan({
+      conversationId: 'conv-undef-9',
+      status: 'awaiting_elevation',
+      elevationMode: undefined,
+    });
+
+    const card = renderPlanCard(doc.asDocument(), plan, {
+      profile: makeProfile('wayland'),
+      expanded: false,
+      onToggleInspect: () => {},
+      onProceed: () => {},
+      onSkip: () => {},
+      onCopyAttach: () => {},
+    }) as unknown as FakeElement;
+
+    assert.match(card.textContent, /Paused awaiting elevation/);
+    assert.doesNotMatch(card.textContent, /pkexec/i);
+    assert.ok(card.querySelector('[data-action="copy-attach"]'));
+  });
+
   it('renders calm terminal status and output tail disclosure for completed/failed/skipped/interrupted plans', () => {
     const doc = createFakeDocument();
     const cases: Array<{ status: PlanCheckPayload['status']; expected: RegExp; exitCode?: number; outputTail?: string }> = [
@@ -333,6 +355,13 @@ describe('renderRail', () => {
         activePlanId: 'plan-dns',
         updatedAt: '2026-12-19T07:05:00.000Z',
       },
+      {
+        conversationId: 'conv-elev',
+        title: 'Restart nginx',
+        status: 'awaiting_elevation',
+        activePlanId: 'plan-elev',
+        updatedAt: '2026-12-19T07:02:00.000Z',
+      },
     ];
 
     const rail = renderRail(
@@ -360,11 +389,14 @@ describe('renderRail', () => {
     assert.equal(sections[1]!.getAttribute('data-section'), 'conversations');
 
     const taskItems = sections[0]!.querySelectorAll('.rail-item');
-    assert.equal(taskItems.length, 2);
+    assert.equal(taskItems.length, 3);
     assert.equal(taskItems[0]!.getAttribute('data-conversation-id'), 'conv-running');
     assert.ok(taskItems[0]!.querySelector('.status-dot--sage'));
     assert.equal(taskItems[1]!.getAttribute('data-conversation-id'), 'conv-plan');
     assert.ok(taskItems[1]!.querySelector('.status-dot--terracotta'));
+    assert.equal(taskItems[2]!.getAttribute('data-conversation-id'), 'conv-elev');
+    assert.match(taskItems[2]!.textContent, /Awaiting elevation/);
+    assert.doesNotMatch(taskItems[2]!.textContent, /Awaiting sudo/);
 
     const recentItems = sections[1]!.querySelectorAll('.rail-item');
     assert.equal(recentItems.length, 1);

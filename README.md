@@ -80,7 +80,7 @@ tilde web --app
 
 - Listens strictly on `127.0.0.1:<port>` (never `0.0.0.0` or `::`).
 - Validates `Host` (`127.0.0.1:<port>`), `Origin` (`http://127.0.0.1:<port>`), and `Sec-Fetch-Site` (`same-origin` or omitted for non-browser clients).
-- Uses short-lived, single-use bootstrap codes exchanged into an `HttpOnly; SameSite=Strict; Path=/` session cookie; internal bootstrap/shutdown endpoints require a bearer admin secret stored in a `0600` user-owned runtime state file under `$XDG_DATA_HOME/tilde`.
+- Uses short-lived, single-use bootstrap codes exchanged into an `HttpOnly; SameSite=Strict; Path=/` session cookie; internal bootstrap/shutdown endpoints require a bearer admin secret stored in a `0600` user-owned runtime state file at `$XDG_RUNTIME_DIR/tilde/web.json` (fallback `/tmp/tilde-<uid>/web.json`), while `web.log` lives under `$XDG_DATA_HOME/tilde`.
 - Sends strict security headers on every response: `Content-Security-Policy` (`default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' ws://127.0.0.1:<port>; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store`.
 - `tilde web status --json` exposes only `{ running, pid, url }` (or `{ running: false }`) — zero secrets.
 

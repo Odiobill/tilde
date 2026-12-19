@@ -397,7 +397,7 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
     store.dispatch({ type: 'conversation_selected', conversationId });
     try {
       const result = await transport.call('conversations.get', { conversationId });
-      if (destroyed) {
+      if (destroyed || store.getState().activeConversationId !== conversationId) {
         return;
       }
       store.dispatch({
@@ -473,7 +473,9 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
           currentState.config?.defaultModel ?? provider?.defaultModel ?? provider?.models?.[0];
       }
 
-      if (!currentState.activeConversationId && conversations && conversations.length > 0) {
+      if (currentState.activeConversationId) {
+        await loadConversation(currentState.activeConversationId);
+      } else if (conversations && conversations.length > 0) {
         const sorted = [...conversations].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
         const newest = sorted[0];
         if (newest) {
@@ -530,12 +532,19 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
         });
         conversationId = created.id;
         state = store.getState();
-      } catch {
+      } catch (err) {
+        if (!destroyed) {
+          store.dispatch({
+            type: 'run_error_set',
+            error: errorMessage(err),
+          });
+        }
         return;
       }
     }
 
     const now = new Date().toISOString();
+    store.dispatch({ type: 'run_error_set', conversationId, error: undefined });
     store.dispatch({
       type: 'message_appended',
       message: {
@@ -554,8 +563,14 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
         providerId,
         modelId,
       });
-    } catch {
-      // Daemon errors are surfaced through run_failed events or reconnect banner.
+    } catch (err) {
+      if (!destroyed) {
+        store.dispatch({
+          type: 'run_error_set',
+          conversationId,
+          error: errorMessage(err),
+        });
+      }
     }
   };
 
@@ -923,7 +938,17 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
               return;
             }
             const match = current.providers.find((p) => p.providerId === piProviderId);
-            const defaultModel = match?.defaultModel ?? match?.models?.[0] ?? '';
+            const defaultModel = match?.defaultModel?.trim() || match?.models?.[0]?.trim() || '';
+            if (!defaultModel) {
+              onboardingProviderId = piProviderId;
+              onboardingModelId = undefined;
+              if (match && !match.supportsOAuth) {
+                onboardingAuthMode = 'apikey';
+              }
+              onboardingAuthError = `Select or enter a default model for ${match?.name ?? piProviderId} before continuing.`;
+              renderOnboardingSlot(current);
+              return;
+            }
             void handleContinueToStep2(piProviderId, defaultModel);
           },
           onSelectProvider: (providerId) => {

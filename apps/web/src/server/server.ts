@@ -13,7 +13,7 @@ import {
   type TildeRpcMethod,
   type TildeRpcMethods,
 } from '@tilde/protocol';
-import { createDesktopNotifier } from './notifications.js';
+import { createDesktopNotifier, type NotificationSpawnFn } from './notifications.js';
 import {
   buildSecurityHeaders,
   SESSION_COOKIE_NAME,
@@ -29,6 +29,8 @@ const LOOPBACK_HOST = '127.0.0.1';
 const MAX_AUTH_BODY_BYTES = 4096;
 const MAX_PENDING_WS_MESSAGES = 64;
 const MAX_OAUTH_SECRET_SESSIONS = 16;
+const OBSERVER_INITIAL_BACKOFF_MS = 250;
+const OBSERVER_MAX_BACKOFF_MS = 30_000;
 
 const JSON_RPC_PARSE_ERROR = -32700;
 const JSON_RPC_INVALID_REQUEST = -32600;
@@ -103,6 +105,7 @@ export interface CreateWebBridgeServerOptions {
   clientDistDir?: string;
   bootstrapTtlMs?: number;
   notifications?: boolean;
+  notificationSpawnFn?: NotificationSpawnFn;
   connectDaemonFn?: typeof connectDaemon;
   writeState?: boolean;
   version?: string;
@@ -255,9 +258,11 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
     defaultBootstrapTtlMs: options.bootstrapTtlMs,
   });
 
+  const notificationsEnabled = options.notifications ?? true;
   const notifier = createDesktopNotifier({
     env: options.env,
-    enabled: options.notifications ?? true,
+    enabled: notificationsEnabled,
+    spawnFn: options.notificationSpawnFn,
     redactFn: (text) => authStore.redact(text),
   });
 
@@ -268,7 +273,92 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
   let startPromise: Promise<void> | undefined;
   let stopPromise: Promise<void> | undefined;
 
+  let observerClient: DaemonClient | undefined;
+  let observerUnsubEvent: (() => void) | undefined;
+  let observerUnsubClose: (() => void) | undefined;
+  let observerRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  let observerConnecting = false;
+  let observerBackoffMs = OBSERVER_INITIAL_BACKOFF_MS;
+
   const wsClients = new Set<TrackedWsClient>();
+
+  const clearObserverTimer = (): void => {
+    if (observerRetryTimer !== undefined) {
+      clearTimeout(observerRetryTimer);
+      observerRetryTimer = undefined;
+    }
+  };
+
+  const cleanupObserver = (): void => {
+    observerUnsubEvent?.();
+    observerUnsubEvent = undefined;
+    observerUnsubClose?.();
+    observerUnsubClose = undefined;
+    const clientToClose = observerClient;
+    observerClient = undefined;
+    clientToClose?.close();
+  };
+
+  const scheduleObserverReconnect = (): void => {
+    if (stopping || !notificationsEnabled || observerRetryTimer !== undefined || observerConnecting) {
+      return;
+    }
+    const delay = observerBackoffMs;
+    observerBackoffMs = Math.min(observerBackoffMs * 2, OBSERVER_MAX_BACKOFF_MS);
+    observerRetryTimer = setTimeout(() => {
+      observerRetryTimer = undefined;
+      void connectObserver();
+    }, delay);
+    observerRetryTimer.unref?.();
+  };
+
+  const connectObserver = async (): Promise<void> => {
+    if (stopping || !notificationsEnabled || observerClient || observerConnecting) {
+      return;
+    }
+    observerConnecting = true;
+    let shouldReconnect = false;
+    try {
+      const client = await connectDaemonFn(options.paths.socketPath);
+      if (stopping) {
+        client.close();
+        return;
+      }
+      observerClient = client;
+      observerUnsubEvent = client.onEvent((event) => {
+        notifier.handleEvent(event);
+      });
+      observerUnsubClose = client.onClose(() => {
+        if (observerClient !== client) {
+          return;
+        }
+        cleanupObserver();
+        if (observerConnecting) {
+          shouldReconnect = true;
+        } else {
+          scheduleObserverReconnect();
+        }
+      });
+      try {
+        await client.call('events.subscribe', {});
+        if (observerClient === client && !stopping) {
+          observerBackoffMs = OBSERVER_INITIAL_BACKOFF_MS;
+        }
+      } catch {
+        if (observerClient === client) {
+          cleanupObserver();
+          shouldReconnect = true;
+        }
+      }
+    } catch {
+      shouldReconnect = true;
+    } finally {
+      observerConnecting = false;
+    }
+    if (shouldReconnect) {
+      scheduleObserverReconnect();
+    }
+  };
 
   const updateVisibleClientCount = (): void => {
     let visible = 0;
@@ -812,7 +902,6 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
         daemonClient = client;
 
         unsubEvent = client.onEvent((event) => {
-          notifier.handleEvent(event);
           let extraSecrets: string[] = [];
           if (event.type === 'oauth_completed') {
             oauthSessionSecrets.delete(event.sessionId);
@@ -918,6 +1007,11 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
           throw err;
         }
       }
+
+      if (notificationsEnabled) {
+        observerBackoffMs = OBSERVER_INITIAL_BACKOFF_MS;
+        void connectObserver();
+      }
     })();
 
     startPromise = run.finally(() => {
@@ -938,6 +1032,8 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
 
       stopping = true;
       listening = false;
+      clearObserverTimer();
+      cleanupObserver();
       notifier.close();
 
       for (const client of [...wsClients]) {

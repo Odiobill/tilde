@@ -189,7 +189,9 @@ export function renderPlanCard(
   options: PlanCardOptions,
 ): HTMLElement {
   const attachCmd = `tilde attach ${plan.conversationId}`;
-  const effectiveElevation = plan.elevationMode ?? resolveWebElevationMode(plan, options.profile);
+  const effectiveElevation =
+    plan.elevationMode ??
+    (plan.status === 'awaiting_elevation' ? 'none' : resolveWebElevationMode(plan, options.profile));
   const pill = statusPillText(plan.status);
 
   const header = el(

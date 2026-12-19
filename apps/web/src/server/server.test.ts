@@ -835,4 +835,128 @@ describe('createWebBridgeServer', () => {
     assert.deepEqual(JSON.parse(shutdownRes.body), { ok: true });
     assert.equal(shutdownRes.body.includes(server.adminSecret), false);
   });
+
+  it('delivers desktop notifications via bridge observer when zero WS clients are connected and does not double-notify with a hidden WS client', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'tilde-web-notify-test-'));
+    const publicDir = path.join(root, 'public');
+    const clientDistDir = path.join(root, 'client');
+    await fs.mkdir(publicDir, { recursive: true });
+    await fs.mkdir(clientDistDir, { recursive: true });
+    await fs.writeFile(path.join(publicDir, 'index.html'), '<!doctype html><title>Tilde</title>');
+    const paths = resolveRuntimePaths({
+      HOME: path.join(root, 'home'),
+      XDG_DATA_HOME: path.join(root, 'data'),
+      XDG_CONFIG_HOME: path.join(root, 'config'),
+      XDG_RUNTIME_DIR: path.join(root, 'runtime'),
+    });
+
+    const daemon = createFakeDaemonFactory();
+    const spawnCalls: Array<{ command: string; args: readonly string[] }> = [];
+    let connectAttempts = 0;
+    const flakyConnectDaemon: typeof daemon.connectDaemonFn = async () => {
+      connectAttempts += 1;
+      if (connectAttempts === 1) {
+        throw new Error('daemon not started yet');
+      }
+      return daemon.connectDaemonFn();
+    };
+
+    const server = createWebBridgeServer({
+      paths,
+      publicDir,
+      clientDistDir,
+      notifications: true,
+      env: { DISPLAY: ':0' },
+      notificationSpawnFn: (command, args) => {
+        spawnCalls.push({ command, args });
+        return {
+          on: () => undefined,
+          unref: () => undefined,
+        };
+      },
+      connectDaemonFn: flakyConnectDaemon,
+    });
+
+    // Bridge starts cleanly even if daemon observer connection initially fails.
+    await server.start();
+    cleanupFns.push(async () => {
+      await server.stop();
+      await fs.rm(root, { recursive: true, force: true });
+    });
+
+    const deadline = Date.now() + 2000;
+    while (
+      (daemon.connections.length === 0 ||
+        !daemon.connections[0]!.calls.some((c) => c.method === 'events.subscribe')) &&
+      Date.now() < deadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    assert.equal(connectAttempts, 2);
+    assert.equal(daemon.connections.length, 1);
+    const observerConn = daemon.connections[0]!;
+    assert.ok(observerConn.calls.some((c) => c.method === 'events.subscribe'));
+
+    const planEvent: TildeEvent = {
+      type: 'plan_pending',
+      conversationId: 'conv-bg',
+      timestamp: '2026-12-19T08:00:00.000Z',
+      plan: {
+        planId: 'plan-bg-1',
+        conversationId: 'conv-bg',
+        summary: 'Restart nginx',
+        requiresRoot: true,
+        steps: [{ kind: 'shell', command: 'systemctl restart nginx' }],
+        status: 'pending',
+        createdAt: '2026-12-19T08:00:00.000Z',
+        updatedAt: '2026-12-19T08:00:00.000Z',
+      },
+    };
+    observerConn.emitEvent(planEvent);
+    observerConn.emitEvent({
+      type: 'run_completed',
+      conversationId: 'conv-bg',
+      submissionId: 'sub-bg-1',
+      timestamp: '2026-12-19T08:00:05.000Z',
+      message: {
+        id: 'msg-bg-1',
+        conversationId: 'conv-bg',
+        role: 'assistant',
+        content: 'Nginx restarted cleanly.',
+        createdAt: '2026-12-19T08:00:05.000Z',
+      },
+    });
+
+    assert.equal(spawnCalls.length, 2);
+    assert.equal(spawnCalls[0]!.command, 'notify-send');
+    assert.ok(spawnCalls[0]!.args.some((arg) => arg.includes('Restart nginx')));
+    assert.equal(spawnCalls[1]!.command, 'notify-send');
+    assert.ok(spawnCalls[1]!.args.some((arg) => arg.includes('Nginx restarted cleanly.')));
+
+    // Connect a hidden WS client and emit a new event on BOTH observer and WS daemon connections:
+    // notify-send must fire exactly once (observer only, not per-WS).
+    const cookie = await authenticateWithBootstrap(server);
+    const { ws } = await openRawWs(server.port, {
+      Host: `127.0.0.1:${server.port}`,
+      Origin: `http://127.0.0.1:${server.port}`,
+      Cookie: cookie,
+    });
+    assert.ok(ws);
+    ws.sendJson({ jsonrpc: '2.0', method: 'bridge.visibility', params: { visible: false } });
+    ws.sendJson({ jsonrpc: '2.0', id: 1, method: 'health' });
+    await ws.nextJson();
+    assert.equal(daemon.connections.length, 2);
+    const wsConn = daemon.connections[1]!;
+
+    const secondPlanEvent: TildeEvent = {
+      ...planEvent,
+      plan: { ...planEvent.plan, planId: 'plan-bg-2', summary: 'Reload sshd' },
+    };
+    wsConn.emitEvent(secondPlanEvent);
+    assert.equal(spawnCalls.length, 2, 'WS connection itself must not trigger desktop notifier');
+    observerConn.emitEvent(secondPlanEvent);
+    assert.equal(spawnCalls.length, 3, 'observer connection must trigger desktop notifier once');
+
+    ws.close();
+  });
 });

@@ -315,4 +315,32 @@ describe('state store', () => {
     assert.equal(oauthDone.oauth?.status, 'completed');
     assert.equal(withOauth.oauth?.status, 'pending');
   });
+
+  it('clears stale streamingText, liveActivities, and runError on hydrate and applies run_error_set only for matching conversation', () => {
+    const store = createAppStore({
+      activeConversationId: 'conv-1',
+      streamingText: 'partial stale text',
+      liveActivities: [makeActivity({ id: 'stale-act' })],
+      runError: 'previous error',
+    });
+
+    store.dispatch({
+      type: 'hydrate',
+      snapshot: {
+        conversations: [makeSummary({ id: 'conv-1', status: 'idle' })],
+      },
+    });
+    assert.equal(store.getState().streamingText, '');
+    assert.deepEqual(store.getState().liveActivities, []);
+    assert.equal(store.getState().runError, undefined);
+
+    store.dispatch({ type: 'run_error_set', conversationId: 'conv-other', error: 'other error' });
+    assert.equal(store.getState().runError, undefined);
+
+    store.dispatch({ type: 'run_error_set', conversationId: 'conv-1', error: 'send failed' });
+    assert.equal(store.getState().runError, 'send failed');
+
+    store.dispatch({ type: 'run_error_set', conversationId: 'conv-1', error: undefined });
+    assert.equal(store.getState().runError, undefined);
+  });
 });

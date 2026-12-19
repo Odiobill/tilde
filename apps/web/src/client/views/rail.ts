@@ -44,7 +44,7 @@ function statusLabelForEntry(status: ConversationStatus): string | undefined {
     case 'awaiting_plan':
       return 'Plan Check';
     case 'awaiting_elevation':
-      return 'Awaiting sudo';
+      return 'Awaiting elevation';
     case 'error':
       return 'Error';
     case 'idle':

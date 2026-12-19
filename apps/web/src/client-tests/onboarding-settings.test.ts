@@ -799,4 +799,299 @@ describe('mountTildeWebApp', () => {
 
     app.destroy();
   });
+
+  it('reloads the active conversation and clears stale streaming state on reconnect hydrate', async () => {
+    const doc = createFakeDocument();
+    const root = doc.createElement('div');
+    root.setAttribute('id', 'app');
+    doc.body.appendChild(root);
+
+    const fakeWin = {
+      localStorage: {
+        getItem: () => null,
+        setItem: () => undefined,
+        removeItem: () => undefined,
+      },
+    } as unknown as Window;
+
+    const fakeTransport = createFakeTransport();
+    const origCall = fakeTransport.transport.call.bind(fakeTransport.transport);
+    let getCount = 0;
+
+    fakeTransport.transport.call = async (method, params) => {
+      if (method === 'conversations.list') {
+        return [
+          {
+            id: 'conv-1',
+            title: 'Reconnect check',
+            status: 'running',
+            createdAt: '2026-12-19T08:00:00.000Z',
+            updatedAt: '2026-12-19T08:00:00.000Z',
+          },
+        ] as never;
+      }
+      if (method === 'conversations.get') {
+        getCount += 1;
+        if (getCount === 1) {
+          return {
+            summary: {
+              id: 'conv-1',
+              title: 'Reconnect check',
+              status: 'running',
+              createdAt: '2026-12-19T08:00:00.000Z',
+              updatedAt: '2026-12-19T08:00:00.000Z',
+            },
+            messages: [
+              {
+                id: 'm-1',
+                conversationId: 'conv-1',
+                role: 'user',
+                content: 'Check status',
+                createdAt: '2026-12-19T08:00:00.000Z',
+              },
+            ],
+            pendingPlans: [],
+          } as never;
+        }
+        return {
+          summary: {
+            id: 'conv-1',
+            title: 'Reconnect check',
+            status: 'awaiting_plan',
+            createdAt: '2026-12-19T08:00:00.000Z',
+            updatedAt: '2026-12-19T08:02:00.000Z',
+          },
+          messages: [
+            {
+              id: 'm-1',
+              conversationId: 'conv-1',
+              role: 'user',
+              content: 'Check status',
+              createdAt: '2026-12-19T08:00:00.000Z',
+            },
+            {
+              id: 'm-2',
+              conversationId: 'conv-1',
+              role: 'assistant',
+              content: 'Finished after disconnect.',
+              createdAt: '2026-12-19T08:02:00.000Z',
+            },
+          ],
+          pendingPlans: [
+            {
+              planId: 'plan-after-reconnect',
+              conversationId: 'conv-1',
+              summary: 'Apply pending fix',
+              requiresRoot: false,
+              steps: [{ kind: 'shell', command: 'echo ok' }],
+              status: 'pending',
+              createdAt: '2026-12-19T08:02:00.000Z',
+              updatedAt: '2026-12-19T08:02:00.000Z',
+            },
+          ],
+        } as never;
+      }
+      return origCall(method, params);
+    };
+
+    const app = mountTildeWebApp({
+      doc: doc.asDocument(),
+      win: fakeWin,
+      transport: fakeTransport.transport,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    // Simulate pre-disconnect streaming output and activity.
+    fakeTransport.emitEvent({
+      type: 'text_delta',
+      conversationId: 'conv-1',
+      delta: 'STALE_PRE_DISCONNECT',
+      timestamp: '2026-12-19T08:00:01.000Z',
+    });
+    fakeTransport.emitEvent({
+      type: 'activity_started',
+      conversationId: 'conv-1',
+      activity: {
+        id: 'stale-act-1',
+        conversationId: 'conv-1',
+        kind: 'shell',
+        name: 'shell',
+        title: 'Stale running command',
+        status: 'running',
+        startedAt: '2026-12-19T08:00:01.000Z',
+      },
+      timestamp: '2026-12-19T08:00:01.000Z',
+    });
+    assert.match(root.textContent, /STALE_PRE_DISCONNECT/);
+    assert.match(root.textContent, /Stale running command/);
+
+    // Simulate drop + reconnect.
+    fakeTransport.emitStatus('disconnected');
+    fakeTransport.emitStatus('connected');
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    assert.equal(getCount, 2);
+    assert.doesNotMatch(root.textContent, /STALE_PRE_DISCONNECT/);
+    assert.doesNotMatch(root.textContent, /Stale running command/);
+    assert.match(root.textContent, /Finished after disconnect\./);
+    assert.match(root.textContent, /Apply pending fix/);
+
+    app.destroy();
+  });
+
+  it('surfaces rejected conversations.send and conversations.create RPC errors inline in the workspace', async () => {
+    const doc = createFakeDocument();
+    const root = doc.createElement('div');
+    root.setAttribute('id', 'app');
+    doc.body.appendChild(root);
+
+    const fakeWin = {
+      localStorage: {
+        getItem: () => null,
+        setItem: () => undefined,
+        removeItem: () => undefined,
+      },
+    } as unknown as Window;
+
+    const fakeTransport = createFakeTransport();
+    const origCall = fakeTransport.transport.call.bind(fakeTransport.transport);
+    let failCreate = true;
+    let failSend = true;
+
+    fakeTransport.transport.call = async (method, params) => {
+      if (method === 'conversations.create') {
+        if (failCreate) {
+          throw new Error('daemon create failed');
+        }
+        return {
+          id: 'conv-new',
+          title: 'New chat',
+          status: 'idle',
+          createdAt: '2026-12-19T08:00:00.000Z',
+          updatedAt: '2026-12-19T08:00:00.000Z',
+        } as never;
+      }
+      if (method === 'conversations.send') {
+        if (failSend) {
+          throw new Error('provider quota exceeded');
+        }
+        return { ok: true } as never;
+      }
+      return origCall(method, params);
+    };
+
+    const app = mountTildeWebApp({
+      doc: doc.asDocument(),
+      win: fakeWin,
+      transport: fakeTransport.transport,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    const sendForm = () => root.querySelector('.composer')!;
+    const setDraftAndSubmit = (text: string) => {
+      const textarea = root.querySelector('.composer-input')!;
+      textarea.value = text;
+      textarea.dispatchEvent(new FakeEvent('input', { bubbles: true }));
+      sendForm().dispatchEvent(new FakeEvent('submit', { bubbles: true, cancelable: true }));
+    };
+
+    setDraftAndSubmit('hello first');
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.match(root.querySelector('.run-error')?.textContent ?? '', /daemon create failed/);
+
+    failCreate = false;
+    setDraftAndSubmit('hello second');
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.match(root.textContent, /hello second/);
+    assert.match(root.querySelector('.run-error')?.textContent ?? '', /provider quota exceeded/);
+
+    failSend = false;
+    setDraftAndSubmit('hello retry');
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.equal(root.querySelector('.run-error'), null);
+
+    app.destroy();
+  });
+
+  it('keeps onboarding on Step 1 with an inline prompt when Continue with detected Pi auth has no default model', async () => {
+    const doc = createFakeDocument();
+    const root = doc.createElement('div');
+    root.setAttribute('id', 'app');
+    doc.body.appendChild(root);
+
+    const fakeWin = {
+      localStorage: {
+        getItem: () => null,
+        setItem: () => undefined,
+        removeItem: () => undefined,
+      },
+    } as unknown as Window;
+
+    const fakeTransport = createFakeTransport();
+    const origCall = fakeTransport.transport.call.bind(fakeTransport.transport);
+    const configUpdates: unknown[] = [];
+
+    fakeTransport.transport.call = async (method, params) => {
+      if (method === 'config.get') {
+        return {} as never;
+      }
+      if (method === 'auth.detectPi') {
+        return {
+          found: true,
+          path: '/home/dev/.pi/agent/auth.json',
+          providers: ['custom-pi'],
+        } as never;
+      }
+      if (method === 'auth.listProviders') {
+        return [
+          {
+            providerId: 'openai-codex',
+            name: 'OpenAI Codex',
+            kind: 'builtin',
+            configured: false,
+            supportsOAuth: true,
+            models: ['gpt-5-codex'],
+            defaultModel: 'gpt-5-codex',
+          },
+          {
+            providerId: 'custom-pi',
+            name: 'Custom Pi Provider',
+            kind: 'builtin',
+            configured: true,
+            supportsOAuth: false,
+            models: [],
+          },
+        ] as never;
+      }
+      if (method === 'config.update') {
+        configUpdates.push(params);
+        return params as never;
+      }
+      return origCall(method, params);
+    };
+
+    const app = mountTildeWebApp({
+      doc: doc.asDocument(),
+      win: fakeWin,
+      transport: fakeTransport.transport,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    const piBtn = root.querySelector('button[data-action="pi-continue"]');
+    assert.ok(piBtn);
+    click(piBtn);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    assert.equal(configUpdates.length, 0);
+    assert.ok(root.querySelector('button[data-action="onboarding-continue"]'), 'must stay on Step 1');
+    const alert = root.querySelector('[role="alert"]');
+    assert.ok(alert);
+    assert.match(alert.textContent, /default model/i);
+    assert.match(alert.textContent, /Custom Pi Provider/);
+    const providerSelect = root.querySelector('select[aria-label="API key provider"]');
+    assert.ok(providerSelect);
+    assert.equal(providerSelect.value, 'custom-pi');
+
+    app.destroy();
+  });
 });
