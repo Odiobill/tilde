@@ -5,6 +5,7 @@
     { "path": "./packages/linux" },
     { "path": "./packages/core" },
     { "path": "./apps/daemon" },
-    { "path": "./apps/cli" }
+    { "path": "./apps/cli" },
+    { "path": "./apps/web" }
   ]
 }

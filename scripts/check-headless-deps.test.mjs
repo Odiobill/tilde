@@ -21,6 +21,7 @@ async function createFixtureRoot(t, options = {}) {
     fs.mkdir(path.join(root, 'packages', 'core'), { recursive: true }),
     fs.mkdir(path.join(root, 'apps', 'daemon'), { recursive: true }),
     fs.mkdir(path.join(root, 'apps', 'cli'), { recursive: true }),
+    fs.mkdir(path.join(root, 'apps', 'web'), { recursive: true }),
   ]);
 
   const lock = {
@@ -157,6 +158,18 @@ test('flags Cargo.toml and CMakeLists.txt in headless packages and apps', async 
   const lines = violationLines(result);
   assert.equal(lines.length, 1, result.stderr);
   assert.match(lines[0], /apps\/cli\/Cargo\.toml/);
+});
+
+test('flags Cargo.toml and .node binaries in apps/web', async (t) => {
+  const root = await createFixtureRoot(t, {
+    files: ['apps/web/Cargo.toml', 'apps/web/foo.node'],
+  });
+  const result = runGate(['--root', root]);
+  assert.equal(result.status, 1);
+  const lines = violationLines(result);
+  assert.equal(lines.length, 2, result.stderr);
+  assert.ok(lines.some((line) => /apps\/web\/foo\.node/.test(line)), result.stderr);
+  assert.ok(lines.some((line) => /apps\/web\/Cargo\.toml/.test(line)), result.stderr);
 });
 
 test('reports one violation line per issue across all rules', async (t) => {

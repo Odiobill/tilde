@@ -17,8 +17,8 @@ const FORBIDDEN_PACKAGES = new Set([
   'cmake-js',
   '@napi-rs/cli',
 ]);
-const BINDING_SCAN_DIRS = ['node_modules', 'packages', 'apps/daemon', 'apps/cli'];
-const BUILD_FILE_SCAN_DIRS = ['packages', 'apps/daemon', 'apps/cli'];
+const BINDING_SCAN_DIRS = ['node_modules', 'packages', 'apps/daemon', 'apps/cli', 'apps/web'];
+const BUILD_FILE_SCAN_DIRS = ['packages', 'apps/daemon', 'apps/cli', 'apps/web'];
 const FORBIDDEN_BUILD_FILES = new Set(['Cargo.toml', 'CMakeLists.txt']);
 
 function parseArgs(argv) {

@@ -1,0 +1,23 @@
+{
+  "name": "@tilde/web",
+  "version": "0.2.0-alpha.1",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./dist/server/index.js",
+    "./package.json": "./package.json"
+  },
+  "main": "./dist/server/index.js",
+  "types": "./dist/server/index.d.ts",
+  "files": [
+    "dist",
+    "public"
+  ],
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b --emitDeclarationOnly"
+  },
+  "dependencies": {
+    "@tilde/protocol": "*"
+  }
+}
