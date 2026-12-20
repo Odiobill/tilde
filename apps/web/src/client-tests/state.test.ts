@@ -360,3 +360,23 @@ it('checks both access and model availability before skipping setup', () => {
     assert.equal(store.getState().onboardingOpen, open);
   }
 });
+
+it('keeps a model override across refresh until confirmed or the conversation changes', () => {
+  const store = createAppStore();
+  const load = (summary: ConversationSummary) =>
+    store.dispatch({ type: 'conversation_loaded', summary, messages: [], pendingPlans: [] });
+  const cloud = makeSummary({ providerId: 'remote', modelId: 'cloud' });
+  const local = { providerId: 'local', modelId: 'private' };
+  load(cloud);
+  store.dispatch({ type: 'model_selected', ...local });
+  load(cloud);
+  assert.equal(store.getState().selectedProviderId, 'local');
+  assert.equal(store.getState().selectedModelId, 'private');
+  assert.equal(store.getState().modelOverride, true);
+  load({ ...cloud, ...local });
+  assert.equal(store.getState().modelOverride, false);
+  store.dispatch({ type: 'model_selected', ...local });
+  load({ ...cloud, id: 'other' });
+  assert.equal(store.getState().modelOverride, false);
+  assert.equal(store.getState().selectedProviderId, 'remote');
+});

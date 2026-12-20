@@ -760,3 +760,49 @@ it('offers installation only on stable secure origins outside standalone mode', 
     }
   }
 });
+
+it('sends a preserved draft to the explicitly selected local model after wake', async t => {
+  const { mountTildeWebApp } = await import('../client/main.js');
+  const doc = createFakeDocument();
+  const root = doc.createElement('div');
+  root.id = 'app';
+  doc.body.appendChild(root);
+  const summary = { id: 'chat', title: 'Example', status: 'idle', providerId: 'cloud', modelId: 'remote' };
+  const sent: unknown[] = [];
+  const app = mountTildeWebApp({ doc: doc.asDocument(), transport: {
+    async session() { return { mode: 'proxy', phase: 'ready', stableUrl: true }; },
+    async sessionAction() {}, async devices() { throw Error(); },
+    onEvent: () => () => {}, onStatus(listener) {
+      this.connect = async () => listener('connected');
+      return () => {};
+    },
+    async connect() {}, close() {}, setVisible() {},
+    async call(method, params) {
+      if (method === 'conversations.list') return [summary] as never;
+      if (method === 'conversations.get') return { summary, messages: [], pendingPlans: [] } as never;
+      if (method === 'config.get') return { defaultProvider: 'cloud', defaultModel: 'remote' } as never;
+      if (method === 'auth.listProviders') return [
+        { providerId: 'cloud', name: 'Cloud', configured: true, models: ['remote'] },
+        { providerId: 'local', name: 'Local', configured: true, models: ['private'] },
+      ] as never;
+      if (method === 'conversations.send') sent.push(params);
+      return [] as never;
+    },
+  } });
+  t.after(() => app.destroy());
+  await new Promise(resolve => setImmediate(resolve));
+  const select = root.querySelector('.composer-model-select')!;
+  select.value = '["local","private"]';
+  select.dispatchEvent(new FakeEvent('change'));
+  const input = root.querySelector('.composer-input')!;
+  input.value = 'private draft';
+  input.dispatchEvent(new FakeEvent('input'));
+  for (const hidden of [true, false]) {
+    Object.assign(doc, { hidden });
+    doc.dispatchEvent(new FakeEvent('visibilitychange'));
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.equal(root.querySelector('.composer-input')!.value, 'private draft');
+  root.querySelector('.composer')!.dispatchEvent(new FakeEvent('submit', { cancelable: true }));
+  assert.deepEqual(sent, [{ conversationId: 'chat', content: 'private draft', providerId: 'local', modelId: 'private' }]);
+});

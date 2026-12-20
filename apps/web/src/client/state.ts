@@ -601,6 +601,8 @@ export function reduceState(state: WebAppState, action: WebAction): WebAppState 
     }
 
     case 'conversation_loaded': {
+      const keepOverride = state.modelOverride && action.summary.id === state.activeConversationId &&
+        (action.summary.providerId !== state.selectedProviderId || action.summary.modelId !== state.selectedModelId);
       const conversations = upsertConversation(state.conversations, action.summary);
       const tasks = upsertTaskStatus(
         state.tasks,
@@ -615,9 +617,9 @@ export function reduceState(state: WebAppState, action: WebAction): WebAppState 
         conversations,
         tasks,
         activeConversationId: action.summary.id,
-        selectedProviderId: action.summary.providerId ?? state.config?.defaultProvider,
-        selectedModelId: action.summary.modelId ?? state.config?.defaultModel,
-        modelOverride: false,
+        selectedProviderId: keepOverride ? state.selectedProviderId : action.summary.providerId ?? state.config?.defaultProvider,
+        selectedModelId: keepOverride ? state.selectedModelId : action.summary.modelId ?? state.config?.defaultModel,
+        modelOverride: !!keepOverride,
         messages: [...action.messages],
         pendingPlans: [...action.pendingPlans],
         streamingText: '',
