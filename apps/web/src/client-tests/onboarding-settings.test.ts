@@ -1359,3 +1359,35 @@ it('only probes loopback custom endpoints and leaves remote ones unverified', as
   ]);
   assert.match(root.textContent, /Local endpoint reachable/);
 });
+
+it('requires an explicit available replacement for a removed saved model', async t => {
+  const doc = createFakeDocument();
+  const root = doc.createElement('div');
+  root.setAttribute('id', 'app');
+  doc.body.appendChild(root);
+  const fake = createFakeTransport();
+  const call = fake.transport.call;
+  let saved: unknown;
+  fake.transport.call = async (method, params) => {
+    if (method === 'config.get') return { defaultProvider: 'anthropic', defaultModel: 'retired' } as never;
+    if (method === 'auth.listProviders') return [{ ...makeProviders()[1], configured: true,
+      defaultModel: 'retired', models: ['new-a', 'new-b'] }] as never;
+    if (method === 'config.update') { saved = params; return params as never; }
+    return call(method, params);
+  };
+  const app = mountTildeWebApp({ doc: doc.asDocument(), transport: fake.transport });
+  t.after(() => app.destroy());
+  await nextTurn();
+  const picker = root.querySelector('[data-field="default-model"]')!;
+  const proceed = root.querySelector('[data-action="onboarding-continue"]')!;
+  assert.match(picker.textContent, /retired.*unavailable/i);
+  assert.equal(picker.value, 'retired');
+  assert.equal(proceed.disabled, true);
+  click(proceed);
+  assert.equal(saved, undefined);
+  picker.value = 'new-b';
+  picker.dispatchEvent(new FakeEvent('change', { bubbles: true }));
+  assert.equal(proceed.disabled, false);
+  click(proceed);
+  assert.deepEqual(saved, { defaultProvider: 'anthropic', defaultModel: 'new-b' });
+});

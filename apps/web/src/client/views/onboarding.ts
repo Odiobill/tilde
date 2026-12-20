@@ -179,7 +179,7 @@ function renderStep1(
     preferredProviderId === undefined || selectedProviderId === preferredProviderId
       ? (callbacks.selectedModelId ?? state.selectedModelId ?? state.config?.defaultModel)
       : undefined;
-  let activeModelId = resolveEffectiveModelId(
+  const activeModelId = mode === 'model' && preferredModelId ? preferredModelId : resolveEffectiveModelId(
     providers,
     selectedProviderId,
     preferredModelId,
@@ -625,6 +625,10 @@ function renderStep1(
             attrs: { 'aria-label': 'Default model' },
             dataset: { field: 'default-model' },
           },
+          !availableModels.includes(activeModelId) ? el(doc, 'option', {
+            attrs: { value: activeModelId, selected: true, disabled: true },
+            text: `${activeModelId} (unavailable) — choose another model`,
+          }) : null,
           ...availableModels.map((modelId) =>
             el(doc, 'option', {
               attrs: {
@@ -645,19 +649,29 @@ function renderStep1(
           dataset: { field: 'default-model' },
         });
 
-  if (availableModels.length > 0) {
-    syncSelectValue(modelControl as HTMLSelectElement, activeModelId);
-    modelControl.addEventListener('change', () => {
-      activeModelId = modelControl.value;
-      callbacks.onSelectModel(modelControl.value);
-    });
-  } else {
-    modelControl.value = activeModelId;
-    modelControl.addEventListener('input', () => {
-      activeModelId = modelControl.value;
-      callbacks.onSelectModel(modelControl.value);
-    });
-  }
+  if (availableModels.length > 0) syncSelectValue(modelControl as HTMLSelectElement, activeModelId);
+  else modelControl.value = activeModelId;
+
+  const canContinue = () => !callbacks.saving && !!modelControl.value.trim() &&
+    (!availableModels.length || availableModels.includes(modelControl.value));
+  const proceed = el(doc, 'button', {
+    className: 'btn btn-accent',
+    attrs: { type: 'button' },
+    dataset: { action: 'onboarding-continue' },
+    text: callbacks.saving ? 'Saving…' : 'Continue',
+    on: {
+      click: () => {
+        if (activeProviderId && canContinue()) {
+          callbacks.onContinueToStep2(activeProviderId, modelControl.value.trim());
+        }
+      },
+    },
+  });
+  proceed.disabled = !canContinue();
+  modelControl.addEventListener(availableModels.length ? 'change' : 'input', () => {
+    proceed.disabled = !canContinue();
+    callbacks.onSelectModel(modelControl.value);
+  });
 
   children.push(
     el(
@@ -676,23 +690,7 @@ function renderStep1(
       doc,
       'div',
       { className: 'onboarding-actions' },
-      el(doc, 'button', {
-        className: 'btn btn-accent',
-        attrs: {
-          type: 'button',
-          disabled: callbacks.saving ? true : undefined,
-        },
-        dataset: { action: 'onboarding-continue' },
-        text: callbacks.saving ? 'Saving…' : 'Continue',
-        on: {
-          click: () => {
-            const chosenModel = modelControl.value.trim() || activeModelId;
-            if (activeProviderId && chosenModel) {
-              callbacks.onContinueToStep2(activeProviderId, chosenModel);
-            }
-          },
-        },
-      }),
+      proceed,
     ),
   );
 

@@ -609,7 +609,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
       if (provider?.configured && (!model || (provider.models?.length && !provider.models.includes(model)))) {
         onboardingAuthMode = 'model';
         onboardingProviderId = provider.providerId;
-        onboardingModelId = provider.defaultModel ?? provider.models?.[0];
+        onboardingModelId = model || provider.defaultModel || provider.models?.[0];
       }
     }
     const conversations = convsRes.status === 'fulfilled' ? convsRes.value : undefined;
