@@ -1502,6 +1502,7 @@ a {
 }
 
 .inline-alert {
+  overflow-wrap: anywhere;
   margin: 0;
   padding: 8px 10px;
   border-radius: var(--radius-sm);

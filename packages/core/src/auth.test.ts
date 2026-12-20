@@ -317,6 +317,53 @@ describe('AuthManager', () => {
     }
   });
 
+  it('checks private credential storage before starting OAuth, including custom paths', async () => {
+    const { paths, root } = await makeTestPaths();
+    const config = createConfigStore(paths);
+    let starts = 0;
+    const provider = createProvider({
+      id: 'check-storage',
+      name: 'Test',
+      baseUrl: 'https://example.test',
+      auth: { oauth: {
+        name: 'Test',
+        async login() { starts++; throw new Error('Reached provider'); },
+        refresh: async credential => credential,
+        toAuth: async credential => ({ apiKey: credential.access }),
+      } },
+      models: [],
+      api: openAICompletionsApi(),
+    });
+    const auth = new AuthManager({ paths, config, env: {}, providersFactory: () => [provider] });
+    const start = () => auth.startOAuthLogin(provider.id);
+    const dir = path.dirname(paths.defaultPiAuthPath);
+    await fs.mkdir(dir, { recursive: true });
+    await fs.chmod(dir, 0o775);
+    await assert.rejects(start, { code: 'UNSAFE_PRIVATE_DIR', message: /^UNSAFE_PRIVATE_DIR: Existing directory.*0775.*chmod 700 .*\.pi\/agent.*try again/i });
+    assert.equal(starts, 0);
+    assert.equal((await fs.stat(dir)).mode & 0o777, 0o775);
+    assert.deepEqual(await fs.readdir(dir), []);
+
+    const custom = path.join(root, 'shared');
+    await fs.mkdir(custom);
+    await fs.chmod(custom, 0o755);
+    await config.update({ authFile: path.join(custom, 'store.json') });
+    await assert.rejects(start, { code: 'UNSAFE_PRIVATE_DIR', message: /shared.*0700/i });
+    const link = path.join(root, 'link');
+    await fs.symlink(custom, link);
+    await config.update({ authFile: path.join(link, 'store.json') });
+    await assert.rejects(start, (err: Error) => {
+      assert.match(err.message, /symlink/i);
+      assert.doesNotMatch(err.message, /chmod/i);
+      return true;
+    });
+    assert.equal(starts, 0);
+    await fs.chmod(dir, 0o700);
+    await config.update({ authFile: paths.defaultPiAuthPath });
+    await assert.rejects(start, /Reached provider/);
+    assert.equal(starts, 1);
+  });
+
   it('startOAuthLogin handles auth_url and device_code flows and persists oauth credential', async () => {
     const { paths } = await makeTestPaths();
     const config = createConfigStore(paths);

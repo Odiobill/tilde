@@ -166,6 +166,16 @@ function formatCpuSummary(profile: MachineProfile): string {
   return profile.cpuCores ? `${profile.cpuModel} (${profile.cpuCores} cores)` : profile.cpuModel;
 }
 
+// Reject incomplete pastes before they consume the pending login. The provider
+// still checks the state and exchanges the code on the server.
+function isOpenAICallback(value: string): boolean {
+  const safe = isSafeHttpUrl(value);
+  if (!safe) return false;
+  const url = new URL(safe);
+  return url.origin === 'http://127.0.0.1:1455' && url.pathname === '/auth/callback' &&
+    ['code', 'state', 'client_id'].every(key => url.searchParams.get(key));
+}
+
 function renderStep1(
   doc: Document,
   state: WebAppState,
@@ -323,15 +333,24 @@ function renderStep1(
 
     if (oauth) {
       const safeUrl = oauth.authUrl ? isSafeHttpUrl(oauth.authUrl) : undefined;
+      const needsCallbackUrl = oauth.providerId === 'openai' && !oauth.deviceCode &&
+        oauth.acceptsManualCode && oauth.status === 'pending';
+      const urlError = needsCallbackUrl
+        ? el(doc, 'p', { className: 'section-hint', attrs: { role: 'alert', hidden: true } })
+        : null;
       const codeInput =
         oauth.acceptsManualCode && oauth.status === 'pending'
           ? el(doc, 'input', {
               className: 'input',
               attrs: {
                 type: 'text',
-                placeholder: 'Paste authorization code',
-                'aria-label': 'Authorization code',
+                placeholder: needsCallbackUrl ? 'Paste URL here' : 'Paste authorization code',
+                'aria-label': needsCallbackUrl ? 'Callback URL' : 'Authorization code',
                 autocomplete: 'off',
+                autocapitalize: 'none',
+                autocorrect: 'off',
+                spellcheck: 'false',
+                inputmode: needsCallbackUrl ? 'url' : undefined,
               },
               dataset: { field: 'oauth-code' },
             })
@@ -345,8 +364,13 @@ function renderStep1(
             className: `oauth-card oauth-card--${oauth.status}`,
             dataset: { status: oauth.status },
           },
-          el(doc, 'p', { className: 'oauth-instructions', text: oauth.instructions }),
-          oauth.status === 'pending' && !oauth.deviceCode
+          el(doc, 'p', {
+            className: 'oauth-instructions',
+            text: needsCallbackUrl
+              ? 'Keep Tilde open while you sign in. If 127.0.0.1:1455 fails to load, copy the full URL from the address bar, including everything after the question mark. Return here and paste it below. Keep this URL private.'
+              : oauth.instructions,
+          }),
+          !needsCallbackUrl && oauth.status === 'pending' && !oauth.deviceCode
             ? el(doc, 'p', { className: 'section-hint', text: 'If sign-in redirects to localhost, use the manual code option if offered, or run tilde setup on the server.' })
             : null,
           safeUrl
@@ -393,18 +417,26 @@ function renderStep1(
                 doc,
                 'div',
                 { className: 'onboarding-row' },
-                codeInput,
+                needsCallbackUrl
+                  ? el(doc, 'label', { className: 'field onboarding-field-grow' },
+                      el(doc, 'span', { className: 'field-label', text: 'Callback URL' }), codeInput)
+                  : codeInput,
                 el(doc, 'button', {
                   className: 'btn btn-accent',
                   attrs: { type: 'button' },
                   dataset: { action: 'oauth-submit-code' },
-                  text: 'Submit code',
+                  text: needsCallbackUrl ? 'Submit URL' : 'Submit code',
                   on: {
                     click: () => {
                       const code = codeInput.value.trim();
-                      if (!code) {
+                      if (urlError && !isOpenAICallback(code)) {
+                        urlError.textContent = 'Copy the full callback URL, including everything after the question mark.';
+                        urlError.hidden = false;
+                        codeInput.value = '';
                         return;
                       }
+                      if (urlError) urlError.hidden = true;
+                      if (!code) return;
                       codeInput.value = '';
                       callbacks.onSubmitOAuthCode(oauth.sessionId, code);
                     },
@@ -412,6 +444,7 @@ function renderStep1(
                 }),
               )
             : null,
+          urlError,
           oauth.status === 'pending'
             ? el(doc, 'button', {
                 className: 'btn btn-ghost',

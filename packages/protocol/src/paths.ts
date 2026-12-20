@@ -22,7 +22,7 @@ export interface RuntimePaths {
 export class UnsafePrivateDirError extends Error {
   readonly code = 'UNSAFE_PRIVATE_DIR';
 
-  constructor(message: string) {
+  constructor(message: string, readonly reason?: 'permissions') {
     super(`UNSAFE_PRIVATE_DIR: ${message}`);
     this.name = 'UnsafePrivateDirError';
   }
@@ -138,6 +138,7 @@ export async function ensurePrivateDir(
   if (!createdByUs && (stats.mode & 0o077) !== 0) {
     throw new UnsafePrivateDirError(
       `Existing directory has unsafe permissions (${(stats.mode & 0o777).toString(8).padStart(4, '0')}): ${resolvedPath}`,
+      'permissions',
     );
   }
 

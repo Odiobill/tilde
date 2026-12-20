@@ -107,6 +107,8 @@ tilde doctor</code></pre>
         <p>Check <code>~/.local/bin/tilde --version</code>. If that works, update your <a href="#install">shell PATH</a>. A custom <code>--prefix</code> places launchers in that directory’s <code>bin</code> subdirectory.</p>
         <h3>No model available</h3>
         <p>Run <code>tilde setup</code> again. For a local endpoint, check that a model is loaded and the server is listening on the <a href="#models">expected loopback port</a> on the same host as the daemon.</p>
+        <h3>Provider sign-in stops before the browser opens</h3>
+        <p>Tilde checks the credential directory before starting OAuth. If it reports unsafe permissions on <code>~/.pi/agent</code>, check the directory on the Tilde host as the user running Tilde. If you own it and it is for your private Pi credentials, run <code>chmod 700 ~/.pi/agent</code> and retry. For a custom <code>authFile</code>, choose a private directory you own with mode <code>0700</code>. Leave shared directories unchanged.</p>
         <h3>Authorization failed</h3>
         <p>Check for an interactive terminal, <code>sudo</code> and <code>setsid</code> over SSH, or a working desktop polkit agent and <code>pkexec</code>. A restricted process may forbid elevation. Inspect the plan status and logs before retrying in a session where you have permission.</p>
         <h3>Need more detail?</h3>
@@ -157,6 +159,9 @@ server {
         <h3>Claim ownership and sign in</h3>
         <p>Enter the one-time terminal code within 15 minutes. Run <code>tilde web setup-code</code> interactively to replace a lost initial code. Choose a separate web password and use it to sign in on other devices. Sessions last up to 12 hours. Only HTTPS offers 30-day remembered devices. Revoke a lost device in Settings. For recovery, run <code>tilde web reset-password</code> in a private terminal. This immediately invalidates the password and sessions. Use the new code in your browser.</p>
         <p>Choose a model in Settings. Loopback refers to the Linux host. Use a provider device code when available. If switching apps interrupts sign-in, check provider status before starting over. For host-local callbacks use <code>tilde setup</code> on the host. Phone-only authorization depends on the provider. Use the host’s system prompt or an attached terminal for elevation.</p>
+        <h3>Sign in with ChatGPT from another device</h3>
+        <p>Choose OpenAI and keep Tilde open during sign-in. If the browser cannot load <code>127.0.0.1:1455</code>, it is trying to reach the device in your hand. Copy the full callback URL from the address bar, including everything after the question mark. Return to the same Tilde sign-in, paste it into <strong>Callback URL</strong> and tap <strong>Submit URL</strong>. Treat that URL like a password. If the session was interrupted, start a new sign-in and use the new URL.</p>
+        <h3>Install on your phone</h3>
         <p>On HTTPS, use your browser’s install or home-screen action if offered. Direct LAN HTTP has no install prompt. Offline commands are never queued. Reconnect and check the conversation before retrying.</p>
         <h3>Keep the gateway running</h3>
         <p>With the installed systemd user unit, stop the manual gateway using <code>tilde web stop</code>, then run <code>tilde web enable</code>. This starts the saved configuration and enables automatic startup. A new local service defaults to port 8787. For startup before login, ask the administrator to enable lingering for your account and ensure your home and network are available at boot.</p>

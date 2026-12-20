@@ -223,6 +223,40 @@ function createFakeTransport() {
 }
 
 describe('renderOnboarding', () => {
+  it('explains the OpenAI loopback page and submits the full private callback from the same flow', () => {
+    const doc = createFakeDocument();
+    const sent: string[] = [];
+    const panel = renderOnboarding(doc.asDocument(), makeState({
+      onboardingOpen: true,
+      providers: [{ ...makeProviders()[0]!, providerId: 'openai', name: 'OpenAI' }],
+    }), makeOnboardingCallbacks({
+      selectedProviderId: 'openai',
+      oauth: {
+        sessionId: 'login', providerId: 'openai', status: 'pending', acceptsManualCode: true,
+        authUrl: 'https://auth.example.test/', instructions: 'Complete sign-in.',
+      },
+      onSubmitOAuthCode: (id, value) => { assert.equal(id, 'login'); sent.push(value); },
+    })) as unknown as FakeElement;
+    assert.match(panel.textContent, /127\.0\.0\.1:1455/);
+    assert.match(panel.textContent, /address bar/i);
+    assert.match(panel.textContent, /private|never share/i);
+    const input = panel.querySelector('[data-field="oauth-code"]')!;
+    assert.equal(input.getAttribute('aria-label'), 'Callback URL');
+    assert.match(panel.textContent, /Callback URL/);
+    assert.equal(input.getAttribute('autocomplete'), 'off');
+    const submit = findButtonByText(panel, /Submit URL/)!;
+    input.value = 'incomplete-code';
+    click(submit);
+    assert.deepEqual(sent, []);
+    assert.match(panel.querySelector('[role="alert"]')!.textContent, /full.*URL/i);
+    const url = 'http://127.0.0.1:1455/auth/callback?code=example&state=test&client_id=client';
+    input.value = url;
+    click(submit);
+    assert.deepEqual(sent, [url]);
+    assert.equal(input.value, '');
+    assert.doesNotMatch(panel.textContent, /incomplete-code|code=example/);
+  });
+
   it('Onboarding Step 1 renders detected Pi auth continue action, OAuth start/manual-code/cancel controls, API key submit, and local probe flow', () => {
     const doc = createFakeDocument();
     const events: string[] = [];

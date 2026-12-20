@@ -333,7 +333,10 @@ async function runOAuthAttempt(
       writeLine(io, `  ${io.style.bold(`Code: ${start.deviceCode}`)}`);
       writeLine(io, '');
     }
-    if (start.instructions) {
+    const needsCallbackUrl = providerId === 'openai' && !!start.authUrl && !start.deviceCode;
+    if (needsCallbackUrl) {
+      writeLine(io, 'If 127.0.0.1:1455 fails to load, copy the full URL from the address bar, including everything after the question mark. Keep it private.');
+    } else if (start.instructions) {
       writeLine(io, start.instructions);
     }
 
@@ -354,9 +357,11 @@ async function runOAuthAttempt(
     );
 
     if (wantsManualCode) {
-      manualCodePromise = input(
+      manualCodePromise = secret(
         io,
-        'Paste the code or final redirect URL here (or finish in the browser)',
+        needsCallbackUrl
+          ? 'Paste the full callback URL here (input hidden) or finish in the browser'
+          : 'Paste the code or final redirect URL here (or finish in the browser)',
         { signal: inputAbort.signal },
       ).then(
         async (rawCode) => {

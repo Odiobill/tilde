@@ -19,6 +19,7 @@ import {
 import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy';
 import { openAIResponsesApi } from '@earendil-works/pi-ai/api/openai-responses.lazy';
 import { builtinProviders } from '@earendil-works/pi-ai/providers/all';
+import { ensurePrivateDir, UnsafePrivateDirError } from '@tilde/protocol';
 import type {
   CustomProviderConfig,
   PiAuthStatus,
@@ -529,6 +530,21 @@ export class AuthManager {
     const provider = models.getProvider(providerId);
     if (!provider?.auth.oauth) {
       throw new Error(`Provider "${providerId}" does not support OAuth login`);
+    }
+
+    // Check before the provider opens a listener or sends the user to a browser.
+    // The atomic writer independently checks again when credentials arrive.
+    const authPath = await this.resolveAuthPath();
+    const directory = path.dirname(authPath);
+    try {
+      await ensurePrivateDir(directory);
+    } catch (error) {
+      if (!(error instanceof UnsafePrivateDirError) || error.reason !== 'permissions') throw error;
+      const hint = authPath === this.paths.defaultPiAuthPath
+        ? 'If this is your private Pi directory, run chmod 700 ~/.pi/agent on the Tilde host, then try again.'
+        : 'Choose a private directory you own with mode 0700 for authFile, then try again.';
+      error.message += `. ${hint}`;
+      throw error;
     }
 
     const sessionId = crypto.randomUUID();

@@ -225,7 +225,7 @@ describe('tilde setup', () => {
 
       const fake = new FakeDaemonClient();
       const config: TildeConfig = {};
-      const redirectUrl = 'http://localhost:1455/cb?code=abc';
+      const redirectUrl = 'http://127.0.0.1:1455/auth/callback?code=abc&state=test&client_id=client';
 
       fake.respond('auth.detectPi', () => ({
         found: false,
@@ -287,7 +287,9 @@ describe('tilde setup', () => {
       await assert.rejects(fs.access(markerFile));
       const out = getOutput();
       assert.ok(out.includes('https://auth.example/x'));
-      assert.ok(out.includes('Paste the code or final redirect URL here (or finish in the browser)'));
+      assert.match(out, /127\.0\.0\.1:1455/);
+      assert.match(out, /Paste the full callback URL/i);
+      assert.doesNotMatch(out, /Paste the code or/);
       assert.ok(!out.includes(redirectUrl));
     } finally {
       await fs.rm(root, { recursive: true, force: true });
