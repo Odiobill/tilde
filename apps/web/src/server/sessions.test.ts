@@ -1,0 +1,62 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { resolveRuntimePaths } from '@tilde/protocol';
+import { openAccessStore } from './access-store.js';
+import { resolveWebPolicy } from './access-policy.js';
+import { createSessions, setupCookie, readSetupCookie, clearSetupCookie } from './sessions.js';
+
+for (const mode of ['proxy', 'direct'] as const) test(`${mode} sessions expire, revoke and obey policy`, async t => {
+  const HOME = mkdtempSync('/tmp/tilde-sessions-');
+  const paths = resolveRuntimePaths({ HOME });
+  let now = 100;
+  const clock = () => now;
+  const store = await openAccessStore(paths, clock);
+  const policy = resolveWebPolicy(mode === 'proxy' ? { port: 8787, publicUrl: 'https://example.test' } : { port:8787, bind: '192.0.2.1', allowInsecureHttp: true });
+  store.setPolicy(policy);
+  const rev = await store.createOwner(store.exchangeCode(store.issueCode('claim')), 'Synthetic-password!');
+  const sessions = createSessions(store, policy, clock);
+  t.after(() => { sessions.close(); store.close(); rmSync(HOME, { recursive: true }); });
+  const a = sessions.issue(rev, false, 'Laptop\n');
+  const b = sessions.issue(rev, false, 'Phone');
+  const cookie = (value: string) => value.split(';')[0]!;
+  assert.equal(sessions.resolve(cookie(a.cookie))?.id, a.session.id);
+  assert.equal(sessions.resolve(`${cookie(a.cookie)}; ${cookie(a.cookie)}`), undefined);
+  assert.equal(sessions.resolve(cookie(a.cookie).replace(mode === 'proxy' ? '__Host-tilde' : 'tilde-http', mode === 'proxy' ? 'tilde-http' : '__Host-tilde')), undefined);
+  assert.match(a.cookie, /HttpOnly; SameSite=Strict; Path=\//);
+  const grant = 'A'.repeat(43);
+  assert.equal(readSetupCookie(policy, cookie(setupCookie(policy, grant))), grant);
+  assert.match(clearSetupCookie(policy), /Max-Age=0/);
+  const events: string[][] = [];
+  sessions.onInvalidated(ids => events.push([...ids]));
+  sessions.revokeOthers(a.session.id);
+  assert.equal(sessions.resolve(cookie(b.cookie)), undefined);
+  assert.ok(events.flat().includes(b.session.id));
+  const reopened = await openAccessStore(paths, clock);
+  const restarted = createSessions(reopened, policy, clock);
+  t.after(() => { restarted.close(); reopened.close(); });
+  assert.equal(!!restarted.resolve(cookie(a.cookie)), mode === 'proxy');
+  if (mode === 'proxy') {
+    const remembered = sessions.issue(rev, true, 'Phone');
+    now += 12 * 3600000;
+    assert.equal(sessions.resolve(cookie(a.cookie)), undefined);
+    assert.ok(sessions.resolve(cookie(remembered.cookie)));
+    now += 708 * 3600000;
+    assert.equal(sessions.resolve(cookie(remembered.cookie)), undefined);
+  } else {
+    assert.throws(() => sessions.issue(rev, true, 'Phone'));
+    assert.doesNotMatch(a.cookie, /Secure|Max-Age|Expires/);
+    now += 12 * 3600000;
+    assert.equal(sessions.resolve(cookie(a.cookie)), undefined);
+  }
+  const c = sessions.issue(rev, false, 'Phone');
+  sessions.revoke(c.session.id);
+  assert.equal(sessions.resolve(cookie(c.cookie)), undefined);
+  const d = sessions.issue(rev, false, 'Phone');
+  await store.changePassword('Synthetic-password!', 'Synthetic-password!2');
+  assert.equal(sessions.resolve(cookie(d.cookie)), undefined);
+  assert.throws(() => sessions.issue(rev, false, 'Phone'));
+  const e = sessions.issue(store.revision, false, 'Phone');
+  store.issueCode('reset');
+  assert.equal(sessions.resolve(cookie(e.cookie)), undefined);
+});
