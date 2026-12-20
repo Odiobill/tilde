@@ -423,6 +423,7 @@ function mountSession(doc: Document, win: Window | undefined, root: HTMLElement,
 
   const wake = () => {
     if (doc.hidden) {
+      clearTimeout(watchdog);
       if (workspace) protect();
     } else {
       wakeRevision++;
@@ -465,7 +466,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
   const store = createAppStore({ theme: initialTheme, session });
 
   let destroyed = false;
-  let hydrating = false;
+  let refreshRevision = 0;
 
   // Local UI state (never stores API keys or session tokens)
   let composerDraft = '';
@@ -548,10 +549,11 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
   };
 
   const loadConversation = async (conversationId: string): Promise<void> => {
+    const revision = refreshRevision;
     store.dispatch({ type: 'conversation_selected', conversationId });
     try {
       const result = await transport.call('conversations.get', { conversationId });
-      if (destroyed || store.getState().activeConversationId !== conversationId) {
+      if (destroyed || revision !== refreshRevision || store.getState().activeConversationId !== conversationId) {
         return;
       }
       store.dispatch({
@@ -565,80 +567,76 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
     }
   };
 
-  const hydrate = async (): Promise<void> => {
-    if (destroyed || hydrating) {
-      return;
+  // Always start a new snapshot on wake, even if a pre-sleep RPC is still pending.
+  const hydrate = async (): Promise<boolean> => {
+    if (destroyed) return false;
+    const revision = ++refreshRevision;
+    const [configRes, profileRes, providersRes, piAuthRes, memoryRes, convsRes, tasksRes] =
+      await Promise.allSettled([
+        transport.call('config.get', undefined),
+        transport.call('profile.get', undefined),
+        transport.call('auth.listProviders', undefined),
+        transport.call('auth.detectPi', undefined),
+        transport.call('memory.get', undefined),
+        transport.call('conversations.list', undefined),
+        transport.call('tasks.list', undefined),
+        transport.call('events.subscribe', {}),
+      ]);
+
+    if (destroyed || revision !== refreshRevision) {
+      return false;
     }
-    hydrating = true;
-    try {
-      const [configRes, profileRes, providersRes, piAuthRes, memoryRes, convsRes, tasksRes] =
-        await Promise.allSettled([
-          transport.call('config.get', undefined),
-          transport.call('profile.get', undefined),
-          transport.call('auth.listProviders', undefined),
-          transport.call('auth.detectPi', undefined),
-          transport.call('memory.get', undefined),
-          transport.call('conversations.list', undefined),
-          transport.call('tasks.list', undefined),
-          transport.call('events.subscribe', {}),
-        ]);
 
-      if (destroyed) {
-        return;
-      }
-
-      if (piAuthRes.status === 'fulfilled') {
-        onboardingPiAuth = piAuthRes.value;
-      }
-
-      const memoryContent =
-        memoryRes.status === 'fulfilled' ? memoryRes.value.content : undefined;
-      if (memoryContent !== undefined && memoryDraft === undefined) {
-        memoryDraft = memoryContent;
-      }
-
-      const conversations = convsRes.status === 'fulfilled' ? convsRes.value : undefined;
-      store.dispatch({
-        type: 'hydrate',
-        snapshot: {
-          config: configRes.status === 'fulfilled' ? configRes.value : undefined,
-          profile: profileRes.status === 'fulfilled' ? profileRes.value : undefined,
-          providers: providersRes.status === 'fulfilled' ? providersRes.value : undefined,
-          memory: memoryContent,
-          conversations,
-          tasks: tasksRes.status === 'fulfilled' ? tasksRes.value : undefined,
-        },
-      });
-
-      const currentState = store.getState();
-      const preferredOAuth =
-        onboardingAuthMode === 'oauth'
-          ? currentState.providers.find((p) => p.supportsOAuth)?.providerId
-          : undefined;
-      onboardingProviderId =
-        onboardingProviderId ??
-        currentState.config?.defaultProvider ??
-        preferredOAuth ??
-        currentState.providers.find((p) => p.configured)?.providerId ??
-        currentState.providers[0]?.providerId;
-      if (!onboardingModelId && onboardingProviderId) {
-        const provider = currentState.providers.find((p) => p.providerId === onboardingProviderId);
-        onboardingModelId =
-          currentState.config?.defaultModel ?? provider?.defaultModel ?? provider?.models?.[0];
-      }
-
-      if (currentState.activeConversationId) {
-        await loadConversation(currentState.activeConversationId);
-      } else if (conversations && conversations.length > 0) {
-        const sorted = [...conversations].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-        const newest = sorted[0];
-        if (newest) {
-          await loadConversation(newest.id);
-        }
-      }
-    } finally {
-      hydrating = false;
+    if (piAuthRes.status === 'fulfilled') {
+      onboardingPiAuth = piAuthRes.value;
     }
+
+    const memoryContent =
+      memoryRes.status === 'fulfilled' ? memoryRes.value.content : undefined;
+    if (memoryContent !== undefined && memoryDraft === undefined) {
+      memoryDraft = memoryContent;
+    }
+
+    const conversations = convsRes.status === 'fulfilled' ? convsRes.value : undefined;
+    store.dispatch({
+      type: 'hydrate',
+      snapshot: {
+        config: configRes.status === 'fulfilled' ? configRes.value : undefined,
+        profile: profileRes.status === 'fulfilled' ? profileRes.value : undefined,
+        providers: providersRes.status === 'fulfilled' ? providersRes.value : undefined,
+        memory: memoryContent,
+        conversations,
+        tasks: tasksRes.status === 'fulfilled' ? tasksRes.value : undefined,
+      },
+    });
+
+    const currentState = store.getState();
+    const preferredOAuth =
+      onboardingAuthMode === 'oauth'
+        ? currentState.providers.find((p) => p.supportsOAuth)?.providerId
+        : undefined;
+    onboardingProviderId =
+      onboardingProviderId ??
+      currentState.config?.defaultProvider ??
+      preferredOAuth ??
+      currentState.providers.find((p) => p.configured)?.providerId ??
+      currentState.providers[0]?.providerId;
+    if (!onboardingModelId && onboardingProviderId) {
+      const provider = currentState.providers.find((p) => p.providerId === onboardingProviderId);
+      onboardingModelId =
+        currentState.config?.defaultModel ?? provider?.defaultModel ?? provider?.models?.[0];
+    }
+
+    if (currentState.activeConversationId) {
+      await loadConversation(currentState.activeConversationId);
+    } else if (conversations && conversations.length > 0) {
+      const sorted = [...conversations].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      const newest = sorted[0];
+      if (newest) {
+        await loadConversation(newest.id);
+      }
+    }
+    return !destroyed && revision === refreshRevision;
   };
 
   const handleNewConversation = async (): Promise<void> => {
@@ -1304,7 +1302,10 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
   };
 
   const onVisibilityChange = (): void => {
-    if (isDocHidden()) transport.setVisible(false);
+    if (isDocHidden()) {
+      refreshRevision++;
+      transport.setVisible(false);
+    }
   };
 
   const onKeyDown = (event: Event): void => {
@@ -1349,11 +1350,15 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
   });
   const unsubStatus = transport.onStatus((status, detail) => {
     store.dispatch({ type: 'transport_status', status, detail });
-    if (status === 'reconnecting' || status === 'disconnected') connecting();
+    if (status === 'reconnecting' || status === 'disconnected') {
+      refreshRevision++;
+      connecting();
+    }
     if (status === 'connected') {
-      connected();
       transport.setVisible(!isDocHidden());
-      void hydrate();
+      void hydrate().then(current => {
+        if (current) connected();
+      });
     }
   });
   const unsubEvents = transport.onEvent((event) => {
@@ -1385,8 +1390,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
     async resume() {
       transport.setVisible(!isDocHidden());
       if (store.getState().transportStatus !== 'connected') return false;
-      await hydrate();
-      return store.getState().transportStatus === 'connected';
+      return await hydrate() && store.getState().transportStatus === 'connected';
     },
     destroy(): void {
       if (destroyed) {

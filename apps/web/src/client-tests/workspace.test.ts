@@ -631,3 +631,54 @@ it('checks session before connecting and removes private content on expired wake
   assert.equal(root.querySelector('.workspace'), null);
   app.destroy();
 });
+
+it('waits for a fresh snapshot after valid wake and ignores the earlier response', async (t) => {
+  const { mountTildeWebApp } = await import('../client/main.js');
+  const doc = createFakeDocument();
+  const root = doc.createElement('div');
+  root.setAttribute('id', 'app');
+  doc.body.appendChild(root);
+  const snapshots: ((title: string) => void)[] = [];
+  let checks = 0;
+  const app = mountTildeWebApp({ doc: doc.asDocument(), transport: {
+    async session() {
+      checks++;
+      return { mode: 'proxy', phase: 'ready', stableUrl: true };
+    },
+    async sessionAction() {}, async devices() { throw Error(); },
+    onEvent: () => () => {}, onStatus(listener) {
+      this.connect = async () => listener('connected');
+      return () => {};
+    },
+    async connect() {}, close() {}, setVisible() {},
+    async call(method) {
+      if (method === 'conversations.list') {
+        const title = await new Promise<string>(resolve => snapshots.push(resolve));
+        return [{ id: 'one', title, status: 'idle', updatedAt: new Date().toISOString() }] as never;
+      }
+      if (method === 'config.get') return { defaultProvider: 'test' } as never;
+      if (method === 'conversations.get') throw Error('No transcript');
+      return [] as never;
+    },
+  } });
+  t.after(() => app.destroy());
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  await tick();
+  const view = root.querySelector('.session-view') as unknown as HTMLElement;
+  for (const hidden of [true, false]) {
+    Object.assign(doc, { hidden });
+    doc.dispatchEvent(new FakeEvent('visibilitychange'));
+    await tick();
+    assert.equal(view.hidden, true);
+  }
+  assert.equal(checks, 2);
+  assert.equal(snapshots.length, 2);
+  snapshots[1]!('Fresh snapshot');
+  await tick();
+  assert.equal(view.hidden, false);
+  assert.match(root.textContent, /Fresh snapshot/);
+  snapshots[0]!('Obsolete snapshot');
+  await tick();
+  assert.doesNotMatch(root.textContent, /Obsolete snapshot/);
+  assert.match(root.textContent, /Fresh snapshot/);
+});
