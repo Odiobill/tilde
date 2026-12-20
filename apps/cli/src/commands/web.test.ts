@@ -12,7 +12,7 @@ import { stopDaemon } from '../autostart.js';
 import { createCliContext, ExitCode, type CliContext } from '../context.js';
 import { runCli } from '../main.js';
 import { makeTempPaths } from '../test-helpers.js';
-import { resolveWebBridgeEntry, runWebCommand } from './web.js';
+import { prepareWebStart, resolveWebBridgeEntry, runWebCommand } from './web.js';
 
 interface CleanupEntry {
   root: string;
@@ -474,4 +474,61 @@ it('uses private control for live owner administration, status and stop', async 
       assert.ok(store.exchangeCode(reset));
     });
   } finally { await server.stop(); }
+});
+
+it('keeps proxy settings, displays initial code once and restricts recovery to terminals', async () => {
+  const { paths, env } = await makeTestEnv();
+  const { createWebBridgeServer, withStoppedWebStore } = await import('@tilde/web');
+  const server = createWebBridgeServer({ paths, notifications: false });
+  await server.start();
+  await server.stop();
+  const run = async (args: string[], tty = false, ok = true) => {
+    const output = makeCtx(env, paths);
+    const { ctx } = output;
+    ctx.stdin = Object.assign(new PassThrough(), { isTTY: tty });
+    ctx.stdout.isTTY = ctx.stderr.isTTY = tty;
+    const result = await runCli(['web', ...args], ctx);
+    assert.equal(result === 0, ok);
+    assert.doesNotMatch(output.getStdout(), /[A-Z2-9]{4}(-[A-Z2-9]{4}){2}/);
+    return output;
+  };
+  const proxy = ['--port', String(server.port), '--public-url', 'https://tilde.example.com'];
+  const codes = /[A-Z2-9]{4}(-[A-Z2-9]{4}){2}/;
+  const initial = (await run(proxy, true)).getStderr();
+  assert.match(initial, /15 minutes/);
+  const claims = initial.match(new RegExp(codes, 'g'));
+  assert.equal(claims?.length, 1);
+  await run(['--local'], false, false);
+  await run(['setup-code'], false, false);
+  await run(['stop']);
+  await run(['--bind', '127.0.0.1'], false, false);
+  const again = await run(['--json']);
+  assert.equal(JSON.parse(again.getStdout()).url, 'https://tilde.example.com');
+  assert.match(again.getStderr(), /tilde web setup-code/);
+  assert.doesNotMatch(again.getStderr(), codes);
+  await run(['stop']);
+  await withStoppedWebStore(paths, store => store.createOwner(store.exchangeCode(claims![0]!), 'synthetic owner password'));
+  await run(['setup-code'], true, false);
+  await run(['reset-password'], false, false);
+  await run([]);
+  await run(['reset-password'], false, false);
+  assert.match((await run(['reset-password'], true)).getStderr(), codes);
+  await run(['stop']);
+  assert.match((await run(['reset-password'], true)).getStderr(), codes);
+  assert.doesNotMatch(await fs.readFile(path.join(paths.dataDir, 'web.log'), 'utf8'), codes);
+  assert.match((await run(['--local'])).getStderr(), /proxy/);
+  await run(['stop']);
+});
+
+it('warns about direct HTTP on stderr without issuing a code for noninteractive starts', async () => {
+  const { paths, env } = await makeTestEnv();
+  const output = makeCtx(env, paths);
+  const start = await prepareWebStart(output.ctx, {
+    kind: 'web', action: 'start', foreground: false, json: false,
+    port: 8787, bind: '192.168.1.50', allowInsecureHttp: true,
+  });
+  assert.equal(start.code, undefined);
+  assert.equal(start.pending, 'setup-code');
+  assert.match(output.getStderr(), /This connection is unencrypted/);
+  assert.equal(output.getStdout(), '');
 });

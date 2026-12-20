@@ -1,9 +1,11 @@
 #!/usr/bin/env node
+import { validateWebPolicy, type WebPolicy } from './access-policy.js';
 import { resolveRuntimePaths } from '@tilde/protocol';
 import { createWebBridgeServer, type WebBridgeServer } from './server.js';
 
 interface CliOptions {
   port?: number;
+  policy?: WebPolicy;
   notifications: boolean;
   help: boolean;
 }
@@ -40,9 +42,17 @@ function parseArgs(argv: string[]): CliOptions {
   let notifications = true;
   let help = false;
 
+  let policy: WebPolicy | undefined;
+  const seen = new Set<string>();
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
-    if (arg === '--help' || arg === '-h') {
+    const name = arg === '-h' ? '--help' : arg.split('=')[0]!;
+    if (seen.has(name)) throw new RangeError('Duplicate web option');
+    seen.add(name);
+    if (arg === '--expected-policy') {
+      try { policy = validateWebPolicy(JSON.parse(argv[++i]!)); }
+      catch { throw new RangeError('Invalid expected web policy'); }
+    } else if (arg === '--help' || arg === '-h') {
       help = true;
     } else if (arg === '--no-notifications') {
       notifications = false;
@@ -60,7 +70,7 @@ function parseArgs(argv: string[]): CliOptions {
     }
   }
 
-  return { port, notifications, help };
+  return { port, policy, notifications, help };
 }
 
 async function main(): Promise<void> {
@@ -83,6 +93,7 @@ async function main(): Promise<void> {
   const server: WebBridgeServer = createWebBridgeServer({
     paths,
     port: options.port,
+    policy: options.policy,
     notifications: options.notifications,
   });
 

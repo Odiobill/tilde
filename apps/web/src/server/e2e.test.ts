@@ -279,6 +279,26 @@ describe('Web Bridge E2E', () => {
     return { paths, bridge, daemon };
   }
 
+  it('requires a new password across HTTP, local and HTTPS restarts', async () => {
+    const { bridge, paths } = await setupStack();
+    const port = bridge.port;
+    await bridge.stop();
+    const { withStoppedWebStore, resolveWebPolicy } = await import('./index.js');
+    const old = 'synthetic HTTP password';
+    await withStoppedWebStore(paths, async store => {
+      store.setPolicy(resolveWebPolicy({ port, bind: '192.168.1.50', allowInsecureHttp: true }));
+      await store.createOwner(store.exchangeCode(store.issueCode('claim')), old);
+    });
+    await withStoppedWebStore(paths, store => store.setPolicy(resolveWebPolicy({ local: true })));
+    await withStoppedWebStore(paths, async store => {
+      store.setPolicy(resolveWebPolicy({ port, publicUrl: 'https://tilde.example.com' }));
+      await assert.rejects(store.verifyOwner(old));
+      const grant = store.exchangeCode(store.issueCode('claim'));
+      await assert.rejects(store.createOwner(grant, old), /different password/);
+      await store.createOwner(grant, 'synthetic HTTPS password');
+    });
+  });
+
   it('closes the private control listener when the browser port is occupied', async t => {
     const { bridge, paths } = await setupStack();
     const port = bridge.port;

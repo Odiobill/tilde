@@ -8,6 +8,8 @@ import { isPidAlive } from '@tilde/linux';
 import { ensurePrivateDir, type RuntimePaths } from '@tilde/protocol';
 import {
   createWebBridgeServer,
+  resolveWebPolicy,
+  type WebPolicy,
   withStoppedWebStore,
   WebBusyError,
   readWebState,
@@ -265,6 +267,7 @@ async function buildStartFailureError(logPath: string, headline: string): Promis
 async function spawnDetachedWebBridge(
   paths: RuntimePaths,
   env: NodeJS.ProcessEnv,
+  policy: WebPolicy,
   port?: number,
 ): Promise<{
   child: ChildProcess;
@@ -285,6 +288,7 @@ async function spawnDetachedWebBridge(
   try {
     await logHandle.chmod(0o600);
     const args = port !== undefined ? [entry, '--port', String(port)] : [entry];
+    args.push('--expected-policy', JSON.stringify(policy));
     child = spawn(process.execPath, args, {
       detached: true,
       stdio: ['ignore', logHandle.fd, logHandle.fd],
@@ -321,17 +325,18 @@ async function spawnDetachedWebBridge(
 async function startDetachedAndWait(
   paths: RuntimePaths,
   env: NodeJS.ProcessEnv,
+  policy: WebPolicy,
   port: number | undefined,
   timeoutMs: number,
 ): Promise<WebRuntimeState> {
   const deadline = Date.now() + timeoutMs;
   const logPath = path.join(paths.dataDir, 'web.log');
-  const spawned = await spawnDetachedWebBridge(paths, env, port);
+  const spawned = await spawnDetachedWebBridge(paths, env, policy, port);
 
   try {
     while (true) {
       const state = await readWebState(paths);
-      if (state && (await isWebPidAlive(state.pid))) {
+      if (state && state.pid === spawned.child.pid && (await isWebPidAlive(state.pid))) {
         const remaining = deadline - Date.now();
         const probeTimeout = Math.min(HEALTH_PROBE_TIMEOUT_MS, Math.max(50, remaining));
         if (await probeWebHealth(state.controlPort ?? state.port, probeTimeout)) {
@@ -423,6 +428,7 @@ async function runStatus(ctx: CliContext, json: boolean): Promise<number> {
     return ExitCode.Error;
   }
 
+  if (state.mode === 'direct') ctx.stderr.write(HTTP_WARNING);
   const url = state.url ?? bridgeBaseUrl(state.port);
   if (json) {
     ctx.stdout.write(`${JSON.stringify({ running: true, pid: state.pid, url }, null, 2)}\n`);
@@ -493,13 +499,63 @@ async function runStop(ctx: CliContext, timeoutMs: number): Promise<number> {
   }
 }
 
+const HTTP_WARNING = 'This connection is unencrypted. Anyone able to intercept traffic can read passwords, API keys, chats and session tokens or change commands. Use a unique Tilde password. Prefer HTTPS or an encrypted VPN.\n';
+
+type WebCommand = Extract<CliCommand, { kind: 'web' }>;
+export interface WebStart {
+  policy: WebPolicy;
+  code?: string;
+  pending?: 'setup-code' | 'reset-password';
+}
+
+function interactive(ctx: CliContext): boolean {
+  return 'isTTY' in ctx.stdin && !!ctx.stdin.isTTY && !!ctx.stdout.isTTY && !!ctx.stderr.isTTY;
+}
+
+function displayCode(ctx: CliContext, code: string): void {
+  ctx.stderr.write(`One-time web code (expires in 15 minutes): ${code}\n`);
+  ctx.stderr.write('When switching between HTTPS and HTTP, choose a different password.\n');
+}
+
+export function showClaimInstructions(ctx: CliContext, start: WebStart): void {
+  if (start.code) displayCode(ctx, start.code);
+  else if (start.pending) {
+    ctx.stderr.write(`For a new code, run tilde web ${start.pending} in an interactive terminal.\n`);
+  }
+}
+
+// The child asserts this policy again under its own lock to catch intervening changes.
+export async function prepareWebStart(ctx: CliContext, cmd: WebCommand): Promise<WebStart> {
+  const requested = resolveWebPolicy(cmd);
+  if (cmd.local) ctx.stderr.write('Warning: remove any previous proxy before switching to local mode. Local access has no login.\n');
+  return withStoppedWebStore(ctx.paths, store => {
+    const revision = store.revision;
+    if (cmd.local || requested.mode !== 'local') {
+      store.setPolicy(requested);
+    } else if (store.policy.mode !== 'local' &&
+      (cmd.bind !== undefined || (cmd.port !== undefined && cmd.port !== store.policy.port))) {
+      throw new Error('Options conflict with saved network settings. Supply full network options or explicitly use --local.');
+    }
+    const policy = store.policy;
+    if (policy.mode === 'direct') ctx.stderr.write(HTTP_WARNING);
+    if (policy.mode === 'local' || store.claimed) return { policy };
+    if (store.recovering) return { policy, pending: 'reset-password' };
+    if (store.revision !== revision && !cmd.json && interactive(ctx)) {
+      return { policy, code: store.issueCode('claim') };
+    }
+    return { policy, pending: 'setup-code' };
+  });
+}
+
 async function runForeground(
   ctx: CliContext,
-  cmd: Extract<CliCommand, { kind: 'web' }>,
+  cmd: WebCommand,
+  start: WebStart,
 ): Promise<number> {
   const server = createWebBridgeServer({
     paths: ctx.paths,
     port: cmd.port,
+    policy: start.policy,
     env: ctx.env,
   });
 
@@ -528,6 +584,7 @@ async function runForeground(
       started: true,
     });
 
+    showClaimInstructions(ctx, start);
     if (!signaled) {
       await signalPromise;
     }
@@ -540,7 +597,7 @@ async function runForeground(
 }
 
 /**
- * Runs `tilde web [start|stop|status] [--foreground] [--port <n>] [--json]`.
+ * Runs web lifecycle and owner recovery commands.
  */
 export async function runWebCommand(
   ctx: CliContext,
@@ -558,19 +615,34 @@ export async function runWebCommand(
     return await runStop(ctx, stopTimeoutMs);
   }
 
+  if (cmd.action === 'setup-code' || cmd.action === 'reset-password') {
+    if (!interactive(ctx)) throw new Error(`Run tilde web ${cmd.action} in an interactive terminal.`);
+    const code = await issueWebCode(ctx.paths, cmd.action === 'setup-code' ? 'claim' : 'reset');
+    displayCode(ctx, code);
+    return ExitCode.Ok;
+  }
+
   await ensureDaemonFn({ paths: ctx.paths, env: ctx.env });
 
   const existing = await inspectExistingBridge(ctx.paths);
   if (existing) {
+    const address = existing.mode === 'direct' ? existing.url : `${LOOPBACK_HOST}:${existing.port}`;
+    if (existing.mode === 'direct') ctx.stderr.write(HTTP_WARNING);
+    const requested = resolveWebPolicy(cmd);
+    if ((cmd.local || cmd.bind !== undefined || requested.mode !== 'local') &&
+        (requested.mode !== (existing.mode ?? 'local') ||
+         (requested.mode !== 'local' && requested.origin !== existing.url))) {
+      throw new Error('Web gateway already running with different settings. Run tilde web stop first.');
+    }
     if (cmd.port !== undefined && cmd.port !== existing.port) {
       ctx.stderr.write(
-        `${ctx.errStyle.accent('tilde:')} tilde web is already running on ${LOOPBACK_HOST}:${existing.port}; stop it first to bind port ${cmd.port}\n`,
+        `${ctx.errStyle.accent('tilde:')} tilde web is already running on ${address}; stop it first to bind port ${cmd.port}\n`,
       );
       return ExitCode.Error;
     }
     if (cmd.foreground) {
       ctx.stderr.write(
-        `${ctx.errStyle.accent('tilde:')} tilde web is already running on ${LOOPBACK_HOST}:${existing.port} (pid ${existing.pid})\n`,
+        `${ctx.errStyle.accent('tilde:')} tilde web is already running on ${address} (pid ${existing.pid})\n`,
       );
       return ExitCode.Error;
     }
@@ -583,15 +655,17 @@ export async function runWebCommand(
     return ExitCode.Ok;
   }
 
+  const start = await prepareWebStart(ctx, cmd);
   if (cmd.foreground) {
-    return await runForeground(ctx, cmd);
+    return await runForeground(ctx, cmd, start);
   }
 
-  const state = await startDetachedAndWait(ctx.paths, ctx.env, cmd.port, startTimeoutMs);
+  const state = await startDetachedAndWait(ctx.paths, ctx.env, start.policy, cmd.port, startTimeoutMs);
   writeStartOutput(ctx, cmd, {
     pid: state.pid,
     url: state.url ?? bridgeBaseUrl(state.port),
     started: true,
   });
+  showClaimInstructions(ctx, start);
   return ExitCode.Ok;
 }

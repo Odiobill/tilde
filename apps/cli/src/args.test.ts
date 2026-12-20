@@ -434,3 +434,22 @@ describe('helpText', () => {
     assert.equal(webHelp.includes('open'), false);
   });
 });
+
+it('accepts explicit web settings with start and foreground', () => {
+  for (const prefix of [['start'], ['--foreground']]) {
+    const base = { kind: 'web', action: 'start', foreground: prefix.includes('--foreground'), json: false };
+    assert.deepEqual(parseCli(['web', ...prefix]), base);
+    assert.deepEqual(parseCli(['web', ...prefix, '--port', '8787', '--public-url', 'https://tilde.example.com']),
+      { ...base, port: 8787, publicUrl: 'https://tilde.example.com' });
+    assert.deepEqual(parseCli(['web', ...prefix, '--bind', '192.168.1.50', '--port', '8787', '--allow-insecure-http']),
+      { ...base, port: 8787, bind: '192.168.1.50', allowInsecureHttp: true });
+  }
+});
+
+it('rejects duplicate, ambiguous or incomplete web options', () => {
+  for (const args of ['--bind 192.168.1.50', '--bind 192.168.1.50 --port 8787', '--port 123 --port=123',
+    '--local --local', '--public-url https://example.com', '--allow-insecure-http', 'status --local',
+    'setup-code --json', 'reset-password --foreground', '--local --port 123 --public-url https://example.com']) {
+    assert.throws(() => parseCli(['web', ...args.split(' ')]), UsageError);
+  }
+});

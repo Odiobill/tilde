@@ -1,3 +1,4 @@
+import { resolveWebPolicy, type WebOptions } from '@tilde/web';
 import { parseArgs, type ParseArgsOptionsConfig } from 'node:util';
 
 export type CliCommand =
@@ -11,13 +12,12 @@ export type CliCommand =
   | { kind: 'doctor'; json: boolean }
   | { kind: 'memory'; action: 'print' | 'edit' | 'path' }
   | { kind: 'daemon'; action: 'start' | 'stop' | 'status' | 'foreground' }
-  | {
+  | (WebOptions & {
       kind: 'web';
-      action: 'start' | 'stop' | 'status';
+      action: 'start' | 'stop' | 'status' | 'setup-code' | 'reset-password';
       foreground: boolean;
-      port?: number;
       json: boolean;
-    }
+    })
   | { kind: 'help'; topic?: string }
   | { kind: 'version' };
 
@@ -33,20 +33,31 @@ export class UsageError extends Error {
 const CONVERSATION_ID_RE = /^[1-9][0-9]*$/;
 const MEMORY_ACTIONS = new Set(['print', 'edit', 'path']);
 const DAEMON_ACTIONS = new Set(['start', 'stop', 'status', 'foreground']);
-const WEB_ACTIONS = new Set(['start', 'stop', 'status']);
+const WEB_ACTIONS = new Set(['start', 'stop', 'status', 'setup-code', 'reset-password']);
 
 function runParseArgs<T extends ParseArgsOptionsConfig>(
   args: string[],
   options: T,
   allowPositionals = false,
+  rejectDuplicates = false,
 ) {
   try {
-    return parseArgs({
+    const parsed = parseArgs({
+      tokens: true,
       args,
       options,
       strict: true,
       allowPositionals,
     });
+    if (rejectDuplicates) {
+      const seen = new Set<string>();
+      for (const token of parsed.tokens) {
+        if (token.kind !== 'option') continue;
+        if (seen.has(token.name)) throw new UsageError(`Duplicate option --${token.name}`);
+        seen.add(token.name);
+      }
+    }
+    return parsed;
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     throw new UsageError(message);
@@ -302,12 +313,16 @@ function parseWeb(args: string[]): CliCommand {
   const { values, positionals } = runParseArgs(
     args,
     {
+      bind: { type: 'string' },
+      'public-url': { type: 'string' },
+      'allow-insecure-http': { type: 'boolean' },
+      local: { type: 'boolean' },
       foreground: { type: 'boolean' },
       port: { type: 'string' },
       json: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
-    true,
+    true, true,
   );
   if (values.help) {
     return { kind: 'help', topic: 'web' };
@@ -318,21 +333,36 @@ function parseWeb(args: string[]): CliCommand {
   const action = positionals[0] ?? 'start';
   if (!WEB_ACTIONS.has(action)) {
     throw new UsageError(
-      `Unknown web action "${action}": expected start, stop, or status`,
+      `Unknown web action "${action}": expected start, stop, status, setup-code, or reset-password`,
     );
   }
-  if (values.foreground && (action === 'stop' || action === 'status')) {
+  if (values.foreground && action !== 'start') {
     throw new UsageError(`Cannot combine --foreground with web ${action}`);
   }
   if (values.json && action !== 'status' && action !== 'start') {
     throw new UsageError(`Cannot combine --json with web ${action}`);
   }
   const port = values.port !== undefined ? parsePort(values.port) : undefined;
+  const options: WebOptions = {
+    ...(values.bind !== undefined ? { bind: values.bind } : {}),
+    ...(values['public-url'] !== undefined ? { publicUrl: values['public-url'] } : {}),
+    ...(values['allow-insecure-http'] ? { allowInsecureHttp: true } : {}),
+    ...(values.local ? { local: true } : {}),
+    ...(port !== undefined ? { port } : {}),
+  };
+  if (Object.keys(options).length && action !== 'start') {
+    throw new UsageError('Web access options require web start');
+  }
+  try {
+    resolveWebPolicy(options);
+  } catch (error) {
+    throw new UsageError(error instanceof Error ? error.message : 'Invalid web access options');
+  }
   return {
     kind: 'web',
-    action: action as 'start' | 'stop' | 'status',
+    action: action as Extract<CliCommand, { kind: 'web' }>['action'],
+    ...options,
     foreground: Boolean(values.foreground),
-    ...(port !== undefined ? { port } : {}),
     json: Boolean(values.json),
   };
 }
@@ -493,13 +523,20 @@ const TOPIC_HELP: Record<string, string> = {
     'Manage the background tilde-agentd daemon (defaults to status).',
   ].join('\n'),
   web: [
-    'Usage: tilde web [start|stop|status] [options]',
+    'Usage: tilde web [start|stop|status|setup-code|reset-password] [options]',
     '',
-    'Manage the local Tilde web UI bridge (defaults to start).',
+    'Start with saved settings or ephemeral loopback by default.',
+    'Stop before changing access. Remove any proxy before switching to local.',
+    'Use setup-code to replace a lost claim code in a terminal.',
+    'reset-password revokes the password and sessions and prints a recovery code.',
     '',
     'Options:',
     '      --foreground         Run the web bridge server in the foreground',
-    '      --port <0-65535>     Bind 127.0.0.1:<port> (defaults to ephemeral port)',
+    '      --port <0-65535>     Listener port (network modes require a fixed port)',
+    '      --public-url <url>   HTTPS origin served by your reverse proxy',
+    '      --bind <IPv4>        Specific interface for direct HTTP',
+    '      --allow-insecure-http  Accept unencrypted traffic on a trusted network',
+    '      --local              Clear saved network settings',
     '      --json               Emit JSON output (start, status)',
     '  -h, --help               Show this help',
   ].join('\n'),
