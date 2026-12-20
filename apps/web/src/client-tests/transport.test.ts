@@ -299,6 +299,8 @@ it('uses same-origin JSON mutations and suppresses sensitive response errors', a
     fetch: async (url, init) => {
       assert.equal(url, '/api/session/login');
       assert.equal(init?.method, 'POST');
+      assert.equal(init?.mode, 'same-origin');
+      assert.equal(init?.referrerPolicy, 'strict-origin');
       assert.equal(new Headers(init?.headers).get('X-Tilde-Request'), '1');
       assert.equal(init?.redirect, 'error');
       return new Response('private', { status: 401 });

@@ -300,6 +300,9 @@ export function createWebSocketTransport(deps?: WebSocketTransportDeps): TildeTr
       mode: 'same-origin', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(15000),
       ...(params === undefined ? {} : {
         method: 'POST',
+        // WebKit and Firefox can send Origin: null under the page's no-referrer policy.
+        // Keep the exact origin for these same-origin POSTs without sending paths or queries.
+        referrerPolicy: 'strict-origin',
         headers: { 'Content-Type': 'application/json', 'X-Tilde-Request': '1' },
         body: JSON.stringify(params),
       }),
