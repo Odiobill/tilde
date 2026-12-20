@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
-import { createServer } from 'node:net';
+import { connect, createServer } from 'node:net';
 import { ensurePrivateDir, type RuntimePaths } from '@tilde/protocol';
+import { readWebState, removeWebState } from './state-file.js';
 import type { AccessStore } from './access-store.js';
 
 export class WebBusyError extends Error {
@@ -34,6 +35,30 @@ async function inspect(file: string): Promise<string | undefined> {
   }
 }
 
+// Pre-lock gateways publish state only after listening. A live PID can be
+// reused, so recover a stale record on connection refusal. Otherwise leave
+// the listener and its control secret intact, even if HTTP is unresponsive.
+async function clearStaleState(paths: RuntimePaths): Promise<void> {
+  const state = await readWebState(paths);
+  if (!state) return;
+  if (!state.mode && await starttime(state.pid)) {
+    await new Promise<void>((resolve, reject) => {
+      const socket = connect(state.port, '127.0.0.1');
+      const busy = () => {
+        socket.destroy();
+        reject(new WebBusyError());
+      };
+      socket.once('connect', busy);
+      socket.setTimeout(500, busy);
+      socket.once('error', error => {
+        if ((error as NodeJS.ErrnoException).code === 'ECONNREFUSED') resolve();
+        else busy();
+      });
+    });
+  }
+  await removeWebState(paths, state.pid);
+}
+
 export async function acquireWebLock(paths: RuntimePaths): Promise<() => Promise<void>> {
   await ensurePrivateDir(paths.socketDir);
   await ensurePrivateDir(paths.dataDir);
@@ -44,13 +69,17 @@ export async function acquireWebLock(paths: RuntimePaths): Promise<() => Promise
   const closeGuards = () => { for (const guard of guards) guard.close(); };
   const file = paths.webLockPath;
   try {
+    const names = new Set<string>();
     for (const dir of [paths.dataDir, paths.socketDir]) {
       const { dev, ino } = await fs.stat(dir, { bigint: true });
+      const name = `\0tilde-web-${dev}-${ino}`;
+      if (names.has(name)) continue;
+      names.add(name);
       const guard = createServer(socket => socket.destroy());
       await new Promise<void>((resolve, reject) => {
         guard.once('error', (err: NodeJS.ErrnoException) =>
           reject(err.code === 'EADDRINUSE' ? new WebBusyError() : err));
-        guard.listen(`\0tilde-web-${dev}-${ino}`, resolve);
+        guard.listen(name, resolve);
       });
       guards.push(guard);
     }
@@ -61,6 +90,7 @@ export async function acquireWebLock(paths: RuntimePaths): Promise<() => Promise
       if (Number.isSafeInteger(owner?.pid) && owner.pid > 0 && owner.starttime &&
           await starttime(owner.pid) === owner.starttime) throw new WebBusyError();
     }
+    await clearStaleState(paths);
     const pid = process.pid;
     const time = await starttime(pid);
     if (!time) throw new Error('Cannot determine web lock ownership');

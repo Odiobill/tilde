@@ -955,3 +955,43 @@ it('honors saved policy and isolates control even on spoofed loopback requests',
   await assert.rejects(missing.start(), /unavailable/);
   assert.equal(await readWebState(paths), undefined);
 });
+
+it('shares a single lock for identical XDG roots across offline changes and competing starts', async t => {
+  const HOME = await fs.mkdtemp(path.join(os.tmpdir(), 'tilde-shared-lock-'));
+  const paths = resolveRuntimePaths({ HOME, XDG_RUNTIME_DIR: HOME, XDG_DATA_HOME: HOME, XDG_CONFIG_HOME: HOME });
+  const { withStoppedWebStore, resolveWebPolicy, WebBusyError } = await import('./index.js');
+  const servers = [0, 1].map(() => createWebBridgeServer({ paths, notifications: false }));
+  t.after(async () => {
+    await Promise.all(servers.map(server => server.stop()));
+    await fs.rm(HOME, { recursive: true });
+  });
+  const results = await Promise.allSettled(servers.map(server => server.start()));
+  assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
+  await assert.rejects(withStoppedWebStore(paths, () => undefined), WebBusyError);
+  await Promise.all(servers.map(server => server.stop()));
+  await withStoppedWebStore(paths, store => {
+    store.setPolicy(resolveWebPolicy({ port: 8787, publicUrl: 'https://owner.example' }));
+    assert.ok(store.issueCode('claim'));
+  });
+});
+
+it('preserves a live legacy gateway and control state during startup and offline administration', async () => {
+  const { paths, server } = await setupServer();
+  await server.stop();
+  const { writeWebState, readWebState, withStoppedWebStore, WebBusyError } = await import('./index.js');
+  const legacy = http.createServer((_req, res) => res.end(JSON.stringify({ ok: true, pid: process.pid })));
+  await new Promise<void>(resolve => legacy.listen(server.port, '127.0.0.1', resolve));
+  const state = {
+    port: server.port, pid: process.pid, version: '0.2.0',
+    adminSecret: 'legacy-test-secret', startedAt: new Date().toISOString(),
+  };
+  try {
+    await writeWebState(paths, state);
+    await assert.rejects(server.start(), WebBusyError);
+    await assert.rejects(withStoppedWebStore(paths, () => undefined), WebBusyError);
+    assert.deepEqual(await readWebState(paths), state);
+    assert.equal((await rawHttpRequest(state.port, { path: '/api/health' })).status, 200);
+  } finally { await new Promise<void>(resolve => legacy.close(() => resolve())); }
+  await server.start();
+  assert.notEqual((await readWebState(paths))!.adminSecret, state.adminSecret);
+});

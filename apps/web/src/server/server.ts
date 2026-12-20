@@ -25,7 +25,7 @@ import {
   validBrowserRequest,
   WebAuthStore,
 } from './security.js';
-import { readWebState, removeWebState, writeWebState } from './state-file.js';
+import { removeWebState, writeWebState } from './state-file.js';
 import { acceptWebSocketUpgrade, WebSocketHandshakeError, type WebSocketConnection } from './ws.js';
 
 const LOOPBACK_HOST = '127.0.0.1';
@@ -954,8 +954,6 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
         store = options.accessStore;
       } else {
         release = await acquireWebLock(options.paths);
-        const stale = await readWebState(options.paths);
-        if (stale) await removeWebState(options.paths, stale.pid);
         const { openAccessStore } = await import('./access-store.js');
         store = await openAccessStore(options.paths);
       }

@@ -363,7 +363,6 @@ async function startDetachedAndWait(
 
 async function inspectExistingBridge(
   paths: RuntimePaths,
-  cleanUnreachable: boolean,
 ): Promise<WebRuntimeState | undefined> {
   const state = await readWebState(paths);
   if (!state) {
@@ -378,10 +377,7 @@ async function inspectExistingBridge(
 
   const reachable = await probeWebHealth(state.controlPort ?? state.port);
   if (!reachable) {
-    // A slow gateway still owns its state. Modern startup cleans it under lock.
-    if (cleanUnreachable && !state.mode) {
-      await removeWebState(paths, state.pid);
-    }
+    // Startup checks for a live legacy listener under the web lock.
     return undefined;
   }
 
@@ -417,7 +413,7 @@ function writeStartOutput(
 }
 
 async function runStatus(ctx: CliContext, json: boolean): Promise<number> {
-  const state = await inspectExistingBridge(ctx.paths, false);
+  const state = await inspectExistingBridge(ctx.paths);
   if (!state) {
     if (json) {
       ctx.stdout.write(`${JSON.stringify({ running: false }, null, 2)}\n`);
@@ -564,7 +560,7 @@ export async function runWebCommand(
 
   await ensureDaemonFn({ paths: ctx.paths, env: ctx.env });
 
-  const existing = await inspectExistingBridge(ctx.paths, true);
+  const existing = await inspectExistingBridge(ctx.paths);
   if (existing) {
     if (cmd.port !== undefined && cmd.port !== existing.port) {
       ctx.stderr.write(
