@@ -18,7 +18,7 @@ import {
 } from '@tilde/web';
 import { manageWebService, probeWebService, SERVICE_HINT, webServiceOwns } from '../web-service.js';
 import type { CliCommand } from '../args.js';
-import { ensureDaemon } from '../autostart.js';
+import { ensureDaemon, probeHealth } from '../autostart.js';
 import { ExitCode, type CliContext } from '../context.js';
 
 const LOOPBACK_HOST = '127.0.0.1';
@@ -654,7 +654,12 @@ export async function runWebCommand(
   }
 
   const managed = cmd.action === 'enable' || !!(installed && (service.enabled || service.active));
-  if (!managed) await ensureDaemonFn({ paths: ctx.paths, env: ctx.env });
+  if (cmd.foreground && ctx.env.TILDE_WEB_SERVICE === '1') {
+    // The unit orders daemon startup. Fail for Restart=on-failure without starting a second job.
+    if (!await probeHealth(ctx.paths.socketPath)) throw new Error('Tilde daemon unavailable');
+  } else if (!managed) {
+    await ensureDaemonFn({ paths: ctx.paths, env: ctx.env });
+  }
 
   const existing = await inspectExistingBridge(ctx.paths);
   if (existing) {

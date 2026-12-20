@@ -52,7 +52,7 @@ export function resolveDaemonEntry(env: NodeJS.ProcessEnv = process.env): string
   return path.join(path.dirname(pkgPath), 'dist', 'main.js');
 }
 
-async function probeHealth(
+export async function probeHealth(
   socketPath: string,
   timeoutMs: number = HEALTH_PROBE_TIMEOUT_MS,
 ): Promise<{ pid: number; version: string } | undefined> {

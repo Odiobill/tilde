@@ -8,7 +8,7 @@ import { afterEach, describe, it } from 'node:test';
 import { isPidAlive } from '@tilde/linux';
 import type { RuntimePaths } from '@tilde/protocol';
 import { readWebState, writeWebState } from '@tilde/web';
-import { stopDaemon } from '../autostart.js';
+import { ensureDaemon, stopDaemon } from '../autostart.js';
 import { createCliContext, ExitCode, type CliContext } from '../context.js';
 import { runCli } from '../main.js';
 import { makeTempPaths } from '../test-helpers.js';
@@ -539,9 +539,19 @@ it('requires a manager for enable, retaining manual foreground support', async (
   await assert.rejects(runWebCommand(ctx, {kind:'web', action:'enable', foreground:false, json:false}), /--foreground/);
 });
 
+it('lets the service manager retry when the daemon is unavailable without attempting autostart', async () => {
+  const { paths, env } = await makeTestEnv({ TILDE_WEB_SERVICE: '1' });
+  const { ctx } = makeCtx(env, paths);
+  await assert.rejects(runWebCommand(ctx, {
+    kind: 'web', action: 'start', foreground: true, json: false,
+  }, { ensureDaemonFn: async () => assert.fail('service attempted daemon autostart') }), /daemon.*unavailable/i);
+  assert.equal(await readWebState(paths), undefined);
+});
+
 it('checks actual health after enabling, starts and stops through the manager and retains policy', async () => {
   const { root, paths, env } = await makeTestEnv();
   const { ctx } = makeCtx(env, paths);
+  await ensureDaemon({ paths, env });
   const control = path.join(root, 'bin/systemctl');
   const log = path.join(root, 'calls');
   await fs.writeFile(control, `#!/bin/sh
@@ -558,6 +568,11 @@ case "$2" in
     touch enabled
     [ "$FAIL" = yes ] && { echo secret >&2; exit 1; }
     [ "$UNHEALTHY" = yes ] && exit 0
+    if [ "$RETRY" = yes ]; then
+      TILDE_WEB_SERVICE=1 "${process.execPath}" "${path.resolve('apps/cli/dist/main.js')}" web --foreground > failed.log 2>&1 || touch failed
+      [ -f failed ] || exit 1
+      while [ ! -f retry ]; do sleep 0.05; done
+    fi
     TILDE_WEB_SERVICE=1 "${process.execPath}" "${path.resolve('apps/cli/dist/main.js')}" web --foreground > service.log 2>&1 &
     echo $! > pid;;
   stop|disable)
@@ -570,7 +585,7 @@ esac
   const address = reservation.address();
   assert.ok(address && typeof address !== 'string');
   const port = address.port;
-  await new Promise<void>(resolve => reservation.close(() => resolve()));
+  reservation.unref();
   const base = { kind: 'web', foreground: false, json: false } as const;
   const run = (action: 'enable' | 'start' | 'stop' | 'disable', startTimeoutMs = 8000) =>
     runWebCommand(ctx, {
@@ -588,7 +603,24 @@ esac
   assert.equal((await prepareWebStart(ctx, { ...base, action: 'start' })).policy.mode, 'direct');
   assert.equal(await readWebState(paths), undefined);
   delete ctx.env.UNHEALTHY;
-  assert.equal(await run('enable'), 0);
+  // Hold the saved loopback address through the first real foreground attempt.
+  ctx.env.RETRY = 'yes';
+  const enabling = run('enable');
+  const failed = path.join(root, 'failed');
+  try {
+    const deadline = Date.now() + 5000;
+    while (!await fs.stat(failed).catch(() => undefined) && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.match(await fs.readFile(path.join(root, 'failed.log'), 'utf8'), /EADDRINUSE|address already in use/i);
+    assert.equal(await readWebState(paths), undefined);
+  } finally {
+    await new Promise<void>(resolve => reservation.close(() => resolve()));
+    await fs.writeFile(path.join(root, 'retry'), '');
+  }
+  assert.equal(await enabling, 0);
+  delete ctx.env.RETRY;
+  assert.equal((await readWebState(paths))?.url, 'https://owner.example');
   assert.equal((await readWebState(paths))?.port, port);
   assert.equal(await run('stop'), 0);
   assert.equal(await run('start'), 0);
@@ -598,6 +630,6 @@ esac
   assert.match(calls, /--user stop tilde-web.service/);
   assert.equal(calls.match(/--user start tilde-web.service/g)?.length, 1);
   assert.match(calls, /--user disable --now tilde-web.service/);
-  assert.doesNotMatch(calls, /linger/);
+  assert.doesNotMatch(calls, /linger|tilde-agentd/);
   assert.equal((await prepareWebStart(ctx, { ...base, action: 'start' })).policy.port, port);
 });
