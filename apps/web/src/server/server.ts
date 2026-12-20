@@ -13,12 +13,14 @@ import {
   type TildeRpcMethod,
   type TildeRpcMethods,
 } from '@tilde/protocol';
+import { resolveWebPolicy, validateWebPolicy, type WebPolicy } from './access-policy.js';
+import type { AccessStore } from './access-store.js';
+import { createSessions, type Sessions } from './sessions.js';
+import { sessionRoute } from './session-routes.js';
 import { createDesktopNotifier, type NotificationSpawnFn } from './notifications.js';
 import {
   buildSecurityHeaders,
-  validateFetchSite,
-  validateLoopbackHost,
-  validateLoopbackOrigin,
+  validBrowserRequest,
   WebAuthStore,
 } from './security.js';
 import { removeWebState, writeWebState } from './state-file.js';
@@ -97,6 +99,8 @@ export interface WebBridgeServer {
 
 export interface CreateWebBridgeServerOptions {
   paths: RuntimePaths;
+  policy?: WebPolicy;
+  accessStore?: AccessStore;
   port?: number;
   publicDir?: string;
   clientDistDir?: string;
@@ -110,6 +114,7 @@ export interface CreateWebBridgeServerOptions {
 
 interface TrackedWsClient {
   ws: WebSocketConnection;
+  deviceId?: string;
   visible: boolean;
   close(code: number, reason: string): void;
 }
@@ -199,6 +204,14 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
   const shouldWriteState = options.writeState ?? true;
   const version = options.version ?? DEFAULT_VERSION;
 
+  const policy = options.policy ? validateWebPolicy(options.policy) : resolveWebPolicy({ port: requestedPort });
+  const remote = policy.mode !== 'local';
+  const store = options.accessStore;
+  if (remote && (!store || JSON.stringify(store.policy) !== JSON.stringify(policy))) {
+    throw new Error('Matching access store required');
+  }
+  const origin = () => policy.origin ?? `http://${LOOPBACK_HOST}:${boundPort}`;
+  let sessions: Sessions | undefined;
   const authStore = new WebAuthStore();
 
   const notificationsEnabled = options.notifications ?? true;
@@ -321,7 +334,7 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
   ): void => {
     const body = JSON.stringify(payload);
     const headers: Record<string, string> = {
-      ...buildSecurityHeaders(boundPort, 'application/json; charset=utf-8'),
+      ...buildSecurityHeaders(origin(), 'application/json; charset=utf-8'),
       'Content-Length': String(Buffer.byteLength(body)),
       ...extraHeaders,
     };
@@ -334,22 +347,7 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
   };
 
   const hasValidHost = (req: http.IncomingMessage): boolean => {
-    return countRawHeader(req, 'host') === 1 && validateLoopbackHost(req.headers.host, boundPort);
-  };
-
-  const hasValidWsOriginHeaders = (req: http.IncomingMessage): boolean => {
-    if (countRawHeader(req, 'origin') !== 1) {
-      return false;
-    }
-    if (!validateLoopbackOrigin(req.headers.origin, boundPort)) {
-      return false;
-    }
-    if (countRawHeader(req, 'sec-fetch-site') > 1) {
-      return false;
-    }
-    const secFetchSite =
-      typeof req.headers['sec-fetch-site'] === 'string' ? req.headers['sec-fetch-site'] : undefined;
-    return validateFetchSite(secFetchSite);
+    return countRawHeader(req, 'host') === 1 && req.headers.host === new URL(origin()).host;
   };
 
   const hasValidInternalAuth = (
@@ -432,7 +430,7 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
       }
       const data = await handle.readFile();
       const headers: Record<string, string> = {
-        ...buildSecurityHeaders(boundPort, contentType),
+        ...buildSecurityHeaders(origin(), contentType),
         'Content-Length': String(data.length),
       };
       res.writeHead(200, headers);
@@ -505,6 +503,22 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
       return;
     }
 
+    if (pathname === '/api/session' || pathname.startsWith('/api/session/')) {
+      if (!validBrowserRequest(req, origin(), method !== 'GET')) {
+        sendError(res, 403, 'Forbidden');
+        return;
+      }
+      const result = await sessionRoute(req, policy, store, sessions);
+      if (result.cookies?.length) res.setHeader('Set-Cookie', result.cookies);
+      sendJson(res, result.status, result.payload);
+      return;
+    }
+
+    if (remote) {
+      sendError(res, 404, 'Not found');
+      return;
+    }
+
     // Liveness probe for the CLI bridge manager.
     if (pathname === '/api/health') {
       if (method !== 'GET') {
@@ -548,13 +562,26 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
       return;
     }
 
-    if (!hasValidWsOriginHeaders(req)) {
+    if (!validBrowserRequest(req, origin(), true)) {
       writeRawUpgradeError(socket, 403, 'Forbidden');
       return;
     }
 
     if (stopping) {
       writeRawUpgradeError(socket, 503, 'Service Unavailable');
+      return;
+    }
+
+    const resolveDevice = () => {
+      try {
+        return sessions?.resolve(req.headers.cookie)?.id;
+      } catch {
+        return undefined;
+      }
+    };
+    const deviceId = resolveDevice();
+    if (remote && !deviceId) {
+      writeRawUpgradeError(socket, 401, 'Unauthorized');
       return;
     }
 
@@ -579,8 +606,10 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
 
     const tracked: TrackedWsClient = {
       ws,
+      deviceId,
       visible: false,
       close(code: number, reason: string): void {
+        cleanupConnection();
         ws.close(code, reason);
       },
     };
@@ -628,7 +657,15 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
       clientToClose?.close();
     };
 
+    const authorized = (): boolean => {
+      if (wsClosed || !ws.isOpen) return false;
+      if (!remote || resolveDevice() === deviceId) return true;
+      tracked.close(1008, 'Session expired');
+      return false;
+    };
+
     const dispatchWsText = (text: string): void => {
+      if (!authorized()) return;
       let parsed: unknown;
       try {
         parsed = JSON.parse(text);
@@ -757,7 +794,7 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
 
     void connectDaemonFn(options.paths.socketPath).then(
       (client) => {
-        if (wsClosed || stopping) {
+        if (stopping || !authorized()) {
           client.close();
           return;
         }
@@ -792,28 +829,28 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
           dispatchWsText(msg);
         }
       },
-      (err: unknown) => {
+      () => {
         if (wsClosed) {
           return;
         }
-        const message = authStore.redact(err instanceof Error ? err.message : String(err));
-        ws.close(1011, message || 'Daemon unavailable');
+        ws.close(1011, 'Daemon unavailable');
         cleanupConnection();
       },
     );
   };
 
   const httpServer = http.createServer((req, res) => {
-    void handleHttpRequest(req, res).catch((err: unknown) => {
-      const message = authStore.redact(err instanceof Error ? err.message : String(err));
+    void handleHttpRequest(req, res).catch(() => {
       if (!res.headersSent) {
-        sendError(res, 500, message || 'Internal server error');
+        sendError(res, 500, 'Internal server error');
       } else {
         res.destroy();
       }
     });
   });
 
+  // Keep the HTTP byte cap, but never silently truncate duplicate security headers.
+  httpServer.maxHeadersCount = 0;
   httpServer.on('upgrade', handleUpgrade);
 
   const start = (): Promise<void> => {
@@ -829,6 +866,14 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
         await stopPromise.catch(() => undefined);
       }
       stopping = false;
+      if (remote && store) {
+        sessions = createSessions(store, policy);
+        sessions.onInvalidated(ids => {
+          for (const client of wsClients) {
+            if (client.deviceId && ids.includes(client.deviceId)) client.close(1008, 'Session expired');
+          }
+        });
+      }
 
       await new Promise<void>((resolve, reject) => {
         const onError = (err: Error): void => {
@@ -876,7 +921,11 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
       }
     })();
 
-    startPromise = run.finally(() => {
+    startPromise = run.catch(error => {
+      sessions?.close();
+      sessions = undefined;
+      throw error;
+    }).finally(() => {
       startPromise = undefined;
     });
     return startPromise;
@@ -902,6 +951,8 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
         client.close(1001, 'Server shutting down');
       }
       wsClients.clear();
+      sessions?.close();
+      sessions = undefined;
 
       if (httpServer.listening) {
         httpServer.closeAllConnections?.();

@@ -1,3 +1,4 @@
+import type { IncomingMessage } from 'node:http';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 
 const TOKEN_BYTE_LENGTH = 32;
@@ -55,10 +56,11 @@ export function validateFetchSite(secFetchSite: string | undefined): boolean {
 /**
  * Builds strict security headers for every HTTP response served by the local web bridge.
  */
-export function buildSecurityHeaders(port: number, contentType?: string): Record<string, string> {
+export function buildSecurityHeaders(origin: number | string, contentType?: string): Record<string, string> {
+  const endpoint = typeof origin === 'number' ? `ws://127.0.0.1:${origin}` : origin.replace(/^http/, 'ws');
   const headers: Record<string, string> = {
     'Content-Security-Policy':
-      `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' ws://127.0.0.1:${port}; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`,
+      `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' ${endpoint}; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`,
     'X-Content-Type-Options': 'nosniff',
     'X-Frame-Options': 'DENY',
     'Referrer-Policy': 'no-referrer',
@@ -126,4 +128,16 @@ export class WebAuthStore {
     }
     return result;
   }
+}
+
+// Use distinct headers so Node's normal merging/discarding cannot hide duplicates.
+// Forwarded headers are never a source of authority, even from a loopback proxy.
+export function validBrowserRequest(req: IncomingMessage, origin: string, requireOrigin: boolean): boolean {
+  const headers = req.headersDistinct;
+  for (const name of ['origin', 'sec-fetch-site', 'cookie', 'authorization', 'content-type', 'x-tilde-request',
+    'upgrade', 'sec-websocket-key', 'sec-websocket-version']) {
+    if ((headers[name]?.length ?? 0) > 1) return false;
+  }
+  return (req.headers.origin === origin || (!requireOrigin && req.headers.origin === undefined)) &&
+    validateFetchSite(headers['sec-fetch-site']?.[0]);
 }

@@ -850,3 +850,59 @@ describe('createWebBridgeServer', () => {
     ws.close();
   });
 });
+
+it('authorizes before daemon connection and disconnects only invalidated devices', async t => {
+  const { openAccessStore } = await import('./access-store.js');
+  const { resolveWebPolicy } = await import('./access-policy.js');
+  const HOME = await fs.mkdtemp('/tmp/tilde-remote-ws-');
+  const paths = resolveRuntimePaths({ HOME });
+  const accessStore = await openAccessStore(paths);
+  const Host = 'example.test';
+  const Origin = 'https://' + Host;
+  const policy = resolveWebPolicy({ port: 8787, publicUrl: Origin });
+  accessStore.setPolicy(policy);
+  const fake = createFakeDaemonFactory();
+  const pending = Promise.withResolvers<void>();
+  const server = createWebBridgeServer({
+    paths, policy, accessStore, writeState: false, notifications: false,
+    async connectDaemonFn() {
+      const client = await fake.connectDaemonFn();
+      if (fake.connections.length === 3) await pending.promise;
+      return client;
+    },
+  });
+  t.after(async () => { await server.stop(); accessStore.close(); await fs.rm(HOME, { recursive: true }); });
+  await server.start();
+  const port = server.port;
+  const post = (name: string, data: unknown, Cookie = '') => rawHttpRequest(port, {
+    method: 'POST', path: '/api/session/' + name,
+    headers: { Host, Origin, Cookie, 'Content-Type': 'application/json', 'X-Tilde-Request': '1' }, body: JSON.stringify(data),
+  });
+  const cookie = (res: RawHttpResponse) => res.headers['set-cookie']![0]!.split(';')[0]!;
+  const grant = cookie(await post('claim', { code: accessStore.issueCode('claim') }));
+  assert.match((await openRawWs(port, { Host, Origin, Cookie: grant })).statusLine, /401/);
+  assert.ok((await openRawWs(port, { Host, host: Host, Origin })).closedWithoutResponse);
+  const password = 'Synthetic-password!';
+  const a = cookie(await post('create', { password }, grant));
+  const b = cookie(await post('login', { password }));
+  assert.match((await openRawWs(port, { Host, Origin, origin: Origin, Cookie: a })).statusLine, /403/);
+  assert.equal(fake.connections.length, 0);
+  const open = (Cookie: string) => openRawWs(port, { Host, Origin, Cookie });
+  const first = (await open(a)).ws!;
+  const second = (await open(b)).ws!;
+  assert.equal(fake.connections.length, 2);
+  assert.equal((await post('logout', {}, a)).status, 200);
+  assert.equal(await first.waitClose(), 1008);
+  assert.deepEqual(fake.connections.map(c => c.closed), [true, false]);
+  assert.match((await open(a)).statusLine, /401/);
+  const third = (await open(b)).ws!;
+  third.sendJson({ jsonrpc: '2.0', id: 1, method: 'health', params: {} });
+  accessStore.issueCode('reset');
+  assert.equal(await third.waitClose(), 1008);
+  pending.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(fake.connections[2]!.calls, []);
+  assert.equal(await second.waitClose(), 1008);
+  assert.ok(fake.connections.every(c => c.closed));
+  assert.match((await open(b)).statusLine, /401/);
+});

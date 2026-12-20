@@ -94,3 +94,9 @@ describe('WebAuthStore', () => {
     assert.match(redacted, /\[REDACTED\]/);
   });
 });
+
+it('uses the public authority and transport for WebSocket CSP', () => {
+  for (const origin of ['https://example.test', 'http://192.0.2.1:8080']) {
+    assert.ok(buildSecurityHeaders(origin)['Content-Security-Policy']?.includes("connect-src 'self' " + origin.replace(/^http/, 'ws') + ';'));
+  }
+});
