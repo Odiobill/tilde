@@ -13,6 +13,7 @@ export interface ConversationCallbacks {
   onPlanProceed(planId: string): void;
   onPlanSkip(planId: string): void;
   onCopyAttach(cmd: string): void;
+  serverHost?: string;
   expandedPlanIds?: ReadonlySet<string>;
   expandedActivityIds?: ReadonlySet<string>;
   onToggleActivity?(activityId: string): void;
@@ -262,6 +263,7 @@ export function renderConversationView(
 
   const renderCardForPlan = (plan: PlanCheckPayload): HTMLElement =>
     renderPlanCard(doc, plan, {
+      serverHost: callbacks.serverHost,
       profile: state.profile,
       expanded: expandedPlanIds?.has(plan.planId) ?? false,
       onToggleInspect: () => callbacks.onPlanToggleInspect(plan.planId),

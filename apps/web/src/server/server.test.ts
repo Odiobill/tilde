@@ -388,6 +388,26 @@ afterEach(async () => {
 });
 
 describe('createWebBridgeServer', () => {
+  it('serves only allowlisted installation assets with no-store and checks symlinks', async () => {
+    const { server, publicDir, root } = await setupServer();
+    const get = (name: string) => rawHttpRequest(server.port, {
+      path: '/' + name, headers: { Host: `127.0.0.1:${server.port}` },
+    });
+    for (const name of ['manifest.webmanifest', 'apple-touch-icon.png', 'icon-192.png', 'icon-512.png']) {
+      const file = path.join(publicDir, name);
+      await fs.copyFile(new URL('../../public/' + name, import.meta.url), file);
+      const response = await get(name);
+      assert.equal(response.status, 200);
+      assert.equal(response.headers['cache-control'], 'no-store');
+      assert.equal(response.headers['content-type'], name.endsWith('.png') ? 'image/png' : 'application/manifest+json');
+    }
+    await fs.writeFile(path.join(publicDir, 'other.png'), 'secret');
+    assert.equal((await get('other.png')).status, 404);
+    await fs.unlink(path.join(publicDir, 'icon-192.png'));
+    await fs.symlink(path.join(root, 'secret-outside.js'), path.join(publicDir, 'icon-192.png'));
+    assert.ok([403, 404].includes((await get('icon-192.png')).status));
+  });
+
   it('rejects DNS rebinding Host header with 421 on HTTP and closes TCP on WS upgrade', async () => {
     const { server } = await setupServer();
 

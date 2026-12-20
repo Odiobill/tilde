@@ -8,6 +8,7 @@ export type NotificationPermissionState = 'default' | 'granted' | 'denied' | 'un
 export interface SettingsCallbacks extends ProvidersCallbacks {
   section?: string;
   onSectionChange?(section: string): void;
+  showInstallHelp?: boolean;
   version?: string;
   security?: HTMLElement;
   memoryDraft?: string;
@@ -284,11 +285,14 @@ export function renderSettingsDrawer(
     ['Models', modelSection],
     ['Machine & memory', el(doc, 'div', {}, profileSection, memorySection)],
     ['Appearance & notifications', appearanceSection],
-    ['Security & devices', el(doc, 'section', { className: 'settings-section' }, callbacks.security ?? el(doc, 'p', { text: 'Local session' }))],
+    ['Security & devices', callbacks.security ?? el(doc, 'p', { text: 'Local session' })],
     ['About', el(doc, 'section', { className: 'settings-section' },
       el(doc, 'h3', { className: 'section-heading', text: 'About Tilde' }),
       el(doc, 'p', { text: `Version ${callbacks.version ?? 'Unavailable'}` }),
       el(doc, 'p', { text: `Server: ${state.profile?.hostname ?? 'Unknown'}` }),
+      callbacks.showInstallHelp && el(doc, 'details', {},
+        el(doc, 'summary', { text: 'Install Tilde' }),
+        el(doc, 'p', { text: 'Choose Install app in your browser menu or Share → Add to Home Screen. You may need to sign in again.' })),
       el(doc, 'p', { text: `Connection: ${state.transportStatus}` }),
     )],
   ];

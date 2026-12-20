@@ -185,7 +185,7 @@ describe('client transport', () => {
     await connectPromise;
     transport.setVisible(false);
 
-    const pending = transport.call('health', undefined);
+    const pending = transport.call('plans.decide', { planId: 'one', decision: 'proceed' });
     ws1.close(1011, 'Bridge restarted');
     await assert.rejects(pending, /closed/i);
     assert.equal(statuses.at(-1), 'reconnecting');
@@ -195,6 +195,7 @@ describe('client transport', () => {
 
     const ws2 = FakeWebSocket.instances[1]!;
     ws2.open();
+    assert.equal(ws2.sent.some(frame => frame.includes('plans.decide')), false);
     assert.equal(statuses.at(-1), 'connected');
     assert.deepEqual(JSON.parse(ws2.sent.at(-1)!), {
       jsonrpc: '2.0',

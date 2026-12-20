@@ -638,9 +638,18 @@ it('waits for a fresh snapshot after valid wake and ignores the earlier response
   const root = doc.createElement('div');
   root.setAttribute('id', 'app');
   doc.body.appendChild(root);
+  const win = Object.assign(doc.createElement('div'), {
+    location: { host: 'home.example' }, isSecureContext: true,
+    navigator: { connection: doc.createElement('div') },
+  });
+  const create = doc.createElement.bind(doc);
+  doc.createElement = tag => Object.assign(create(tag), { showModal() {}, select() {} });
+  const head = doc.createElement('head');
+  Object.assign(doc, { head });
   const snapshots: ((title: string) => void)[] = [];
+  let currentTitle = '';
   let checks = 0;
-  const app = mountTildeWebApp({ doc: doc.asDocument(), transport: {
+  const app = mountTildeWebApp({ win: win as unknown as Window, doc: doc.asDocument(), transport: {
     async session() {
       checks++;
       return { mode: 'proxy', phase: 'ready', stableUrl: true };
@@ -654,10 +663,14 @@ it('waits for a fresh snapshot after valid wake and ignores the earlier response
     async call(method) {
       if (method === 'conversations.list') {
         const title = await new Promise<string>(resolve => snapshots.push(resolve));
+        currentTitle = title;
         return [{ id: 'one', title, status: 'idle', updatedAt: new Date().toISOString() }] as never;
       }
       if (method === 'config.get') return { defaultProvider: 'test' } as never;
-      if (method === 'conversations.get') throw Error('No transcript');
+      if (method === 'conversations.get') return {
+        summary: { id: 'one', title: currentTitle, status: 'awaiting_elevation' }, messages: [],
+        pendingPlans: [makePlan({ status: 'awaiting_elevation', elevationMode: 'tty_sudo' })],
+      } as never;
       return [] as never;
     },
   } });
@@ -680,6 +693,23 @@ it('waits for a fresh snapshot after valid wake and ignores the earlier response
   snapshots[0]!('Obsolete snapshot');
   await tick();
   assert.doesNotMatch(root.textContent, /Obsolete snapshot/);
+  assert.ok(head.querySelector('[rel="manifest"]'));
+  assert.match(root.querySelector('.plan-card')!.textContent, /home.example/);
+  click(root.querySelector('[data-action="copy-attach"]')!);
+  assert.match(root.textContent, /copy manually/i);
+  win.navigator.connection.dispatchEvent(new FakeEvent('change'));
+  await tick();
+  assert.equal(view.hidden, true);
+  snapshots[2]!('New network');
+  await tick();
+  assert.match(root.textContent, /New network/);
+  win.dispatchEvent(new FakeEvent('offline'));
+  assert.match(root.textContent, /No commands are queued/);
+  win.dispatchEvent(new FakeEvent('online'));
+  await tick();
+  assert.equal(checks, 4);
+  snapshots[3]!('Fresh snapshot');
+  await tick();
   assert.match(root.textContent, /Fresh snapshot/);
 });
 
@@ -689,4 +719,44 @@ it('keeps an unavailable chat model distinct from configured alternatives', asyn
     { providerId: 'other', name: 'Other', configured: true, kind: 'builtin', models: ['new'] },
   ], 'saved', 'old');
   assert.match(options[1]!.label, /saved · old .*unavailable/);
+});
+
+it('offers installation only on stable secure origins outside standalone mode', async () => {
+  const { mountTildeWebApp } = await import('../client/main.js');
+  for (const [mode, stableUrl, secure, standalone, eligible] of [
+    ['direct', true, true, false, false],
+    ['local', false, true, false, false],
+    ['local', true, true, false, true],
+    ['proxy', true, false, false, false],
+    ['proxy', true, true, true, true],
+    ['proxy', true, true, false, true],
+  ] as const) {
+    const doc = createFakeDocument();
+    const head = doc.createElement('head');
+    Object.assign(doc, { head });
+    const root = doc.createElement('div');
+    root.id = 'app';
+    doc.body.appendChild(root);
+    const win = {
+      isSecureContext: secure,
+      matchMedia: () => ({ matches: standalone }),
+      Notification: { permission: 'default' },
+    } as unknown as Window;
+    const app = mountTildeWebApp({ doc: doc.asDocument(), win, transport: {
+      async session() { return { mode, stableUrl, phase: mode === 'local' ? 'local' : 'ready' }; },
+      async sessionAction() {}, async devices() { return { currentId: 'one', devices: [] }; },
+      onEvent: () => () => {}, onStatus: () => () => {},
+      async connect() {}, close() {}, setVisible() {},
+      async call() { throw Error(); },
+    } });
+    try {
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(!!head.querySelector('[rel="manifest"]'), eligible);
+      click(root.querySelector('[data-action="open-settings"]')!);
+      assert.equal(root.textContent.includes('Install Tilde'), eligible && !standalone);
+      if (!secure) assert.equal(root.querySelector('[data-action="enable-notifications"]'), null);
+    } finally {
+      app.destroy();
+    }
+  }
 });

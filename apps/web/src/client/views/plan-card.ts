@@ -9,6 +9,7 @@ import { el } from '../dom.js';
 import { renderUnifiedDiff } from '../markdown.js';
 
 export interface PlanCardOptions {
+  serverHost?: string;
   profile?: MachineProfile;
   expanded: boolean;
   onToggleInspect(): void;
@@ -199,6 +200,7 @@ export function renderPlanCard(
     'div',
     { className: 'plan-card-header' },
     el(doc, 'span', { className: 'plan-card-eyebrow', text: 'Plan Check' }),
+    options.serverHost && el(doc, 'span', { className: 'plan-host', text: `Server: ${options.serverHost}` }),
     plan.requiresRoot
       ? el(doc, 'span', { className: 'plan-badge plan-badge--root', text: 'requires root' })
       : null,

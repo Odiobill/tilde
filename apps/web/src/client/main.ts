@@ -80,6 +80,7 @@ function themeLabel(theme: ThemePreference): string {
 }
 
 function getNotificationCtor(win: Window | undefined): typeof Notification | undefined {
+  if (win?.isSecureContext === false) return undefined;
   const fromWin = (win as { Notification?: typeof Notification } | undefined)?.Notification;
   if (fromWin) {
     return fromWin;
@@ -299,6 +300,10 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
   return mountSession(doc, win, mountRoot, transport);
 }
 
+function canInstall(win: Window | undefined, session: SessionView): boolean {
+  return !!win?.isSecureContext && session.stableUrl && session.mode !== 'direct';
+}
+
 function mountSession(doc: Document, win: Window | undefined, root: HTMLElement, transport: TildeTransport) {
   applyThemeToDocument(doc, readStoredTheme(win));
   const mountRoot = el(doc, 'div', { className: 'session-view' });
@@ -306,6 +311,7 @@ function mountSession(doc: Document, win: Window | undefined, root: HTMLElement,
   clearElement(root);
   root.appendChild(status);
   root.appendChild(mountRoot);
+  const manifest = el(doc, 'link', { attrs: { rel: 'manifest', href: '/manifest.webmanifest' } });
   let generation = 0;
   let wakeRevision = 0;
   let disposed = false;
@@ -315,6 +321,7 @@ function mountSession(doc: Document, win: Window | undefined, root: HTMLElement,
 
   function protect() {
     if (previous?.mode !== 'local') {
+      mountRoot.querySelector<HTMLDialogElement>('dialog[open]')?.close();
       mountRoot.hidden = true;
       status.hidden = false;
     }
@@ -361,7 +368,12 @@ function mountSession(doc: Document, win: Window | undefined, root: HTMLElement,
     try {
       const session = await transport.session();
       if (ticket !== generation || disposed || (!reconnecting && wake !== wakeRevision)) return false;
-      if (previous?.phase === session.phase && previous.mode === session.mode) {
+      if (canInstall(win, session)) {
+        if (!manifest.parentNode) doc.head.appendChild(manifest);
+      } else {
+        manifest.parentNode?.removeChild(manifest);
+      }
+      if (previous?.phase === session.phase && previous.mode === session.mode && previous.stableUrl === session.stableUrl) {
         if (reconnecting) return true;
         if (workspace) {
           clearTimeout(watchdog);
@@ -437,6 +449,18 @@ function mountSession(doc: Document, win: Window | undefined, root: HTMLElement,
     }
   };
   const pageShow = (event: PageTransitionEvent) => { if (event.persisted) restart(); };
+  // Some phone browsers shrink only the visual viewport for the keyboard.
+  const viewport = win?.visualViewport;
+  const fitViewport = () => {
+    if (!viewport || viewport.scale !== 1) return;
+    root.style.setProperty('--visible-height', `${viewport.height}px`);
+    const field = doc.activeElement;
+    if (field?.matches('input, textarea, select')) field.scrollIntoView({ block: 'nearest' });
+  };
+  viewport?.addEventListener('resize', fitViewport);
+  fitViewport();
+  const network = (win?.navigator as (Navigator & { connection?: EventTarget }) | undefined)?.connection;
+  network?.addEventListener('change', wake);
   doc.addEventListener('visibilitychange', wake);
   win?.addEventListener?.('online', wake);
   win?.addEventListener?.('offline', offline);
@@ -445,6 +469,10 @@ function mountSession(doc: Document, win: Window | undefined, root: HTMLElement,
   restart();
   return { destroy() {
     disposed = true;
+    manifest.parentNode?.removeChild(manifest);
+    viewport?.removeEventListener('resize', fitViewport);
+    if (viewport) root.style.removeProperty('--visible-height');
+    network?.removeEventListener('change', wake);
     doc.removeEventListener('visibilitychange', wake);
     win?.removeEventListener?.('online', wake);
     win?.removeEventListener?.('offline', offline);
@@ -499,15 +527,26 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
 
   const isDocHidden = (): boolean => Boolean((doc as { hidden?: boolean }).hidden);
 
-  const copyText = (text: string): void => {
+  const serverHost = win?.location?.host;
+  const copyText = async (text: string): Promise<void> => {
     try {
-      const clipboard = win?.navigator?.clipboard;
-      if (clipboard && typeof clipboard.writeText === 'function') {
-        void clipboard.writeText(text).catch(() => undefined);
+      if (win?.navigator?.clipboard?.writeText) {
+        await win.navigator.clipboard.writeText(text);
+        return;
       }
     } catch {
-      // Clipboard API may be unavailable in non-interactive or restricted contexts.
+      // Permission denied. Offer selection just as on plain HTTP.
     }
+    if (destroyed || mountRoot.hidden || isDocHidden()) return;
+    const field = el(doc, 'textarea', { className: 'input', attrs: { readonly: true, 'aria-label': 'Copy manually' } });
+    field.value = text;
+    const dialog = el(doc, 'dialog', { className: 'panel', attrs: { 'aria-label': 'Copy manually' } },
+      el(doc, 'p', { text: 'Copy manually using your device’s Copy command.' }), field,
+      el(doc, 'button', { className: 'btn btn-secondary', text: 'Done', on: { click: () => dialog.close() } }));
+    dialog.addEventListener('close', () => dialog.remove());
+    mountRoot.appendChild(dialog);
+    dialog.showModal();
+    field.select();
   };
 
   const emitBrowserNotification = (event: TildeEvent): void => {
@@ -832,6 +871,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
           { className: 'brand' },
           el(doc, 'span', { className: 'brand-tilde', attrs: { 'aria-hidden': 'true' }, text: '~' }),
           el(doc, 'span', { className: 'brand-name', text: 'Tilde' }),
+          serverHost && el(doc, 'span', { className: 'topbar-status', text: serverHost, attrs: { title: serverHost } }),
         ),
       ),
       el(
@@ -917,6 +957,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
 
     const focusSnapshot = captureFocusState(workspaceSlot, doc);
     const conversationView = renderConversationView(doc, state, {
+      serverHost,
       expandedPlanIds,
       ...activityCallbacks,
       composerDraft,
@@ -1005,6 +1046,8 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
       settingsSlot.appendChild(
         renderSettingsDrawer(doc, state, {
           security, section, version,
+          showInstallHelp: canInstall(win, session) && !win?.matchMedia?.('(display-mode: standalone)').matches &&
+            !(win?.navigator as Navigator & { standalone?: boolean })?.standalone,
           onSectionChange: value => { section = value; },
           onCheckProvider: async p => {
             if (p.kind === 'custom') {
@@ -1400,7 +1443,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
   };
 
   const onKeyDown = (event: Event): void => {
-    if (mountRoot.hidden) return;
+    if (mountRoot.hidden || mountRoot.querySelector('dialog[open]')) return;
     const keyEvent = event as KeyboardEvent;
     if ((keyEvent.ctrlKey || keyEvent.metaKey) && !keyEvent.shiftKey && !keyEvent.altKey) {
       const lower = keyEvent.key.toLowerCase();
@@ -1434,6 +1477,11 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
     renderWorkspaceSlot(next, action);
     if (shouldUpdateSettingsForAction(action, prev, next)) {
       renderSettingsSlot(next);
+      if (next.settingsOpen !== prev.settingsOpen) {
+        workspaceSlot.inert = next.settingsOpen;
+        const target = next.settingsOpen ? '.settings-header button' : '.topbar-settings-toggle';
+        mountRoot.querySelector<HTMLElement>(target)?.focus?.();
+      }
     }
     if (shouldUpdateOnboardingForAction(action, prev, next)) {
       renderOnboardingSlot(next);

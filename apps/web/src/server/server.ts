@@ -91,6 +91,16 @@ const DEFAULT_CLIENT_DIST_DIR = path.resolve(
 );
 const DEFAULT_VERSION = readPackageVersion();
 
+const publicAssets = new Map<string, [string, string]>([
+  ['/', ['index.html', 'text/html; charset=utf-8']],
+  ['/styles.css', ['styles.css', 'text/css; charset=utf-8']],
+  ['/tilde.svg', ['tilde.svg', 'image/svg+xml']],
+  ['/manifest.webmanifest', ['manifest.webmanifest', 'application/manifest+json']],
+  ['/icon-192.png', ['icon-192.png', 'image/png']],
+  ['/icon-512.png', ['icon-512.png', 'image/png']],
+  ['/apple-touch-icon.png', ['apple-touch-icon.png', 'image/png']],
+]);
+
 export interface WebBridgeServer {
   readonly port: number;
   readonly host: string;
@@ -463,28 +473,13 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
     const method = req.method ?? 'GET';
 
     // Static assets
-    if (pathname === '/') {
+    const asset = publicAssets.get(pathname);
+    if (asset) {
       if (method !== 'GET') {
         sendError(res, 405, 'Method not allowed');
         return;
       }
-      await serveStaticFile(res, publicDir, 'index.html', 'text/html; charset=utf-8');
-      return;
-    }
-    if (pathname === '/styles.css') {
-      if (method !== 'GET') {
-        sendError(res, 405, 'Method not allowed');
-        return;
-      }
-      await serveStaticFile(res, publicDir, 'styles.css', 'text/css; charset=utf-8');
-      return;
-    }
-    if (pathname === '/tilde.svg') {
-      if (method !== 'GET') {
-        sendError(res, 405, 'Method not allowed');
-        return;
-      }
-      await serveStaticFile(res, publicDir, 'tilde.svg', 'image/svg+xml');
+      await serveStaticFile(res, publicDir, asset[0], asset[1]);
       return;
     }
     if (pathname.startsWith('/assets/')) {
