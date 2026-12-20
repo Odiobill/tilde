@@ -24,6 +24,8 @@ export interface OnboardingOAuthViewState {
 export interface OnboardingCallbacks {
   step: OnboardingStep;
   onReturn?(): void;
+  onOpenSecurity?(): void;
+  oauthStarting?: boolean;
   authMode?: OnboardingAuthMode;
   piAuth?: PiAuthStatus;
   selectedProviderId?: string;
@@ -258,6 +260,9 @@ function renderStep1(
     const oauthProviders = providers.filter((p) => p.supportsOAuth);
     const list = oauthProviders.length > 0 ? oauthProviders : providers;
     const oauthProviderId = activeProviderId;
+    const flow = resolveOAuthView(state, callbacks);
+    const oauth = flow?.providerId === oauthProviderId ? flow : undefined;
+    const busy = callbacks.oauthStarting || oauth?.status === 'pending';
     let currentOAuthProvider = oauthProviderId;
 
     const providerSelect = el(
@@ -300,14 +305,14 @@ function renderStep1(
           className: 'btn btn-secondary',
           attrs: {
             type: 'button',
-            disabled: !currentOAuthProvider ? true : undefined,
+            disabled: !currentOAuthProvider || busy,
           },
           dataset: { action: 'oauth-start' },
-          text: 'Start sign-in',
+          text: callbacks.oauthStarting ? 'Starting sign-in…' : 'Start sign-in',
           on: {
             click: () => {
               const target = providerSelect.value || currentOAuthProvider;
-              if (target) {
+              if (target && !busy) {
                 callbacks.onStartOAuth(target);
               }
             },
@@ -316,7 +321,6 @@ function renderStep1(
       ),
     );
 
-    const oauth = resolveOAuthView(state, callbacks);
     if (oauth) {
       const safeUrl = oauth.authUrl ? isSafeHttpUrl(oauth.authUrl) : undefined;
       const codeInput =
@@ -854,6 +858,10 @@ export function renderOnboarding(
       dataset: { step: String(callbacks.step) },
     },
     header,
+    callbacks.onOpenSecurity && el(doc, 'button', {
+      className: 'btn btn-secondary', attrs: { type: 'button' },
+      text: 'Security & devices', on: { click: callbacks.onOpenSecurity },
+    }),
     body,
   );
 

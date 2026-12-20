@@ -278,7 +278,7 @@ describe('renderOnboarding', () => {
     assert.match(oauthView.textContent, /ABCD-1234/);
 
     const startBtn = findButtonByText(oauthView, /Start sign-in/i);
-    assert.ok(startBtn);
+    assert.ok(startBtn && startBtn.hasAttribute('disabled'));
     click(startBtn);
 
     const codeInput = oauthView.querySelector('input[data-field="oauth-code"]');
@@ -303,7 +303,6 @@ describe('renderOnboarding', () => {
 
     assert.deepEqual(events, [
       'pi-continue',
-      'oauth-start:openai-codex',
       'oauth-code:sess-1:manual-999',
       'oauth-cancel:sess-1',
       'mode:apikey',
@@ -1390,4 +1389,102 @@ it('requires an explicit available replacement for a removed saved model', async
   assert.equal(proceed.disabled, false);
   click(proceed);
   assert.deepEqual(saved, { defaultProvider: 'anthropic', defaultModel: 'new-b' });
+});
+
+it('lets an authenticated owner reach sign-out from setup without connecting a provider', async t => {
+  const doc = createFakeDocument();
+  const root = doc.createElement('div');
+  root.id = 'app';
+  doc.body.appendChild(root);
+  const fake = createFakeTransport();
+  const actions: string[] = [];
+  fake.transport.session = async () => ({ mode: 'direct', phase: actions.length ? 'login' : 'ready', stableUrl: true });
+  fake.transport.sessionAction = async action => { actions.push(action); };
+  const app = mountTildeWebApp({ doc: doc.asDocument(), transport: fake.transport });
+  t.after(() => app.destroy());
+  await nextTurn();
+  const panel = root.querySelector('.onboarding-panel')!;
+  const settings = findButtonByText(panel, /Security & devices/);
+  assert.ok(settings);
+  click(settings);
+  assert.equal(root.querySelector('.onboarding-panel'), null);
+  assert.equal(findButtonByText(root, /^Security & devices$/)?.getAttribute('aria-current'), 'page');
+  click(findButtonByText(root, /^Sign out$/)!);
+  await nextTurn();
+  assert.deepEqual(actions, ['logout']);
+  assert.match(root.textContent, /Sign in/);
+  assert.equal(root.querySelector('.workspace'), null);
+});
+
+it('retires superseded OAuth starts, codes and late events within one workspace', async t => {
+  const doc = createFakeDocument();
+  const root = doc.createElement('div');
+  root.id = 'app';
+  doc.body.appendChild(root);
+  const fake = createFakeTransport();
+  const call = fake.transport.call;
+  let rejectCode!: (error: Error) => void;
+  const starts: Array<(id: string) => void> = [];
+  fake.transport.call = async (method, params) => {
+    if (method === 'auth.listProviders') return makeProviders().map(p => ({ ...p, supportsOAuth: true })) as never;
+    if (method === 'config.get') return {} as never;
+    if (method === 'auth.submitOAuthCode') {
+      return new Promise<never>((_, reject) => { rejectCode = reject; });
+    }
+    if (method === 'auth.startOAuth') {
+      const sessionId = await new Promise<string>(resolve => starts.push(resolve));
+      return { sessionId, instructions: 'Sign in with ' + sessionId, acceptsManualCode: true } as never;
+    }
+    return call(method, params);
+  };
+  const app = mountTildeWebApp({ doc: doc.asDocument(), transport: fake.transport });
+  t.after(() => app.destroy());
+  await nextTurn();
+  assert.equal(findButtonByText(root, /Security & devices/), undefined);
+  const select = () => root.querySelector('select[aria-label="OAuth provider"]')!;
+  const change = (id: string) => {
+    select().value = id;
+    select().dispatchEvent(new FakeEvent('change'));
+  };
+  const start = () => click(root.querySelector('[data-action="oauth-start"]')!);
+  const cancelled = () => fake.rpcCalls.filter(c => c.method === 'auth.cancelOAuth').map(c => c.params);
+  start();
+  start();
+  assert.equal(starts.length, 1);
+  change('anthropic');
+  start();
+  starts[1]!('live');
+  await nextTurn();
+  starts[0]!('obsolete');
+  await nextTurn();
+  assert.deepEqual(cancelled(), [{ sessionId: 'obsolete' }]);
+  assert.match(root.textContent, /Sign in with live/);
+  assert.doesNotMatch(root.textContent, /obsolete/);
+  root.querySelector('[data-field="oauth-code"]')!.value = 'synthetic';
+  click(root.querySelector('[data-action="oauth-submit-code"]')!);
+  change('openai-codex');
+  assert.equal(root.querySelector('.oauth-card'), null);
+  assert.deepEqual(cancelled().at(-1), { sessionId: 'live' });
+  start();
+  starts[2]!('current');
+  await nextTurn();
+  rejectCode(new Error('stale failure'));
+  const late = { providerId: 'anthropic', sessionId: 'live', timestamp: new Date().toISOString() };
+  fake.emitEvent({ type: 'oauth_completed', ...late });
+  fake.emitEvent({ type: 'oauth_failed', ...late, error: 'stale failure' });
+  await nextTurn();
+  assert.equal(select().value, 'openai-codex');
+  assert.match(root.textContent, /Sign in with current/);
+  assert.doesNotMatch(root.textContent, /stale failure/);
+  click(root.querySelector('[data-auth-mode="apikey"]')!);
+  assert.deepEqual(cancelled().at(-1), { sessionId: 'current' });
+  fake.emitEvent({ type: 'oauth_failed', ...late, sessionId: 'current', providerId: 'openai-codex', error: 'cancelled' });
+  click(root.querySelector('[data-auth-mode="oauth"]')!);
+  assert.equal(root.querySelector('.oauth-card'), null);
+  start();
+  starts[3]!('final');
+  await nextTurn();
+  fake.emitEvent({ type: 'oauth_completed', ...late, sessionId: 'final', providerId: 'openai-codex' });
+  await nextTurn();
+  assert.match(root.textContent, /Signed in to openai-codex/);
 });

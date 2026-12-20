@@ -524,6 +524,19 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
   let localBaseUrl = '';
   let localError: string | undefined;
   let oauthView: OnboardingOAuthViewState | undefined;
+  let oauthStart: symbol | undefined;
+
+  function cancelOAuth(sessionId: string) {
+    void transport.call('auth.cancelOAuth', { sessionId }).catch(() => undefined);
+  }
+
+  function retireOAuth() {
+    const previous = oauthView;
+    oauthStart = undefined;
+    oauthView = undefined;
+    store.dispatch({ type: 'oauth_cleared' });
+    if (previous?.status === 'pending') cancelOAuth(previous.sessionId);
+  }
 
   const isDocHidden = (): boolean => Boolean((doc as { hidden?: boolean }).hidden);
 
@@ -1030,10 +1043,12 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
   let section: string | undefined;
   let version: string | undefined;
   let managingProvider = false;
-  function returnToProviders() {
+  function openSettingsFromSetup(target = 'Providers') {
+    retireOAuth();
     managingProvider = false;
+    onboardingStep = 1;
     store.dispatch({ type: 'onboarding_set', open: false });
-    section = 'Providers';
+    section = target;
     store.dispatch({ type: 'settings_set', open: true });
   }
   const renderSettingsSlot = (state: WebAppState): void => {
@@ -1068,10 +1083,9 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
             managingProvider = true;
             onboardingStep = 1;
             onboardingAuthError = undefined;
-            oauthView = undefined;
+            retireOAuth();
             onboardingProviderId = provider?.providerId;
             onboardingAuthMode = provider && (!provider.supportsOAuth || provider.authType === 'api_key') ? 'apikey' : 'oauth';
-            store.dispatch({ type: 'oauth_cleared' });
             store.dispatch({ type: 'settings_set', open: false });
             store.dispatch({ type: 'onboarding_set', open: true });
           },
@@ -1180,12 +1194,9 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
       onboardingSlot.appendChild(
         renderOnboarding(doc, state, {
           step: onboardingStep,
-          onReturn: managingProvider ? () => {
-            if (oauthView?.status === 'pending') void transport.call('auth.cancelOAuth', { sessionId: oauthView.sessionId }).catch(() => undefined);
-            oauthView = undefined;
-            store.dispatch({ type: 'oauth_cleared' });
-            returnToProviders();
-          } : undefined,
+          onReturn: managingProvider ? () => openSettingsFromSetup() : undefined,
+          onOpenSecurity: session.phase === 'ready' ? () => openSettingsFromSetup('Security & devices') : undefined,
+          oauthStarting: !!oauthStart,
           authMode: onboardingAuthMode,
           piAuth: onboardingPiAuth,
           selectedProviderId: onboardingProviderId,
@@ -1198,6 +1209,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
           oauth: oauthView,
           saving: onboardingSaving,
           onSelectAuthMode: (mode) => {
+            if (mode !== onboardingAuthMode) retireOAuth();
             onboardingAuthMode = mode;
             onboardingAuthError = undefined;
             if (mode === 'apikey') {
@@ -1221,6 +1233,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
             renderOnboardingSlot(store.getState());
           },
           onContinueWithPiAuth: () => {
+            retireOAuth();
             const current = store.getState();
             const piProviderId = onboardingPiAuth?.providers[0];
             if (!piProviderId) {
@@ -1241,6 +1254,8 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
             void handleContinueToStep2(piProviderId, defaultModel);
           },
           onSelectProvider: (providerId) => {
+            retireOAuth();
+            onboardingAuthError = undefined;
             onboardingProviderId = providerId;
             const match = store.getState().providers.find((p) => p.providerId === providerId);
             onboardingModelId = match?.defaultModel ?? match?.models?.[0];
@@ -1250,51 +1265,49 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
             onboardingModelId = modelId;
           },
           onStartOAuth: (providerId) => {
+            if (oauthStart || oauthView?.status === 'pending') return;
+            retireOAuth();
+            const attempt = Symbol();
+            oauthStart = attempt;
             onboardingAuthError = undefined;
             onboardingProviderId = providerId;
+            renderOnboardingSlot(store.getState());
             void transport
               .call('auth.startOAuth', { providerId })
               .then((res) => {
-                if (destroyed) {
+                if (destroyed) return;
+                // The user can switch providers before the daemon returns a session ID.
+                if (oauthStart !== attempt) {
+                  cancelOAuth(res.sessionId);
                   return;
                 }
-                oauthView = {
-                  sessionId: res.sessionId,
-                  providerId,
-                  authUrl: res.authUrl,
-                  deviceCode: res.deviceCode,
-                  instructions: res.instructions,
-                  acceptsManualCode: res.acceptsManualCode,
-                  status: 'pending',
-                };
+                oauthStart = undefined;
+                oauthView = { ...res, providerId, status: 'pending' };
                 store.dispatch({ type: 'oauth_started', sessionId: res.sessionId, providerId });
-                renderOnboardingSlot(store.getState());
               })
               .catch((err: unknown) => {
+                if (destroyed || oauthStart !== attempt) return;
+                oauthStart = undefined;
                 onboardingAuthError = errorMessage(err);
                 renderOnboardingSlot(store.getState());
               });
           },
           onSubmitOAuthCode: (sessionId, code) => {
+            if (oauthView?.sessionId !== sessionId || oauthView.status !== 'pending') return;
             onboardingAuthError = undefined;
             void transport
               .call('auth.submitOAuthCode', { sessionId, code })
               .catch((err: unknown) => {
+                if (destroyed || oauthView?.sessionId !== sessionId || oauthView.status !== 'pending') return;
                 onboardingAuthError = errorMessage(err);
                 renderOnboardingSlot(store.getState());
               });
           },
           onCancelOAuth: (sessionId) => {
-            void transport
-              .call('auth.cancelOAuth', { sessionId })
-              .finally(() => {
-                if (destroyed) {
-                  return;
-                }
-                oauthView = undefined;
-                store.dispatch({ type: 'oauth_cleared' });
-                renderOnboardingSlot(store.getState());
-              });
+            if (oauthView?.sessionId === sessionId) {
+              onboardingAuthError = undefined;
+              retireOAuth();
+            }
           },
           onSubmitApiKey: (providerId, apiKey) => {
             onboardingAuthError = undefined;
@@ -1303,7 +1316,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
               .call('auth.setApiKey', { providerId, apiKey })
               .then(async () => {
                 await refreshProviders();
-                if (managingProvider && !destroyed) returnToProviders();
+                if (managingProvider && !destroyed) openSettingsFromSetup();
               })
               .catch((err: unknown) => {
                 onboardingAuthError = errorMessage(err);
@@ -1388,7 +1401,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
                 onboardingModelId = candidate.modelId;
                 store.dispatch({ type: 'config_updated', config: updated });
                 await refreshProviders();
-                if (managingProvider) returnToProviders();
+                if (managingProvider) openSettingsFromSetup();
                 else store.dispatch({ type: 'onboarding_set', open: true });
               })
               .catch((err: unknown) => {
@@ -1405,6 +1418,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
               renderOnboardingSlot(store.getState());
               return;
             }
+            retireOAuth();
             void handleContinueToStep2(defaultProvider, defaultModel);
           },
           onBackToStep1: () => {
@@ -1491,10 +1505,9 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
     store.dispatch({ type: 'transport_status', status, detail });
     if (status === 'reconnecting' || status === 'disconnected') {
       refreshRevision++;
-      if (oauthView?.status === 'pending') {
-        oauthView = undefined;
-        store.dispatch({ type: 'oauth_cleared' });
+      if (oauthStart || oauthView?.status === 'pending') {
         onboardingAuthError = 'Sign-in interrupted. Start sign-in again to continue.';
+        retireOAuth();
       }
       connecting();
     }
@@ -1507,21 +1520,17 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
     }
   });
   const unsubEvents = transport.onEvent((event) => {
-    store.dispatch({ type: 'event', event });
-    if (event.type === 'oauth_completed') {
-      if (oauthView && oauthView.sessionId === event.sessionId) {
-        oauthView = { ...oauthView, status: 'completed', error: undefined };
-      }
-      onboardingProviderId = event.providerId;
-      void refreshProviders().then(() => renderOnboardingSlot(store.getState()));
-    } else if (event.type === 'oauth_failed') {
-      if (oauthView && oauthView.sessionId === event.sessionId) {
-        oauthView = { ...oauthView, status: 'failed', error: event.error };
-      }
-      renderOnboardingSlot(store.getState());
-    } else {
-      emitBrowserNotification(event);
+    if (event.type === 'oauth_completed' || event.type === 'oauth_failed') {
+      if (oauthView?.status !== 'pending' || oauthView.sessionId !== event.sessionId ||
+          oauthView.providerId !== event.providerId) return;
+      onboardingAuthError = undefined;
+      oauthView = event.type === 'oauth_completed'
+        ? { ...oauthView, status: 'completed' }
+        : { ...oauthView, status: 'failed', error: event.error };
     }
+    store.dispatch({ type: 'event', event });
+    if (event.type === 'oauth_completed') void refreshProviders();
+    else emitBrowserNotification(event);
   });
 
   doc.addEventListener('visibilitychange', onVisibilityChange);
