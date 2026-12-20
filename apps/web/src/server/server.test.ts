@@ -906,3 +906,52 @@ it('authorizes before daemon connection and disconnects only invalidated devices
   assert.ok(fake.connections.every(c => c.closed));
   assert.match((await open(b)).statusLine, /401/);
 });
+
+it('serializes competing starts, reaps stale locks and refuses corrupt storage', async () => {
+  const { paths, server } = await setupServer();
+  await server.stop();
+  await fs.writeFile(paths.webLockPath, JSON.stringify({ pid: process.pid, starttime: '0' }), { mode: 0o600 });
+  const other = createWebBridgeServer({ paths, notifications: false });
+  cleanupFns.push(() => other.stop());
+  const results = await Promise.allSettled([server.start(), other.start()]);
+  assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
+  await Promise.all([server.stop(), other.stop()]);
+  await fs.unlink(paths.webAccessMarkerPath);
+  await assert.rejects(server.start());
+  await assert.rejects(fs.stat(paths.webStatePath), { code: 'ENOENT' });
+});
+
+it('honors saved policy and isolates control even on spoofed loopback requests', async () => {
+  const { server, paths } = await setupServer();
+  const port = server.port;
+  await server.stop();
+  const { withStoppedWebStore, resolveWebPolicy, readWebState } = await import('./index.js');
+  const Host = 'owner.example';
+  await withStoppedWebStore(paths, store => store.setPolicy(resolveWebPolicy({ port, publicUrl: 'https://' + Host })));
+  await server.start();
+  assert.equal(server.port, port);
+  const control = (await readWebState(paths))!.controlPort!;
+  assert.ok(control && control !== port);
+  await assert.rejects(withStoppedWebStore(paths, () => undefined));
+  const path = '/api/internal/shutdown';
+  const Authorization = 'Bearer ' + server.adminSecret;
+  assert.equal((await rawHttpRequest(port, { path, method: 'POST', headers: { Authorization } })).status, 421);
+  assert.equal((await rawHttpRequest(port, { path, method: 'POST', headers: { Host, Authorization } })).status, 404);
+  assert.equal((await rawHttpRequest(control, { path: '/' })).status, 404);
+  assert.equal((await rawHttpRequest(control, { path, method: 'POST', headers: { Authorization, Origin: 'https://' + Host } })).status, 403);
+  assert.equal((await rawHttpRequest(control, { path: '/api/health' })).status, 200);
+  await server.stop();
+  await assert.rejects(rawHttpRequest(control, { path: '/' }));
+  const blocker = http.createServer();
+  await new Promise<void>(resolve => blocker.listen(port, '127.0.0.1', resolve));
+  try {
+    await assert.rejects(server.start(), { code: 'EADDRINUSE' });
+    assert.equal(await readWebState(paths), undefined);
+  } finally { blocker.close(); }
+  await withStoppedWebStore(paths, store => store.setPolicy(resolveWebPolicy({
+    port, bind: '192.0.2.77', allowInsecureHttp: true,
+  })));
+  const missing = createWebBridgeServer({ paths, networkInterfaces: () => ({}) });
+  await assert.rejects(missing.start(), /unavailable/);
+  assert.equal(await readWebState(paths), undefined);
+});

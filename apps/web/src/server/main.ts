@@ -3,7 +3,7 @@ import { resolveRuntimePaths } from '@tilde/protocol';
 import { createWebBridgeServer, type WebBridgeServer } from './server.js';
 
 interface CliOptions {
-  port: number;
+  port?: number;
   notifications: boolean;
   help: boolean;
 }
@@ -16,7 +16,7 @@ function printHelp(): void {
       'Usage: tilde-web [options]',
       '',
       'Options:',
-      '  --port <n>          Port on 127.0.0.1 to listen on (default: 0)',
+      '  --port <n>          Local port (defaults to saved configuration)',
       '  --no-notifications  Disable best-effort desktop notifications',
       '  -h, --help          Print help and exit',
       '',
@@ -36,7 +36,7 @@ function parsePort(raw: string): number {
 }
 
 function parseArgs(argv: string[]): CliOptions {
-  let port = 0;
+  let port: number | undefined;
   let notifications = true;
   let help = false;
 

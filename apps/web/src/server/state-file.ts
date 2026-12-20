@@ -10,6 +10,9 @@ const MAX_STATE_FILE_BYTES = 64 * 1024;
 export interface WebRuntimeState {
   pid: number;
   port: number;
+  controlPort?: number;
+  mode?: 'local' | 'proxy' | 'direct';
+  url?: string;
   adminSecret: string;
   startedAt: string;
   version: string;
@@ -79,7 +82,24 @@ function parseWebRuntimeState(raw: string): WebRuntimeState | undefined {
   ) {
     return undefined;
   }
+  const { controlPort, mode, url } = obj;
+  if (controlPort !== undefined && (typeof controlPort !== 'number' ||
+      !Number.isInteger(controlPort) || controlPort < 1 || controlPort > 65535)) return undefined;
+  if (mode !== undefined && mode !== 'local' && mode !== 'proxy' && mode !== 'direct') return undefined;
+  if ((mode === 'proxy' || mode === 'direct') && (!controlPort || !url)) return undefined;
+  if (url !== undefined) {
+    if (typeof url !== 'string') return undefined;
+    try {
+      const parsed = new URL(url);
+      if (parsed.origin !== url || parsed.protocol !== (mode === 'proxy' ? 'https:' : 'http:')) return undefined;
+      if (mode !== 'proxy' && (Number(parsed.port || 80) !== obj.port ||
+          (mode !== 'direct' && parsed.hostname !== '127.0.0.1'))) return undefined;
+    } catch { return undefined; }
+  }
   return {
+    ...(controlPort !== undefined && { controlPort }),
+    ...(mode && { mode }),
+    ...(url && { url }),
     pid: obj.pid,
     port: obj.port,
     adminSecret: obj.adminSecret,

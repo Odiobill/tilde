@@ -1,6 +1,8 @@
 import { constants as fsConstants, readFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import http from 'node:http';
+import { networkInterfaces } from 'node:os';
+import { acquireWebLock } from './web-lock.js';
 import path from 'node:path';
 import type { Duplex } from 'node:stream';
 import { fileURLToPath } from 'node:url';
@@ -23,7 +25,7 @@ import {
   validBrowserRequest,
   WebAuthStore,
 } from './security.js';
-import { removeWebState, writeWebState } from './state-file.js';
+import { readWebState, removeWebState, writeWebState } from './state-file.js';
 import { acceptWebSocketUpgrade, WebSocketHandshakeError, type WebSocketConnection } from './ws.js';
 
 const LOOPBACK_HOST = '127.0.0.1';
@@ -90,7 +92,7 @@ const DEFAULT_VERSION = readPackageVersion();
 
 export interface WebBridgeServer {
   readonly port: number;
-  readonly host: '127.0.0.1';
+  readonly host: string;
   readonly url: string;
   readonly adminSecret: string;
   start(): Promise<void>;
@@ -100,7 +102,9 @@ export interface WebBridgeServer {
 export interface CreateWebBridgeServerOptions {
   paths: RuntimePaths;
   policy?: WebPolicy;
+  /** Isolated fixtures only. Uses ephemeral loopback without runtime files. */
   accessStore?: AccessStore;
+  networkInterfaces?: typeof networkInterfaces;
   port?: number;
   publicDir?: string;
   clientDistDir?: string;
@@ -190,7 +194,7 @@ function collectSensitiveRpcInputs(method: TildeRpcMethod, params: unknown): str
 }
 
 /**
- * Creates the hardened `127.0.0.1` HTTP + WebSocket bridge server for the Tilde web UI.
+ * Creates the hardened HTTP + WebSocket bridge server for the Tilde web UI.
  */
 export function createWebBridgeServer(options: CreateWebBridgeServerOptions): WebBridgeServer {
   const requestedPort = options.port ?? 0;
@@ -204,12 +208,12 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
   const shouldWriteState = options.writeState ?? true;
   const version = options.version ?? DEFAULT_VERSION;
 
-  const policy = options.policy ? validateWebPolicy(options.policy) : resolveWebPolicy({ port: requestedPort });
-  const remote = policy.mode !== 'local';
-  const store = options.accessStore;
-  if (remote && (!store || JSON.stringify(store.policy) !== JSON.stringify(policy))) {
-    throw new Error('Matching access store required');
-  }
+  let policy = resolveWebPolicy({ port: requestedPort });
+  let remote = false;
+  let store: AccessStore | undefined;
+  let release: (() => Promise<void>) | undefined;
+  let controlPort: number | undefined;
+  if (options.accessStore && shouldWriteState) throw new Error('Test stores require writeState: false');
   const origin = () => policy.origin ?? `http://${LOOPBACK_HOST}:${boundPort}`;
   let sessions: Sessions | undefined;
   const authStore = new WebAuthStore();
@@ -519,6 +523,16 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
       return;
     }
 
+    handleControl(req, res);
+  };
+
+  const handleControl = (req: http.IncomingMessage, res: http.ServerResponse): void => {
+    const pathname = extractRawPathname(req.url);
+    const method = req.method;
+    if (remote && countRawHeader(req, 'origin')) {
+      sendError(res, 403, 'Origin header is forbidden on internal routes');
+      return;
+    }
     // Liveness probe for the CLI bridge manager.
     if (pathname === '/api/health') {
       if (method !== 'GET') {
@@ -530,7 +544,9 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
     }
 
     // Internal daemon/CLI control endpoints.
-    if (pathname === '/api/internal/shutdown') {
+    const purpose = pathname === '/api/internal/setup-code' ? 'claim'
+      : pathname === '/api/internal/reset-password' ? 'reset' : undefined;
+    if (pathname === '/api/internal/shutdown' || (remote && purpose)) {
       const auth = hasValidInternalAuth(req);
       if (!auth.ok) {
         sendError(res, auth.status, auth.message);
@@ -538,6 +554,14 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
       }
       if (method !== 'POST') {
         sendError(res, 405, 'Method not allowed');
+        return;
+      }
+      if (purpose) {
+        try {
+          sendJson(res, 200, { code: store!.issueCode(purpose) });
+        } catch {
+          sendError(res, 409, 'Cannot issue code for current owner state');
+        }
         return;
       }
       sendJson(res, 200, { ok: true });
@@ -840,6 +864,7 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
   };
 
   const httpServer = http.createServer((req, res) => {
+    if (!listening) return sendError(res, 503, 'Unavailable');
     void handleHttpRequest(req, res).catch(() => {
       if (!res.headersSent) {
         sendError(res, 500, 'Internal server error');
@@ -851,7 +876,66 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
 
   // Keep the HTTP byte cap, but never silently truncate duplicate security headers.
   httpServer.maxHeadersCount = 0;
-  httpServer.on('upgrade', handleUpgrade);
+  httpServer.on('upgrade', (req, socket, head) => {
+    if (!listening) socket.destroy();
+    else handleUpgrade(req, socket, head);
+  });
+
+  const control = http.createServer((req, res) => {
+    if (!listening) return sendError(res, 503, 'Unavailable');
+    if (countRawHeader(req, 'host') !== 1 || req.headers.host !== `127.0.0.1:${controlPort}`) {
+      return sendError(res, 421, 'Invalid Host header');
+    }
+    handleControl(req, res);
+  });
+  control.maxHeadersCount = 0;
+  control.on('upgrade', (_req, socket) => socket.destroy());
+
+  const listen = async (server: http.Server, host: string, port: number): Promise<number> => {
+    await new Promise<void>((resolve, reject) => {
+      const failed = (err: Error) => {
+        server.off('listening', ready);
+        reject(err);
+      };
+      const ready = () => {
+        server.off('error', failed);
+        resolve();
+      };
+      server.once('error', failed);
+      server.once('listening', ready);
+      server.listen(port, host);
+    });
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Expected TCP address');
+    return address.port;
+  };
+
+  const cleanup = async (): Promise<void> => {
+    listening = false;
+    await Promise.all([httpServer, control].map(async server => {
+      if (!server.listening) return;
+      await new Promise<void>(resolve => {
+        server.close(() => resolve());
+        server.closeAllConnections();
+      });
+    }));
+    try {
+      if (wroteState) {
+        wroteState = false;
+        await removeWebState(options.paths, process.pid);
+      }
+    } finally {
+      try {
+        sessions?.close();
+        sessions = undefined;
+        if (!options.accessStore) store?.close();
+        store = undefined;
+      } finally {
+        await release?.();
+        release = undefined;
+      }
+    }
+  };
 
   const start = (): Promise<void> => {
     if (listening) {
@@ -866,7 +950,31 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
         await stopPromise.catch(() => undefined);
       }
       stopping = false;
-      if (remote && store) {
+      if (options.accessStore) {
+        store = options.accessStore;
+      } else {
+        release = await acquireWebLock(options.paths);
+        const stale = await readWebState(options.paths);
+        if (stale) await removeWebState(options.paths, stale.pid);
+        const { openAccessStore } = await import('./access-store.js');
+        store = await openAccessStore(options.paths);
+      }
+      policy = store.policy;
+      if (options.policy && JSON.stringify(validateWebPolicy(options.policy)) !== JSON.stringify(policy)) {
+        throw new Error('Saved web policy does not match requested policy');
+      }
+      remote = policy.mode !== 'local';
+      if (options.port !== undefined && requestedPort !== policy.port) {
+        if (remote) throw new Error('Port conflicts with saved network policy');
+        policy = resolveWebPolicy({ port: requestedPort });
+      }
+      if (!options.accessStore && policy.mode === 'direct') {
+        const addresses = Object.values((options.networkInterfaces ?? networkInterfaces)()).flat();
+        if (!addresses.some(addr => addr?.family === 'IPv4' && !addr.internal && addr.address === policy.bind)) {
+          throw new Error(`Saved web address ${policy.bind} unavailable. Check network configuration.`);
+        }
+      }
+      if (remote) {
         sessions = createSessions(store, policy);
         sessions.onInvalidated(ids => {
           for (const client of wsClients) {
@@ -875,55 +983,37 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
         });
       }
 
-      await new Promise<void>((resolve, reject) => {
-        const onError = (err: Error): void => {
-          httpServer.off('listening', onListening);
-          reject(err);
-        };
-        const onListening = (): void => {
-          httpServer.off('error', onError);
-          const addr = httpServer.address();
-          if (!addr || typeof addr === 'string') {
-            reject(new Error('Expected TCP loopback address after listen'));
-            return;
-          }
-          boundPort = addr.port;
-          listening = true;
-          resolve();
-        };
-        httpServer.once('error', onError);
-        httpServer.once('listening', onListening);
-        httpServer.listen(requestedPort, LOOPBACK_HOST);
-      });
-
-      if (shouldWriteState) {
-        try {
-          await writeWebState(options.paths, {
-            pid: process.pid,
-            port: boundPort,
-            adminSecret: authStore.adminSecret,
-            startedAt: new Date().toISOString(),
-            version,
-          });
-          wroteState = true;
-        } catch (err) {
-          listening = false;
-          await new Promise<void>((resolve) => {
-            httpServer.close(() => resolve());
-          });
-          throw err;
-        }
+      controlPort = remote ? await listen(control, LOOPBACK_HOST, 0) : undefined;
+      // Do not let an ephemeral control allocation take the configured proxy port.
+      if (policy.mode === 'proxy' && controlPort === policy.port) {
+        await new Promise<void>(resolve => control.close(() => resolve()));
+        controlPort = await listen(control, LOOPBACK_HOST, 0);
       }
-
+      boundPort = options.accessStore
+        ? await listen(httpServer, LOOPBACK_HOST, 0)
+        : await listen(httpServer, policy.bind, policy.port);
+      if (shouldWriteState) {
+        await writeWebState(options.paths, {
+          pid: process.pid,
+          port: boundPort,
+          controlPort,
+          mode: policy.mode,
+          url: origin(),
+          adminSecret: authStore.adminSecret,
+          startedAt: new Date().toISOString(),
+          version,
+        });
+        wroteState = true;
+      }
+      listening = true;
       if (notificationsEnabled) {
         observerBackoffMs = OBSERVER_INITIAL_BACKOFF_MS;
         void connectObserver();
       }
     })();
 
-    startPromise = run.catch(error => {
-      sessions?.close();
-      sessions = undefined;
+    startPromise = run.catch(async error => {
+      await cleanup();
       throw error;
     }).finally(() => {
       startPromise = undefined;
@@ -951,20 +1041,7 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
         client.close(1001, 'Server shutting down');
       }
       wsClients.clear();
-      sessions?.close();
-      sessions = undefined;
-
-      if (httpServer.listening) {
-        httpServer.closeAllConnections?.();
-        await new Promise<void>((resolve) => {
-          httpServer.close(() => resolve());
-        });
-      }
-
-      if (wroteState) {
-        wroteState = false;
-        await removeWebState(options.paths, process.pid).catch(() => undefined);
-      }
+      await cleanup();
     })();
 
     stopPromise = run.finally(() => {
@@ -977,9 +1054,9 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
     get port(): number {
       return boundPort;
     },
-    host: LOOPBACK_HOST,
+    get host(): string { return options.accessStore ? LOOPBACK_HOST : policy.bind; },
     get url(): string {
-      return `http://${LOOPBACK_HOST}:${boundPort}`;
+      return origin();
     },
     get adminSecret(): string {
       return authStore.adminSecret;

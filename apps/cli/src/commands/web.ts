@@ -8,6 +8,8 @@ import { isPidAlive } from '@tilde/linux';
 import { ensurePrivateDir, type RuntimePaths } from '@tilde/protocol';
 import {
   createWebBridgeServer,
+  withStoppedWebStore,
+  WebBusyError,
   readWebState,
   removeWebState,
   type WebRuntimeState,
@@ -160,6 +162,32 @@ async function probeWebHealth(
   }
 }
 
+export async function issueWebCode(paths: RuntimePaths, purpose: 'claim' | 'reset'): Promise<string> {
+  try {
+    return await withStoppedWebStore(paths, store => store.issueCode(purpose));
+  } catch (error) {
+    if (!(error instanceof WebBusyError)) throw error;
+  }
+  const state = await readWebState(paths);
+  if (!state?.controlPort || !await isWebPidAlive(state.pid)) {
+    throw new Error('Web gateway busy or unavailable');
+  }
+  const result = await loopbackHttpRequest({
+    port: state.controlPort,
+    method: 'POST',
+    path: purpose === 'claim' ? '/api/internal/setup-code' : '/api/internal/reset-password',
+    headers: { Authorization: `Bearer ${state.adminSecret}` },
+    timeoutMs: SHUTDOWN_REQUEST_TIMEOUT_MS,
+  });
+  if (result.statusCode === 200) {
+    try {
+      const { code } = JSON.parse(result.body);
+      if (typeof code === 'string' && /^[A-Z2-9]{4}(-[A-Z2-9]{4}){2}$/.test(code)) return code;
+    } catch { /* Never include control responses in diagnostics. */ }
+  }
+  throw new Error('Cannot issue code for current owner state');
+}
+
 async function requestShutdown(
   port: number,
   adminSecret: string,
@@ -306,7 +334,7 @@ async function startDetachedAndWait(
       if (state && (await isWebPidAlive(state.pid))) {
         const remaining = deadline - Date.now();
         const probeTimeout = Math.min(HEALTH_PROBE_TIMEOUT_MS, Math.max(50, remaining));
-        if (await probeWebHealth(state.port, probeTimeout)) {
+        if (await probeWebHealth(state.controlPort ?? state.port, probeTimeout)) {
           return state;
         }
       }
@@ -348,9 +376,10 @@ async function inspectExistingBridge(
     return undefined;
   }
 
-  const reachable = await probeWebHealth(state.port);
+  const reachable = await probeWebHealth(state.controlPort ?? state.port);
   if (!reachable) {
-    if (cleanUnreachable) {
+    // A slow gateway still owns its state. Modern startup cleans it under lock.
+    if (cleanUnreachable && !state.mode) {
       await removeWebState(paths, state.pid);
     }
     return undefined;
@@ -398,7 +427,7 @@ async function runStatus(ctx: CliContext, json: boolean): Promise<number> {
     return ExitCode.Error;
   }
 
-  const url = bridgeBaseUrl(state.port);
+  const url = state.url ?? bridgeBaseUrl(state.port);
   if (json) {
     ctx.stdout.write(`${JSON.stringify({ running: true, pid: state.pid, url }, null, 2)}\n`);
   } else {
@@ -425,11 +454,14 @@ async function runStop(ctx: CliContext, timeoutMs: number): Promise<number> {
   }
 
   const shutdownResult = await requestShutdown(
-    state.port,
+    state.controlPort ?? state.port,
     state.adminSecret,
     Math.min(SHUTDOWN_REQUEST_TIMEOUT_MS, timeoutMs),
   );
   let sentTerm = false;
+  if (shutdownResult === 'failed' && state.mode) {
+    throw new Error('Authenticated web shutdown failed');
+  }
   if (shutdownResult === 'failed' && state.pid !== process.pid) {
     sendSigterm(state.pid);
     sentTerm = true;
@@ -441,7 +473,7 @@ async function runStop(ctx: CliContext, timeoutMs: number): Promise<number> {
   while (true) {
     const stillRunning =
       state.pid === process.pid
-        ? await probeWebHealth(state.port, Math.min(200, Math.max(50, deadline - Date.now())))
+        ? await probeWebHealth(state.controlPort ?? state.port, Math.min(200, Math.max(50, deadline - Date.now())))
         : await isPidAlive(state.pid);
 
     if (!stillRunning) {
@@ -450,7 +482,7 @@ async function runStop(ctx: CliContext, timeoutMs: number): Promise<number> {
       return ExitCode.Ok;
     }
 
-    if (!sentTerm && state.pid !== process.pid && Date.now() >= graceDeadline) {
+    if (!state.mode && !sentTerm && state.pid !== process.pid && Date.now() >= graceDeadline) {
       sendSigterm(state.pid);
       sentTerm = true;
     }
@@ -471,7 +503,7 @@ async function runForeground(
 ): Promise<number> {
   const server = createWebBridgeServer({
     paths: ctx.paths,
-    port: cmd.port ?? 0,
+    port: cmd.port,
     env: ctx.env,
   });
 
@@ -549,7 +581,7 @@ export async function runWebCommand(
 
     writeStartOutput(ctx, cmd, {
       pid: existing.pid,
-      url: bridgeBaseUrl(existing.port),
+      url: existing.url ?? bridgeBaseUrl(existing.port),
       started: false,
     });
     return ExitCode.Ok;
@@ -562,7 +594,7 @@ export async function runWebCommand(
   const state = await startDetachedAndWait(ctx.paths, ctx.env, cmd.port, startTimeoutMs);
   writeStartOutput(ctx, cmd, {
     pid: state.pid,
-    url: bridgeBaseUrl(state.port),
+    url: state.url ?? bridgeBaseUrl(state.port),
     started: true,
   });
   return ExitCode.Ok;

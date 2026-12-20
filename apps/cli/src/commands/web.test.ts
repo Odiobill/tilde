@@ -438,3 +438,40 @@ describe('tilde web command', () => {
     }
   });
 });
+
+it('uses private control for live owner administration, status and stop', async () => {
+  const { paths, env } = await makeTestEnv();
+  const { createWebBridgeServer, resolveWebPolicy, withStoppedWebStore } = await import('@tilde/web');
+  const { issueWebCode } = await import('./web.js');
+  const server = createWebBridgeServer({ paths, notifications: false });
+  await server.start();
+  await server.stop();
+  const publicUrl = 'https://owner.example';
+  await withStoppedWebStore(paths, store => store.setPolicy(resolveWebPolicy({ port: server.port, publicUrl })));
+  const previous = await issueWebCode(paths, 'claim');
+  await server.start();
+  try {
+    const code = await issueWebCode(paths, 'claim');
+    assert.notEqual(code, previous);
+    const status = makeCtx(env, paths);
+    assert.equal(await runCli(['web', 'status', '--json'], status.ctx), ExitCode.Ok);
+    assert.equal(JSON.parse(status.getStdout()).url, publicUrl);
+    assert.ok(!status.getStdout().includes(server.adminSecret));
+    assert.equal(await runCli(['web', 'stop'], makeCtx(env, paths).ctx), ExitCode.Ok);
+  } finally { await server.stop(); }
+  await withStoppedWebStore(paths, async store => {
+    assert.throws(() => store.exchangeCode(previous));
+    const grant = store.exchangeCode(store.issueCode('claim'));
+    await store.createOwner(grant, 'synthetic owner password');
+  });
+  await server.start();
+  try {
+    await assert.rejects(issueWebCode(paths, 'claim'));
+    const reset = await issueWebCode(paths, 'reset');
+    await server.stop();
+    await withStoppedWebStore(paths, store => {
+      assert.ok(store.recovering);
+      assert.ok(store.exchangeCode(reset));
+    });
+  } finally { await server.stop(); }
+});

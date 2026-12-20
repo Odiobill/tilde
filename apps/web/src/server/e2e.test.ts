@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
+import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -252,6 +253,7 @@ describe('Web Bridge E2E', () => {
   });
 
   async function setupStack(): Promise<{
+    paths: RuntimePaths;
     bridge: WebBridgeServer;
     daemon: TestDaemonServer;
   }> {
@@ -274,8 +276,29 @@ describe('Web Bridge E2E', () => {
       await daemon.close();
       await fs.rm(tempDir, { recursive: true, force: true });
     });
-    return { bridge, daemon };
+    return { paths, bridge, daemon };
   }
+
+  it('closes the private control listener when the browser port is occupied', async t => {
+    const { bridge, paths } = await setupStack();
+    const port = bridge.port;
+    await bridge.stop();
+    const blocker = net.createServer();
+    await new Promise<void>(resolve => blocker.listen(port, '127.0.0.1', resolve));
+    t.after(() => { blocker.close(); });
+    const { withStoppedWebStore, resolveWebPolicy } = await import('./index.js');
+    await withStoppedWebStore(paths, store => store.setPolicy(resolveWebPolicy({
+      port, publicUrl: 'https://owner.example',
+    })));
+    const spy = t.mock.method(http.Server.prototype, 'listen');
+    const gateway = createWebBridgeServer({ paths, notifications: false });
+    t.after(() => gateway.stop());
+    await assert.rejects(gateway.start(), { code: 'EADDRINUSE' });
+    assert.equal(spy.mock.calls.length, 2);
+    for (const call of spy.mock.calls) assert.equal((call.this as http.Server).listening, false);
+    await assert.rejects(fs.stat(paths.webStatePath), { code: 'ENOENT' });
+    await assert.rejects(fs.stat(paths.webLockPath), { code: 'ENOENT' });
+  });
 
   it('serves /api/health, index.html, styles.css, tilde.svg, and compiled /assets/main.js with strict CSP and no-referrer headers', async () => {
     const { bridge } = await setupStack();

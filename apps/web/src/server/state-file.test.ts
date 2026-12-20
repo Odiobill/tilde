@@ -95,3 +95,14 @@ describe('state-file', () => {
     await removeWebState(paths, 12345);
   });
 });
+
+it('validates private control ports and public origins', async () => {
+  const { paths } = await makeTempPaths();
+  const state = sampleState({ mode: 'proxy', controlPort: 31234, url: 'https://owner.example' });
+  await writeWebState(paths, state);
+  assert.deepEqual(await readWebState(paths), state);
+  for (const invalid of [{ controlPort: 0 }, { controlPort: undefined }, { url: 'https://secret@owner.example' }]) {
+    await writeWebState(paths, { ...state, ...invalid });
+    assert.equal(await readWebState(paths), undefined);
+  }
+});
