@@ -10,6 +10,7 @@ import type {
   PlanCheckPayload,
   PlanDecision,
   ProviderAuthStatus,
+  ProviderCheck,
   TaskSummary,
   TildeConfig,
 } from './types.js';
@@ -48,6 +49,10 @@ export interface TildeRpcMethods {
   'auth.listProviders': {
     params: undefined;
     result: ProviderAuthStatus[];
+  };
+  'auth.checkProvider': {
+    params: { providerId: string };
+    result: ProviderCheck;
   };
   'auth.setApiKey': {
     params: { providerId: string; apiKey: string };

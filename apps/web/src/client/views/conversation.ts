@@ -387,6 +387,7 @@ export function renderConversationView(
           el(doc, 'option', {
             attrs: {
               value: opt.value,
+              disabled: opt.unavailable || undefined,
               selected: opt.value === selectedValue ? true : undefined,
             },
             text: opt.label,

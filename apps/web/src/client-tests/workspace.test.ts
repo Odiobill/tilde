@@ -682,3 +682,11 @@ it('waits for a fresh snapshot after valid wake and ignores the earlier response
   assert.doesNotMatch(root.textContent, /Obsolete snapshot/);
   assert.match(root.textContent, /Fresh snapshot/);
 });
+
+it('keeps an unavailable chat model distinct from configured alternatives', async () => {
+  const { collectModelOptions } = await import('../client/views/model-options.js');
+  const options = collectModelOptions([
+    { providerId: 'other', name: 'Other', configured: true, kind: 'builtin', models: ['new'] },
+  ], 'saved', 'old');
+  assert.match(options[1]!.label, /saved · old .*unavailable/);
+});

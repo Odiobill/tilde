@@ -1533,7 +1533,7 @@ a {
 }
 
 .settings-drawer {
-  width: min(460px, 100vw);
+  width: min(850px, 100vw);
   height: 100%;
   max-height: 100vh;
   border-radius: 0;
@@ -1679,3 +1679,19 @@ a {
   border-color: var(--color-border-strong);
 }
 .credentials .btn-accent { font-size: 1rem; font-weight: 600; }
+
+.settings-body { display: grid; grid-template-columns: minmax(170px, 235px) minmax(0, 1fr); gap: 20px; }
+.settings-navigation { display: flex; flex-direction: column; gap: 6px; }
+.settings-nav-button { text-align: left; min-height: 44px; }
+.settings-nav-button[aria-current="page"] { background: var(--color-accent-soft); color: var(--color-ink); }
+.settings-content { min-width: 0; }
+.settings-content > [hidden] { display: none; }
+.settings-back { display: none; }
+.settings-models { display: flex; flex-direction: column; gap: 10px; }
+@media (max-width: 680px) {
+  .settings-drawer { width: 100%; max-height: 100%; }
+  .settings-body { display: block; }
+  .settings-body[data-drill-down="false"] .settings-content { display: none; }
+  .settings-body[data-drill-down="true"] .settings-navigation { display: none; }
+  .settings-back { display: inline-flex; min-height: 44px; margin-bottom: 12px; }
+}

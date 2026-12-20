@@ -294,6 +294,8 @@ describe('AuthManager', () => {
         kind: 'custom',
         configured: true,
         authType: 'none',
+        hasSavedCredential: false,
+        supportsApiKey: true,
         supportsOAuth: false,
         baseUrl: `http://127.0.0.1:${addr.port}/v1`,
         models: ['llama3.2:3b'],
@@ -742,4 +744,27 @@ describe('AuthManager', () => {
     assert.equal(deviceSession.acceptsManualCode, false);
     await deviceSession.completion;
   });
+});
+
+it('checks only fixed OpenAI metadata, suppresses failures and respects environment fallback', async () => {
+  const { paths } = await makeTestPaths();
+  const requests: string[] = [];
+  const auth = new AuthManager({
+    paths, config: createConfigStore(paths), env: { OPENAI_API_KEY: 'synthetic-env' },
+    metadataFetch: async (url, init) => {
+      requests.push(String(url));
+      assert.equal(init?.redirect, 'error');
+      assert.equal(init?.method, 'GET');
+      assert.equal(init?.body, undefined);
+      if (new Headers(init?.headers).get('authorization') !== 'Bearer synthetic-key') throw Error('synthetic-env');
+      return Response.json({ object: 'list', data: [] });
+    },
+  });
+  await auth.setApiKey('openai', 'synthetic-key');
+  assert.deepEqual(await auth.checkProvider('unsupported'), { status: 'unverified' });
+  assert.deepEqual(await auth.checkProvider('openai'), { status: 'verified' });
+  await auth.removeCredential('openai');
+  assert.equal((await auth.listProviders()).find(p => p.providerId === 'openai')?.authType, 'env');
+  assert.deepEqual(await auth.checkProvider('openai'), { status: 'failed' });
+  assert.deepEqual(requests, Array(2).fill('https://api.openai.com/v1/models'));
 });

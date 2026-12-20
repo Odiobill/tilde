@@ -1,10 +1,14 @@
-import { collectModelOptions, decodeModelValue, encodeModelValue } from './model-options.js';
+import { renderModels } from './models.js';
+import { renderProviders, type ProvidersCallbacks } from './providers.js';
 import { el } from '../dom.js';
 import type { ThemePreference, WebAppState } from '../state.js';
 
 export type NotificationPermissionState = 'default' | 'granted' | 'denied' | 'unsupported';
 
-export interface SettingsCallbacks {
+export interface SettingsCallbacks extends ProvidersCallbacks {
+  section?: string;
+  onSectionChange?(section: string): void;
+  version?: string;
   security?: HTMLElement;
   memoryDraft?: string;
   memorySaving?: boolean;
@@ -88,49 +92,6 @@ export function renderSettingsDrawer(
       saveMemoryBtn.disabled = true;
     }
     callbacks.onMemoryDraftChange(memoryTextarea.value);
-  });
-
-  const modelOptions = collectModelOptions(state.providers, state.config?.defaultProvider, state.config?.defaultModel);
-  const selectedModelValue =
-    state.config?.defaultProvider && state.config.defaultModel
-      ? encodeModelValue(state.config.defaultProvider, state.config.defaultModel)
-      : modelOptions[0]?.value ?? '';
-
-  const modelSelect = el(
-    doc,
-    'select',
-    {
-      className: 'input',
-      attrs: {
-        'aria-label': 'Default provider and model',
-        disabled: modelOptions.length === 0 ? true : undefined,
-      },
-      dataset: { field: 'settings-model' },
-    },
-    ...(modelOptions.length > 0
-      ? modelOptions.map((opt) =>
-          el(doc, 'option', {
-            attrs: {
-              value: opt.value,
-              selected: opt.value === selectedModelValue ? true : undefined,
-            },
-            text: opt.label,
-          }),
-        )
-      : [el(doc, 'option', { attrs: { value: '' }, text: 'No models configured' })]),
-  );
-  for (const child of modelSelect.children) {
-    const opt = child as HTMLOptionElement;
-    if (opt.value === '') {
-      opt.value = opt.getAttribute('value') ?? '';
-    }
-  }
-  modelSelect.value = selectedModelValue;
-  modelSelect.addEventListener('change', () => {
-    const decoded = decodeModelValue(modelSelect.value);
-    if (decoded) {
-      callbacks.onSelectDefaultModel(decoded.providerId, decoded.modelId);
-    }
   });
 
   const themeOptions: Array<{ value: ThemePreference; label: string }> = [
@@ -264,7 +225,7 @@ export function renderSettingsDrawer(
       doc,
       'div',
       { className: 'settings-section-header' },
-      el(doc, 'h3', { className: 'section-heading', text: 'Model & provider' }),
+      el(doc, 'h3', { className: 'section-heading', text: 'Models' }),
       el(doc, 'button', {
         className: 'btn btn-ghost',
         attrs: { type: 'button' },
@@ -273,7 +234,7 @@ export function renderSettingsDrawer(
         on: { click: () => callbacks.onRerunSetup() },
       }),
     ),
-    modelSelect,
+    renderModels(doc, state, callbacks.onSelectDefaultModel),
   );
 
   const appearanceSection = el(
@@ -318,6 +279,43 @@ export function renderSettingsDrawer(
     ),
   );
 
+  const sections: Array<[string, HTMLElement]> = [
+    ['Providers', renderProviders(doc, state, callbacks)],
+    ['Models', modelSection],
+    ['Machine & memory', el(doc, 'div', {}, profileSection, memorySection)],
+    ['Appearance & notifications', appearanceSection],
+    ['Security & devices', el(doc, 'section', { className: 'settings-section' }, callbacks.security ?? el(doc, 'p', { text: 'Local session' }))],
+    ['About', el(doc, 'section', { className: 'settings-section' },
+      el(doc, 'h3', { className: 'section-heading', text: 'About Tilde' }),
+      el(doc, 'p', { text: `Version ${callbacks.version ?? 'Unavailable'}` }),
+      el(doc, 'p', { text: `Server: ${state.profile?.hostname ?? 'Unknown'}` }),
+      el(doc, 'p', { text: `Connection: ${state.transportStatus}` }),
+    )],
+  ];
+  const navigation = el(doc, 'nav', { className: 'settings-navigation', attrs: { 'aria-label': 'Settings sections' } });
+  const content = el(doc, 'div', { className: 'settings-content' });
+  const body = el(doc, 'div', { className: 'settings-body' }, navigation, content);
+  const back = el(doc, 'button', { className: 'btn btn-secondary settings-back', attrs: { type: 'button' }, text: 'Back' });
+  content.appendChild(back);
+  const buttons = sections.map(([title, panel]) => {
+    const button = el(doc, 'button', { className: 'btn btn-ghost settings-nav-button', attrs: { type: 'button' }, text: title });
+    navigation.appendChild(button);
+    content.appendChild(panel);
+    button.addEventListener('click', () => selectSection(title));
+    return button;
+  });
+  function selectSection(section: string, notify = true): void {
+    body.dataset.drillDown = section ? 'true' : 'false';
+    const selected = section || sections[0][0];
+    sections.forEach(([title, panel], index) => {
+      panel.hidden = title !== selected;
+      buttons[index].setAttribute('aria-current', title === selected ? 'page' : 'false');
+    });
+    if (notify) callbacks.onSectionChange?.(section);
+  }
+  back.addEventListener('click', () => selectSection(''));
+  selectSection(callbacks.section ?? '', false);
+
   const drawer = el(
     doc,
     'aside',
@@ -342,11 +340,7 @@ export function renderSettingsDrawer(
         on: { click: () => callbacks.onClose() },
       }),
     ),
-    callbacks.security,
-    memorySection,
-    profileSection,
-    modelSection,
-    appearanceSection,
+    body,
   );
 
   const backdrop = el(

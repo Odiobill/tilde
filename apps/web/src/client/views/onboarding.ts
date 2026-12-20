@@ -23,6 +23,7 @@ export interface OnboardingOAuthViewState {
 
 export interface OnboardingCallbacks {
   step: OnboardingStep;
+  onReturn?(): void;
   authMode?: OnboardingAuthMode;
   piAuth?: PiAuthStatus;
   selectedProviderId?: string;
@@ -191,7 +192,7 @@ function renderStep1(
     }),
   ];
 
-  if (callbacks.piAuth?.found && callbacks.piAuth.providers.length > 0) {
+  if (!callbacks.onReturn && callbacks.piAuth?.found && callbacks.piAuth.providers.length > 0) {
     children.push(
       el(
         doc,
@@ -335,6 +336,9 @@ function renderStep1(
             dataset: { status: oauth.status },
           },
           el(doc, 'p', { className: 'oauth-instructions', text: oauth.instructions }),
+          oauth.status === 'pending' && !oauth.deviceCode
+            ? el(doc, 'p', { className: 'section-hint', text: 'If sign-in redirects to localhost, use the manual code option if offered, or run tilde setup on the server.' })
+            : null,
           safeUrl
             ? el(doc, 'a', {
                 className: 'oauth-link',
@@ -418,7 +422,7 @@ function renderStep1(
         className: 'input',
         attrs: { 'aria-label': 'API key provider' },
       },
-      ...providers.map((provider) =>
+      ...providers.filter(p => p.supportsApiKey !== false).map((provider) =>
         el(doc, 'option', {
           attrs: {
             value: provider.providerId,
@@ -596,6 +600,11 @@ function renderStep1(
     );
   }
 
+  if (callbacks.onReturn) {
+    children.push(el(doc, 'button', { className: 'btn btn-secondary', attrs: { type: 'button' },
+      text: 'Back to providers', on: { click: callbacks.onReturn } }));
+    return el(doc, 'div', { className: 'onboarding-step' }, ...children);
+  }
   const activeProvider = providers.find((p) => p.providerId === activeProviderId);
   const availableModels =
     activeProvider?.models ?? (activeProvider?.defaultModel ? [activeProvider.defaultModel] : []);
@@ -817,9 +826,9 @@ export function renderOnboarding(
       el(doc, 'h2', {
         className: 'panel-title',
         id: 'onboarding-title',
-        text: 'Welcome to Tilde',
+        text: callbacks.onReturn ? 'Connect a provider' : 'Welcome to Tilde',
       }),
-      el(doc, 'p', { className: 'onboarding-step-label', text: stepLabel }),
+      el(doc, 'p', { className: 'onboarding-step-label', text: callbacks.onReturn ? 'Your default model stays the same.' : stepLabel }),
     ),
   );
 

@@ -1194,3 +1194,74 @@ describe('mountTildeWebApp', () => {
     app.destroy();
   });
 });
+
+it('searches configured models without losing an unavailable default', () => {
+  const doc = createFakeDocument();
+  const providers = makeProviders().map(p => ({ ...p, configured: true }));
+  const drawer = renderSettingsDrawer(doc.asDocument(), makeState({
+    providers, config: { defaultProvider: 'gone', defaultModel: 'old' },
+  }), makeSettingsCallbacks({})) as unknown as FakeElement;
+  const search = drawer.querySelector('input[type="search"]')!;
+  search.value = 'opus';
+  search.dispatchEvent(new FakeEvent('input'));
+  const select = drawer.querySelector('[data-field="settings-model"]')!;
+  assert.match(select.textContent, /gone · old .*unavailable/);
+  assert.match(select.textContent, /opus/);
+  assert.doesNotMatch(select.textContent, /gpt/);
+});
+
+it('resumes OAuth on wake, retries on socket loss and reconciles completion', async t => {
+  const doc = createFakeDocument();
+  const root = doc.createElement('div');
+  root.setAttribute('id', 'app');
+  doc.body.appendChild(root);
+  const fake = createFakeTransport();
+  const call = fake.transport.call;
+  let configured = false;
+  fake.transport.call = async (method, params) => {
+    if (method === 'auth.startOAuth') return { sessionId: 'live', instructions: 'Copy token', acceptsManualCode: true } as never;
+    if (method === 'config.get') return { defaultProvider: 'openai-codex', defaultModel: 'gpt-5' } as never;
+    if (method === 'auth.listProviders') return [{ ...makeProviders()[0], configured }] as never;
+    return call(method, params);
+  };
+  const app = mountTildeWebApp({ doc: doc.asDocument(), transport: fake.transport });
+  t.after(() => app.destroy());
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  async function visibility(hidden: boolean) {
+    Object.assign(doc, { hidden });
+    doc.dispatchEvent(new FakeEvent('visibilitychange'));
+    await tick();
+  }
+  await tick();
+  click(root.querySelector('[data-action="oauth-start"]')!);
+  await tick();
+  await visibility(true);
+  await visibility(false);
+  assert.ok(root.querySelector('[data-field="oauth-code"]'));
+  fake.emitStatus('reconnecting');
+  fake.emitStatus('connected');
+  await tick();
+  assert.equal(root.querySelector('[data-field="oauth-code"]'), null);
+  assert.match(root.textContent, /interrupted/i);
+  click(root.querySelector('[data-action="oauth-start"]')!);
+  await tick();
+  await visibility(true);
+  configured = true;
+  await visibility(false);
+  assert.equal(root.querySelector('.onboarding-panel'), null);
+});
+
+it('requires confirmation before removing a shared Pi credential and shows fallback access', async () => {
+  const doc = createFakeDocument();
+  const provider = { ...makeProviders()[1]!, configured: true, hasSavedCredential: true, authType: 'env' as const };
+  const removed: string[] = [];
+  const drawer = renderSettingsDrawer(doc.asDocument(), makeState({ providers: [provider] }), {
+    ...makeSettingsCallbacks({}), onRemoveProvider: async id => { removed.push(id); },
+  }) as unknown as FakeElement;
+  assert.match(drawer.textContent, /Environment key/);
+  click(findButtonByText(drawer, /Remove saved credential/)!);
+  assert.match(drawer.textContent, /Pi shares/);
+  assert.deepEqual(removed, []);
+  click(findButtonByText(drawer, /Confirm removal/)!);
+  assert.deepEqual(removed, [provider.providerId]);
+});

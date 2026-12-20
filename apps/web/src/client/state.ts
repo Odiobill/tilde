@@ -568,8 +568,12 @@ export function reduceState(state: WebAppState, action: WebAction): WebAppState 
     case 'hydrate': {
       const snap = action.snapshot;
       const nextConfig = snap.config ?? state.config;
-      const onboardingOpen =
-        snap.config !== undefined ? !snap.config.defaultProvider : state.onboardingOpen;
+      const provider = (snap.providers ?? state.providers).find(p => p.providerId === nextConfig?.defaultProvider);
+      const model = nextConfig?.defaultModel;
+      const usable = provider?.configured && model &&
+        (!provider.models?.length || provider.models.includes(model));
+      const onboardingOpen = snap.config === undefined ? state.onboardingOpen :
+        !usable && (!state.hydrated || state.onboardingOpen);
       return {
         ...state,
         hydrated: true,

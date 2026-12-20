@@ -418,6 +418,10 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
       optionalParamsObject(params, 'auth.listProviders');
       return await deps.auth.listProviders();
     },
+    'auth.checkProvider': async (params) => {
+      const obj = requiredParamsObject(params, 'auth.checkProvider');
+      return deps.auth.checkProvider(requireNonEmptyString(obj, 'providerId', 'auth.checkProvider'));
+    },
     'auth.setApiKey': async (params, sensitiveInputs) => {
       const obj = requiredParamsObject(params, 'auth.setApiKey');
       const providerId = requireNonEmptyString(obj, 'providerId', 'auth.setApiKey');
@@ -493,10 +497,11 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
         acceptsManualCode: Boolean(session.acceptsManualCode),
       };
     },
-    'auth.submitOAuthCode': async (params, sensitiveInputs) => {
+    'auth.submitOAuthCode': async (params, sensitiveInputs, conn) => {
       const obj = requiredParamsObject(params, 'auth.submitOAuthCode');
       const sessionId = requireNonEmptyString(obj, 'sessionId', 'auth.submitOAuthCode');
       const code = requireNonEmptyString(obj, 'code', 'auth.submitOAuthCode');
+      if (!conn.oauthSessions.has(sessionId)) return { accepted: false };
       sensitiveInputs.push(code);
       const sessionSecrets = oauthSessionSecrets.get(sessionId);
       if (sessionSecrets) {
@@ -508,6 +513,7 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
     'auth.cancelOAuth': async (params, _sensitiveInputs, conn) => {
       const obj = requiredParamsObject(params, 'auth.cancelOAuth');
       const sessionId = requireNonEmptyString(obj, 'sessionId', 'auth.cancelOAuth');
+      if (!conn.oauthSessions.has(sessionId)) return { cancelled: false };
       const cancelled = deps.auth.cancelOAuthLogin(sessionId);
       if (cancelled) {
         conn.oauthSessions.delete(sessionId);

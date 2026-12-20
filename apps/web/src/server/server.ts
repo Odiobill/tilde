@@ -47,6 +47,7 @@ const ALLOWED_RPC_METHOD_MAP: Record<TildeRpcMethod, true> = {
   'config.update': true,
   'auth.detectPi': true,
   'auth.listProviders': true,
+  'auth.checkProvider': true,
   'auth.setApiKey': true,
   'auth.removeCredential': true,
   'auth.startOAuth': true,

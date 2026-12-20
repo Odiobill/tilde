@@ -5,6 +5,7 @@ interface ModelOption {
   modelId: string;
   label: string;
   value: string;
+  unavailable?: boolean;
 }
 
 export function encodeModelValue(providerId: string, modelId: string): string {
@@ -38,7 +39,7 @@ export function collectModelOptions(
   const options: ModelOption[] = [];
   const seen = new Set<string>();
 
-  const pushOption = (providerId: string, modelId: string, providerLabel: string): void => {
+  const pushOption = (providerId: string, modelId: string, providerLabel: string, unavailable = false): void => {
     const value = encodeModelValue(providerId, modelId);
     if (seen.has(value)) {
       return;
@@ -47,7 +48,8 @@ export function collectModelOptions(
     options.push({
       providerId,
       modelId,
-      label: `${providerLabel} · ${modelId}`,
+      unavailable,
+      label: `${providerLabel} · ${modelId}${unavailable ? ' (unavailable)' : ''}`,
       value,
     });
   };
@@ -61,7 +63,7 @@ export function collectModelOptions(
   // Keep the saved choice visible even if credentials are temporarily unavailable.
   if (providerId && modelId) {
     const match = providers.find(p => p.providerId === providerId);
-    pushOption(providerId, modelId, match?.name ?? providerId);
+    pushOption(providerId, modelId, match?.name ?? providerId, true);
   }
   return options;
 }

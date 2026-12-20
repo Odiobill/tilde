@@ -48,7 +48,13 @@ export interface OAuthStartResult {
   acceptsManualCode: boolean;
 }
 
+export interface ProviderCheck {
+  status: 'verified' | 'unverified' | 'failed';
+}
+
 export interface ProviderAuthStatus {
+  hasSavedCredential?: boolean;
+  supportsApiKey?: boolean;
   providerId: string;
   name: string;
   kind: 'builtin' | 'custom';

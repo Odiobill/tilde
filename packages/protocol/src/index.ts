@@ -46,6 +46,7 @@ export type {
   PlanStatus,
   PlanStep,
   ProviderAuthStatus,
+  ProviderCheck,
   TaskSummary,
   TildeConfig,
   TildeEvent,

@@ -624,6 +624,7 @@ describe('DaemonServer & tilde-agentd IPC', () => {
     );
 
     await client.call('auth.removeCredential', { providerId: 'openai' });
+    assert.deepEqual(await client.call('auth.checkProvider', { providerId: 'other' }), { status: 'unverified' });
     const providersAfterRemove = await client.call<ProviderAuthStatus[]>('auth.listProviders');
     assert.equal(providersAfterRemove.find((p) => p.providerId === 'openai')?.configured, false);
 
@@ -1358,7 +1359,7 @@ describe('DaemonServer & tilde-agentd IPC', () => {
         authUrl: 'https://example.test/authorize',
         instructions: 'Enter code',
         acceptsManualCode: true,
-        completion: Promise.resolve(),
+        completion: new Promise<void>(() => {}),
       }),
       submitOAuthCode: (sessionId: string, code: string) => {
         if (throwOnSubmit) {
@@ -1379,6 +1380,11 @@ describe('DaemonServer & tilde-agentd IPC', () => {
 
     const client = await connectRpcClient(paths.socketPath);
 
+    await client.call('auth.startOAuth', { providerId: 'test' });
+    const other = await connectRpcClient(paths.socketPath);
+    assert.deepEqual(await other.call('auth.submitOAuthCode', { sessionId: 'oauth-sess-1', code: 'foreign' }), { accepted: false });
+    assert.deepEqual(await other.call('auth.cancelOAuth', { sessionId: 'oauth-sess-1' }), { cancelled: false });
+    await other.close();
     const accepted = await client.call<{ accepted: boolean }>('auth.submitOAuthCode', {
       sessionId: 'oauth-sess-1',
       code: 'manual-code-42',

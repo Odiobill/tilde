@@ -344,3 +344,19 @@ describe('state store', () => {
     assert.equal(store.getState().runError, undefined);
   });
 });
+
+it('checks both access and model availability before skipping setup', () => {
+  const config = { defaultProvider: 'test', defaultModel: 'old' };
+  const provider = { name: 'Test', providerId: 'test', kind: 'builtin' as const, configured: true, models: ['old'] };
+  for (const [saved, entry, open] of [
+    [{}, provider, true],
+    [{ defaultProvider: 'test' }, provider, true],
+    [config, { ...provider, configured: false }, true],
+    [config, { ...provider, models: ['new'] }, true],
+    [config, provider, false],
+  ] as const) {
+    const store = createAppStore();
+    store.dispatch({ type: 'hydrate', snapshot: { config: saved, providers: [{ ...entry, models: [...entry.models] }] } });
+    assert.equal(store.getState().onboardingOpen, open);
+  }
+});

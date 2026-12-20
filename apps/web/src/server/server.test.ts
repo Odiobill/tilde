@@ -665,6 +665,7 @@ describe('createWebBridgeServer', () => {
     let capturedAdminSecret = '';
     const { server } = await setupServer({
       handler: async (_conn, method, params) => {
+        if (method === 'auth.checkProvider') return { status: 'unverified' };
         if (method === 'auth.setApiKey') {
           const p = params as { apiKey: string };
           throw new DaemonRpcError(
@@ -687,6 +688,8 @@ describe('createWebBridgeServer', () => {
     });
     assert.ok(ws);
 
+    ws.sendJson({ jsonrpc: '2.0', id: 9, method: 'auth.checkProvider', params: { providerId: 'other' } });
+    assert.deepEqual((await ws.nextJson()).result, { status: 'unverified' });
     const apiKey = 'sk-leak-me-12345';
     ws.sendJson({
       jsonrpc: '2.0',

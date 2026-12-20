@@ -23,6 +23,7 @@ import type {
   CustomProviderConfig,
   PiAuthStatus,
   ProviderAuthStatus,
+  ProviderCheck,
   RuntimePaths,
 } from '@tilde/protocol';
 import type { ConfigStore } from './config.js';
@@ -55,6 +56,7 @@ export interface AuthManagerOptions {
   paths: RuntimePaths;
   config: ConfigStore;
   env?: NodeJS.ProcessEnv;
+  metadataFetch?: typeof fetch;
   authContext?: AuthContext;
   providersFactory?: () => Provider[];
   deviceId?: string;
@@ -239,6 +241,7 @@ interface ActiveOAuthSession {
  * Pi-compatible multi-provider auth manager backed by `~/.pi/agent/auth.json` (or configured `authFile`).
  */
 export class AuthManager {
+  private readonly metadataFetch: typeof fetch;
   private readonly paths: RuntimePaths;
   private readonly config: ConfigStore;
   private readonly authContext: AuthContext;
@@ -249,6 +252,7 @@ export class AuthManager {
   private readonly activeOAuthSessions = new Map<string, ActiveOAuthSession>();
 
   constructor(options: AuthManagerOptions) {
+    this.metadataFetch = options.metadataFetch ?? fetch;
     this.paths = options.paths;
     this.config = options.config;
     const env = options.env ?? process.env;
@@ -449,6 +453,8 @@ export class AuthManager {
         kind,
         configured,
         ...(authType ? { authType } : {}),
+        hasSavedCredential: Boolean(stored),
+        supportsApiKey: Boolean(provider.auth.apiKey),
         supportsOAuth: Boolean(provider.auth.oauth),
         ...(provider.baseUrl ? { baseUrl: provider.baseUrl } : {}),
         models: modelIds,
@@ -457,6 +463,34 @@ export class AuthManager {
     }
 
     return statuses;
+  }
+
+  async checkProvider(providerId: string): Promise<ProviderCheck> {
+    if (providerId !== 'openai') return { status: 'unverified' };
+    try {
+      const entry = (await this.resolveProviderDefinitions()).find(item => item.provider.id === providerId);
+      const base = 'https://api.openai.com/v1';
+      if (entry?.kind !== 'builtin' || entry.provider.baseUrl !== base || !entry.provider.auth.apiKey) {
+        return { status: 'unverified' };
+      }
+      const signal = AbortSignal.timeout(6000);
+      const credential = await this.createCredentialStore().read(providerId, { signal });
+      if (credential?.type === 'oauth') return { status: 'unverified' };
+      const resolved = await entry.provider.auth.apiKey.resolve({ credential, ctx: this.authContext, signal });
+      const key = resolved?.auth.apiKey;
+      if (!key) return { status: 'failed' };
+      const response = await this.metadataFetch(base + '/models', {
+        method: 'GET', signal, redirect: 'error', headers: { Authorization: 'Bearer ' + key },
+      });
+      if (!response.ok) {
+        await response.body?.cancel();
+        return { status: 'failed' };
+      }
+      const data: unknown = await response.json();
+      return { status: isPlainObject(data) && data.object === 'list' && Array.isArray(data.data) ? 'verified' : 'failed' };
+    } catch {
+      return { status: 'failed' };
+    }
   }
 
   async setApiKey(providerId: string, apiKey: string): Promise<void> {
