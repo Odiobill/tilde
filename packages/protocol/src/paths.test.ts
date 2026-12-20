@@ -45,6 +45,9 @@ describe('resolveRuntimePaths', () => {
       socketDir: '/run/user/1234/tilde',
       socketPath: '/run/user/1234/tilde/agentd.sock',
       webStatePath: '/run/user/1234/tilde/web.json',
+      webAccessPath: '/var/lib/custom-data/tilde/web-access.sqlite',
+      webAccessMarkerPath: '/etc/custom-config/tilde/web-access.json',
+      webLockPath: '/run/user/1234/tilde/web.lock',
     });
   });
 
@@ -57,6 +60,9 @@ describe('resolveRuntimePaths', () => {
     assert.equal(paths.socketDir, '/tmp/tilde-4321');
     assert.equal(paths.socketPath, '/tmp/tilde-4321/agentd.sock');
     assert.equal(paths.webStatePath, '/tmp/tilde-4321/web.json');
+    assert.equal(paths.webAccessPath, '/home/tester/.local/share/tilde/web-access.sqlite');
+    assert.equal(paths.webAccessMarkerPath, '/home/tester/.config/tilde/web-access.json');
+    assert.equal(paths.webLockPath, '/tmp/tilde-4321/web.lock');
   });
 
   it('resolves webStatePath under XDG_RUNTIME_DIR and falls back to /tmp/tilde-<uid>', () => {

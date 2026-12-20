@@ -76,12 +76,13 @@ node --test apps/web/dist/server/server.test.js
    - **Zero `innerHTML` / `outerHTML` / `insertAdjacentHTML`:** build all DOM nodes safely via `dom.ts` (`textContent`) and `markdown.ts` (strict `http:`/`https:` link allowlist). `apps/web/src/client-tests/fake-dom.ts` enforces this by throwing on unsafe HTML sinks.
    - Keep frontend code talking exclusively through `TildeTransport` (`apps/web/src/client/transport.ts`) so a future Tauri wrapper can reuse `apps/web/dist/client` without rewriting the UI.
 
-4. **Local Web UI (`apps/web/src/server/`) Loopback Security:**
+4. **Web UI (`apps/web/src/server/`) Access Security:**
    - Pure-TS RFC 6455 WebSocket server (`ws.ts`) with zero external dependencies.
-   - Binds strictly to `127.0.0.1` (never `0.0.0.0` or `::`).
-   - Enforces exact `Host === 127.0.0.1:<port>` on all HTTP (`421`) and WS upgrade (destroy socket), exact `Origin === http://127.0.0.1:<port>` + `Sec-Fetch-Site` (`403`) on `/ws`, strict CSP (`default-src 'self'`, `frame-ancestors 'none'`, `base-uri 'none'`, `form-action 'none'`), `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and static path/symlink containment (`O_NOFOLLOW` + `realpath`).
+   - Currently binds strictly to `127.0.0.1`. Planned 0.2.1 access modes preserve ephemeral loopback by default, permit an explicitly configured HTTPS reverse proxy on a fixed loopback port, and permit direct HTTP only on a specific assigned non-loopback unicast IPv4 address with a fixed port and explicit insecure HTTP opt-in. Never bind a wildcard or fall back on configuration failure.
+   - Local mode enforces exact `Host === 127.0.0.1:<port>` on all HTTP (`421`) and WS upgrade (destroy socket), exact `Origin === http://127.0.0.1:<port>` + `Sec-Fetch-Site` (`403`) on `/ws`, strict CSP (`default-src 'self'`, `frame-ancestors 'none'`, `base-uri 'none'`, `form-action 'none'`), `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and static path/symlink containment (`O_NOFOLLOW` + `realpath`).
    - Serves plain `http://127.0.0.1:<port>` (no expiring `#code=`/cookie flow; intended for single-user local hosts). `POST /api/internal/shutdown` rejects any `Origin` header (`403`) and requires constant-time `Authorization: Bearer <adminSecret>` from `0600` `$XDG_RUNTIME_DIR/tilde/web.json`.
-   - Each WebSocket opens a dedicated **1:1** `DaemonClient` connection to `agentd.sock` (closing it on WS close so connection-scoped OAuth events stay isolated). Redact `adminSecret` and sensitive RPC inputs (`apiKey`, OAuth `code`) from all logs and error responses.
+   - Planned network modes require owner authentication and exact browser Host and Origin policy, ignore forwarded authority headers, and isolate private administration from browser listeners. Remembered devices require HTTPS.
+   - Each authorized WebSocket opens a dedicated **1:1** `DaemonClient` connection to `agentd.sock` (closing it on WS close so connection-scoped OAuth events stay isolated). Redact `adminSecret` and sensitive RPC inputs (`apiKey`, OAuth `code`) from all logs and error responses.
 
 5. **Trust, Prudence & Privilege Elevation:**
    - User-level shell commands run in the user's real environment (no stripped `PATH`, no folder jails) with `SUDO_ASKPASS=/bin/false` and no TTY so ambient root elevation is structurally blocked.

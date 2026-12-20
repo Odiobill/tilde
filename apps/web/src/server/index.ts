@@ -1,3 +1,4 @@
+export { resolveWebPolicy, validateWebPolicy, type WebOptions, type WebPolicy } from './access-policy.js';
 export {
   createDesktopNotifier,
   type CreateDesktopNotifierOptions,

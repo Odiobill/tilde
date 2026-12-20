@@ -14,6 +14,9 @@ export interface RuntimePaths {
   socketDir: string;
   socketPath: string;
   webStatePath: string;
+  webAccessPath: string;
+  webAccessMarkerPath: string;
+  webLockPath: string;
 }
 
 export class UnsafePrivateDirError extends Error {
@@ -70,6 +73,9 @@ export function resolveRuntimePaths(
     socketDir,
     socketPath: path.join(socketDir, 'agentd.sock'),
     webStatePath: path.join(socketDir, 'web.json'),
+    webAccessPath: path.join(dataDir, 'web-access.sqlite'),
+    webAccessMarkerPath: path.join(configDir, 'web-access.json'),
+    webLockPath: path.join(socketDir, 'web.lock'),
   };
 }
 
