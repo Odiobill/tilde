@@ -354,7 +354,10 @@ test('installs a disabled web unit and restores only a running service on upgrad
     const log = path.join(tmpDir, 'actions');
     await fs.writeFile(path.join(tmpDir, 'fake-bin/systemctl'), `#!/bin/sh
 echo "$*" >> "${log}"
-case "$2" in is-active|is-enabled) [ "$RUNNING" = yes ];; *) exit 0;; esac
+case "$2 $3" in
+  'is-active --quiet') test -f "${tmpDir}/running";;
+  'start tilde-web.service') touch "${tmpDir}/running";;
+esac
 `, {mode: 0o755});
     const install = (...args) => {
       const result = runInstall(['--prefix', prefixDir, ...args], env);
@@ -362,7 +365,14 @@ case "$2" in is-active|is-enabled) [ "$RUNNING" = yes ];; *) exit 0;; esac
     };
     install('--no-systemd');
     await assert.rejects(fs.access(unit), {code:'ENOENT'});
-    install();
+    const upgrade = async () => {
+      await fs.writeFile(path.join(prefixDir, 'bin/tilde'), `#!/bin/sh
+echo "$*" >> "${log}"
+if [ "$*" = "web stop" ]; then rm -f "${tmpDir}/running"; fi
+`);
+      install();
+    };
+    await upgrade();
     const text = await fs.readFile(unit, 'utf8');
     assert.ok(text.includes(prefixDir + '/bin/tilde'));
     assert.match(text, /web --foreground/);
@@ -370,10 +380,12 @@ case "$2" in is-active|is-enabled) [ "$RUNNING" = yes ];; *) exit 0;; esac
     assert.match(text, /Wants=tilde-agentd.service/);
     assert.match(text, /Restart=on-failure\nRestartSec=15/);
     assert.doesNotMatch(await fs.readFile(log, 'utf8'), /(?:start|enable) .*tilde-web/);
-    env.RUNNING = 'yes';
-    install();
+    await fs.writeFile(log, '');
+    await fs.writeFile(path.join(tmpDir, 'running'), '');
+    await upgrade();
     const actions = await fs.readFile(log, 'utf8');
-    assert.match(actions, /restart tilde-web.service/);
+    assert.match(actions, /is-active --quiet tilde-web\.service.*web stop.*daemon-reload.*--user start tilde-web\.service/s);
+    await fs.access(path.join(tmpDir, 'running'));
     assert.doesNotMatch(actions, / enable .*tilde-web|linger/);
   });
 });

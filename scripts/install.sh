@@ -365,7 +365,12 @@ printf 'Building Tilde...\n'
   npm run build
 )
 
+WEB_RUNNING=0
 if [ -x "$BIN/tilde" ]; then
+  if [ "$USE_SYSTEMD" -eq 1 ] && command -v systemctl >/dev/null 2>&1 &&
+      systemctl --user is-active --quiet tilde-web.service 2>/dev/null; then
+    WEB_RUNNING=1
+  fi
   "$BIN/tilde" web stop >/dev/null 2>&1 || true
   "$BIN/tilde" daemon stop || true
 fi
@@ -422,10 +427,6 @@ if [ "$USE_SYSTEMD" -eq 1 ]; then
     chmod 0644 "$UNIT_PATH.new"
     mv -f "$UNIT_PATH.new" "$UNIT_PATH"
     WEB_UNIT="$UNIT_DIR/tilde-web.service"
-    WEB_RUNNING=0
-    if systemctl --user is-active --quiet tilde-web.service; then
-      WEB_RUNNING=1
-    fi
     WEB_BIN=$(printf '%s' "$BIN/tilde" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/%/%%/g')
     render_unit "$WEB_BIN" "$REPO_ROOT/packaging/systemd/tilde-web.service" "@TILDE_BIN@" > "$WEB_UNIT.new"
     chmod 0644 "$WEB_UNIT.new"
@@ -433,7 +434,7 @@ if [ "$USE_SYSTEMD" -eq 1 ]; then
     systemctl --user daemon-reload
     systemctl --user enable --now tilde-agentd.service
     if [ "$WEB_RUNNING" -eq 1 ]; then
-      systemctl --user try-restart tilde-web.service
+      systemctl --user start tilde-web.service
     fi
     printf 'Enabled systemd user unit: %s\n' "$UNIT_PATH"
   else
