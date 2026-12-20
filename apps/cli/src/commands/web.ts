@@ -16,6 +16,7 @@ import {
   removeWebState,
   type WebRuntimeState,
 } from '@tilde/web';
+import { manageWebService, probeWebService, SERVICE_HINT, webServiceOwns } from '../web-service.js';
 import type { CliCommand } from '../args.js';
 import { ensureDaemon } from '../autostart.js';
 import { ExitCode, type CliContext } from '../context.js';
@@ -366,7 +367,7 @@ async function startDetachedAndWait(
   }
 }
 
-async function inspectExistingBridge(
+export async function inspectExistingBridge(
   paths: RuntimePaths,
 ): Promise<WebRuntimeState | undefined> {
   const state = await readWebState(paths);
@@ -419,9 +420,14 @@ function writeStartOutput(
 
 async function runStatus(ctx: CliContext, json: boolean): Promise<number> {
   const state = await inspectExistingBridge(ctx.paths);
+  const service = await probeWebService(ctx.env);
+  const metadata = service.available && service.installed ? { service } : {};
+  if (!json && service.available && service.installed) {
+    ctx.stdout.write(`tilde-web.service ${service.enabled ? 'enabled' : 'disabled'}, ${service.active ? 'active' : 'inactive'}\n`);
+  }
   if (!state) {
     if (json) {
-      ctx.stdout.write(`${JSON.stringify({ running: false }, null, 2)}\n`);
+      ctx.stdout.write(`${JSON.stringify({ running: false, ...metadata }, null, 2)}\n`);
     } else {
       ctx.stdout.write(`${ctx.style.muted('tilde-web is not running')}\n`);
     }
@@ -431,7 +437,7 @@ async function runStatus(ctx: CliContext, json: boolean): Promise<number> {
   if (state.mode === 'direct') ctx.stderr.write(HTTP_WARNING);
   const url = state.url ?? bridgeBaseUrl(state.port);
   if (json) {
-    ctx.stdout.write(`${JSON.stringify({ running: true, pid: state.pid, url }, null, 2)}\n`);
+    ctx.stdout.write(`${JSON.stringify({ running: true, pid: state.pid, url, ...metadata }, null, 2)}\n`);
   } else {
     ctx.stdout.write(
       `${ctx.style.bold('tilde-web')} · ${ctx.style.sage('running')} · pid ${state.pid}\n`,
@@ -525,12 +531,16 @@ export function showClaimInstructions(ctx: CliContext, start: WebStart): void {
 }
 
 // The child asserts this policy again under its own lock to catch intervening changes.
-export async function prepareWebStart(ctx: CliContext, cmd: WebCommand): Promise<WebStart> {
+export async function prepareWebStart(ctx: CliContext, cmd: WebCommand, managed = cmd.action === 'enable'): Promise<WebStart> {
   const requested = resolveWebPolicy(cmd);
   if (cmd.local) ctx.stderr.write('Warning: remove any previous proxy before switching to local mode. Local access has no login.\n');
   return withStoppedWebStore(ctx.paths, store => {
     const revision = store.revision;
-    if (cmd.local || requested.mode !== 'local') {
+    if (managed && requested.mode === 'local' && (cmd.local || store.policy.mode === 'local')) {
+      const port = cmd.port ?? (store.policy.port || 8787);
+      if (!port) throw new Error('Web service requires a stable port');
+      store.setPolicy(resolveWebPolicy({ port }));
+    } else if (cmd.local || requested.mode !== 'local') {
       store.setPolicy(requested);
     } else if (store.policy.mode !== 'local' &&
       (cmd.bind !== undefined || (cmd.port !== undefined && cmd.port !== store.policy.port))) {
@@ -611,9 +621,6 @@ export async function runWebCommand(
   if (cmd.action === 'status') {
     return await runStatus(ctx, cmd.json);
   }
-  if (cmd.action === 'stop') {
-    return await runStop(ctx, stopTimeoutMs);
-  }
 
   if (cmd.action === 'setup-code' || cmd.action === 'reset-password') {
     if (!interactive(ctx)) throw new Error(`Run tilde web ${cmd.action} in an interactive terminal.`);
@@ -622,10 +629,38 @@ export async function runWebCommand(
     return ExitCode.Ok;
   }
 
-  await ensureDaemonFn({ paths: ctx.paths, env: ctx.env });
+  // The unit invokes --foreground itself. Never delegate it back to the manager.
+  const service = cmd.foreground ? undefined : await probeWebService(ctx.env);
+  const installed = service?.available && service.installed;
+  if ((cmd.action === 'enable' || cmd.action === 'disable') && !installed) {
+    throw new Error(SERVICE_HINT);
+  }
+  if (cmd.action === 'stop' || cmd.action === 'disable') {
+    if (cmd.action === 'disable' || (installed && (service.active || service.enabled))) {
+      const before = service?.active ? await readWebState(ctx.paths) : undefined;
+      await manageWebService(ctx.env, cmd.action);
+      if (cmd.action === 'disable') ctx.stdout.write('tilde-web.service disabled\n');
+      if (service?.active || cmd.action === 'disable') {
+        const deadline = Date.now() + stopTimeoutMs;
+        while (before && (await readWebState(ctx.paths))?.pid === before.pid && await isWebPidAlive(before.pid)) {
+          if (Date.now() >= deadline) throw new Error('Timed out waiting for tilde-web.service to stop');
+          await sleep(POLL_INTERVAL_MS);
+        }
+        if (service?.active) ctx.stdout.write('tilde-web.service stopped\n');
+        return ExitCode.Ok;
+      }
+    }
+    return await runStop(ctx, stopTimeoutMs);
+  }
+
+  const managed = cmd.action === 'enable' || !!(installed && (service.enabled || service.active));
+  if (!managed) await ensureDaemonFn({ paths: ctx.paths, env: ctx.env });
 
   const existing = await inspectExistingBridge(ctx.paths);
   if (existing) {
+    if (cmd.action === 'enable') {
+      throw new Error('Gateway already running. Run tilde web stop before enabling the service.');
+    }
     const address = existing.mode === 'direct' ? existing.url : `${LOOPBACK_HOST}:${existing.port}`;
     if (existing.mode === 'direct') ctx.stderr.write(HTTP_WARNING);
     const requested = resolveWebPolicy(cmd);
@@ -655,12 +690,34 @@ export async function runWebCommand(
     return ExitCode.Ok;
   }
 
-  const start = await prepareWebStart(ctx, cmd);
+  const start = await prepareWebStart(ctx, cmd, managed);
   if (cmd.foreground) {
+    if (ctx.env.TILDE_WEB_SERVICE === '1' && !start.policy.port) {
+      throw new Error('No stable web service settings found. Run tilde web enable.');
+    }
     return await runForeground(ctx, cmd, start);
   }
 
-  const state = await startDetachedAndWait(ctx.paths, ctx.env, start.policy, cmd.port, startTimeoutMs);
+  let state: WebRuntimeState | undefined;
+  if (managed) {
+    await manageWebService(ctx.env, cmd.action === 'enable' ? 'enable' : 'start');
+    const deadline = Date.now() + startTimeoutMs;
+    do {
+      state = await inspectExistingBridge(ctx.paths);
+      if (state && state.port === start.policy.port && state.mode === start.policy.mode &&
+          state.url === start.policy.origin && await webServiceOwns(ctx.env, state.pid)) break;
+      if (Date.now() >= deadline) {
+        throw new Error(`tilde-web.service not ready. Check ${start.policy.bind}:${start.policy.port} and systemctl --user status tilde-web.service. Run tilde web stop before changing settings.`);
+      }
+      await sleep(POLL_INTERVAL_MS);
+    } while (true);
+    if (cmd.action === 'enable' && !(await probeWebService(ctx.env)).enabled) {
+      throw new Error('Gateway is running but tilde-web.service was not enabled.');
+    }
+    if (!cmd.json) ctx.stdout.write(`tilde-web.service ${cmd.action === 'enable' ? 'enabled and ' : ''}running\n`);
+  } else {
+    state = await startDetachedAndWait(ctx.paths, ctx.env, start.policy, cmd.port, startTimeoutMs);
+  }
   writeStartOutput(ctx, cmd, {
     pid: state.pid,
     url: state.url ?? bridgeBaseUrl(state.port),

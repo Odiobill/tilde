@@ -532,3 +532,72 @@ it('warns about direct HTTP on stderr without issuing a code for noninteractive 
   assert.match(output.getStderr(), /This connection is unencrypted/);
   assert.equal(output.getStdout(), '');
 });
+
+it('requires a manager for enable, retaining manual foreground support', async () => {
+  const { paths, env } = await makeTestEnv();
+  const { ctx } = makeCtx(env, paths);
+  await assert.rejects(runWebCommand(ctx, {kind:'web', action:'enable', foreground:false, json:false}), /--foreground/);
+});
+
+it('checks actual health after enabling, starts and stops through the manager and retains policy', async () => {
+  const { root, paths, env } = await makeTestEnv();
+  const { ctx } = makeCtx(env, paths);
+  const control = path.join(root, 'bin/systemctl');
+  const log = path.join(root, 'calls');
+  await fs.writeFile(control, `#!/bin/sh
+echo "$*" >> "${log}"
+case "$2" in show-environment) exit 0;; esac
+case "$*" in *tilde-web.service) ;; *) exit 1;; esac
+cd "${root}"
+case "$2" in
+  cat) exit 0;;
+  show) cat pid;;
+  is-enabled) [ -f enabled ] && echo enabled;;
+  is-active) [ -f pid ] && echo active;;
+  enable|start)
+    touch enabled
+    [ "$FAIL" = yes ] && { echo secret >&2; exit 1; }
+    [ "$UNHEALTHY" = yes ] && exit 0
+    TILDE_WEB_SERVICE=1 "${process.execPath}" "${path.resolve('apps/cli/dist/main.js')}" web --foreground > service.log 2>&1 &
+    echo $! > pid;;
+  stop|disable)
+    if [ -f pid ]; then kill "$(cat pid)"; rm pid; fi
+    if [ "$2" = disable ]; then rm -f enabled; fi;;
+esac
+`);
+  const reservation = http.createServer();
+  await new Promise<void>(resolve => reservation.listen(0, '127.0.0.1', resolve));
+  const address = reservation.address();
+  assert.ok(address && typeof address !== 'string');
+  const port = address.port;
+  await new Promise<void>(resolve => reservation.close(() => resolve()));
+  const base = { kind: 'web', foreground: false, json: false } as const;
+  const run = (action: 'enable' | 'start' | 'stop' | 'disable', startTimeoutMs = 8000) =>
+    runWebCommand(ctx, {
+      ...base, action,
+      ...(action === 'enable' && !ctx.env.FAIL ? { port, publicUrl: 'https://owner.example' } : {}),
+    }, { startTimeoutMs });
+  ctx.env.FAIL = 'yes';
+  await assert.rejects(run('enable'), error => /enable/.test(String(error)) && !String(error).includes('secret'));
+  assert.equal((await prepareWebStart(ctx, { ...base, action: 'start' })).policy.port, 8787);
+  delete ctx.env.FAIL;
+  ctx.env.UNHEALTHY = 'yes';
+  await assert.rejects(runWebCommand(ctx, {
+    ...base, action: 'enable', bind: '192.0.2.77', allowInsecureHttp: true, port,
+  }, { startTimeoutMs: 100 }), /not ready.*192\.0\.2\.77/);
+  assert.equal((await prepareWebStart(ctx, { ...base, action: 'start' })).policy.mode, 'direct');
+  assert.equal(await readWebState(paths), undefined);
+  delete ctx.env.UNHEALTHY;
+  assert.equal(await run('enable'), 0);
+  assert.equal((await readWebState(paths))?.port, port);
+  assert.equal(await run('stop'), 0);
+  assert.equal(await run('start'), 0);
+  assert.equal((await readWebState(paths))?.url, 'https://owner.example');
+  assert.equal(await run('disable'), 0);
+  const calls = await fs.readFile(log, 'utf8');
+  assert.match(calls, /--user stop tilde-web.service/);
+  assert.equal(calls.match(/--user start tilde-web.service/g)?.length, 1);
+  assert.match(calls, /--user disable --now tilde-web.service/);
+  assert.doesNotMatch(calls, /linger/);
+  assert.equal((await prepareWebStart(ctx, { ...base, action: 'start' })).policy.port, port);
+});

@@ -1,3 +1,5 @@
+import { probeWebService, SERVICE_HINT, webServiceOwns } from '../web-service.js';
+import { inspectExistingBridge } from './web.js';
 import os from 'node:os';
 import type { MachineProfile } from '@tilde/protocol';
 import type { CliCommand } from '../args.js';
@@ -16,6 +18,7 @@ export interface DoctorReport {
     unitEnabled: boolean;
     linger?: boolean;
   };
+  web: Awaited<ReturnType<typeof probeWebService>> & { running: boolean; bootReady: boolean };
   auth: {
     piAuthPath: string;
     piAuthFound: boolean;
@@ -115,14 +118,22 @@ export async function collectDoctorReport(ctx: CliContext): Promise<DoctorReport
     ok: isNodeVersionSupported(nodeVersion),
   };
 
-  const [systemdProbe, sudo, setsid, pkexec] = await Promise.all([
+  const [systemdProbe, sudo, setsid, pkexec, service, gateway] = await Promise.all([
     probeSystemdUser(ctx.env),
     findExecutable('sudo', ctx.env),
     findExecutable('setsid', ctx.env),
     findExecutable('pkexec', ctx.env),
+    probeWebService(ctx.env),
+    inspectExistingBridge(ctx.paths).catch(() => undefined),
   ]);
 
   const linger = systemdProbe.available ? await probeLinger(ctx.env) : undefined;
+  const web = {
+    ...service,
+    running: !!gateway,
+    bootReady: !!(gateway && service.available && service.installed && service.active && service.enabled && linger &&
+      await webServiceOwns(ctx.env, gateway.pid)),
+  };
   const systemd: DoctorReport['systemd'] = {
     ...systemdProbe,
     ...(linger !== undefined ? { linger } : {}),
@@ -155,7 +166,7 @@ export async function collectDoctorReport(ctx: CliContext): Promise<DoctorReport
       socketPath: ctx.paths.socketPath,
       error: errorMessage(err),
     };
-    return { node, daemon, systemd, auth, privilege };
+    return { node, daemon, systemd, web, auth, privilege };
   }
 
   try {
@@ -228,6 +239,7 @@ export async function collectDoctorReport(ctx: CliContext): Promise<DoctorReport
     node,
     daemon,
     systemd,
+    web,
     auth,
     privilege,
     ...(profile !== undefined ? { profile } : {}),
@@ -277,6 +289,17 @@ function formatDoctorReport(ctx: CliContext, report: DoctorReport): string {
     lines.push(`  ${warn} systemd --user not available (using on-demand daemon)`);
   }
 
+  lines.push('');
+  lines.push(ctx.style.bold('Web gateway'));
+  lines.push(`  Gateway ${report.web.running ? 'running' : 'not running'}`);
+  if (report.web.available && report.web.installed) {
+    lines.push(`  tilde-web.service ${report.web.enabled ? 'enabled' : 'disabled'}, ${report.web.active ? 'active' : 'inactive'}`);
+    lines.push(`  Startup before login: ${report.web.bootReady ? 'ready' : 'not verified'}`);
+    if (!report.systemd.linger) lines.push('  Startup before login requires user lingering (loginctl enable-linger).');
+    if (report.web.enabled && !report.web.running) lines.push('  Check the saved address and port with systemctl --user status tilde-web.service.');
+  } else {
+    lines.push(`  ${SERVICE_HINT}`);
+  }
   lines.push('');
   lines.push(ctx.style.bold('Model access'));
   if (report.auth.piAuthFound) {

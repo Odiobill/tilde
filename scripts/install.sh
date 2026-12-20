@@ -103,7 +103,7 @@ dquote() {
 }
 
 render_unit() {
-  placeholder="@TILDE_AGENTD_BIN@"
+  placeholder="${3:-@TILDE_AGENTD_BIN@}"
   value="$1"
   while IFS= read -r line || [ -n "$line" ]; do
     out=""
@@ -121,7 +121,7 @@ render_unit() {
       esac
     done
     printf '%s\n' "$out"
-  done < "$UNIT_TEMPLATE"
+  done < "${2:-$UNIT_TEMPLATE}"
 }
 
 if [ "$PRINT_UNIT" -eq 1 ]; then
@@ -421,8 +421,20 @@ if [ "$USE_SYSTEMD" -eq 1 ]; then
     render_unit "$BIN/tilde-agentd" > "$UNIT_PATH.new"
     chmod 0644 "$UNIT_PATH.new"
     mv -f "$UNIT_PATH.new" "$UNIT_PATH"
+    WEB_UNIT="$UNIT_DIR/tilde-web.service"
+    WEB_RUNNING=0
+    if systemctl --user is-active --quiet tilde-web.service; then
+      WEB_RUNNING=1
+    fi
+    WEB_BIN=$(printf '%s' "$BIN/tilde" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/%/%%/g')
+    render_unit "$WEB_BIN" "$REPO_ROOT/packaging/systemd/tilde-web.service" "@TILDE_BIN@" > "$WEB_UNIT.new"
+    chmod 0644 "$WEB_UNIT.new"
+    mv -f "$WEB_UNIT.new" "$WEB_UNIT"
     systemctl --user daemon-reload
     systemctl --user enable --now tilde-agentd.service
+    if [ "$WEB_RUNNING" -eq 1 ]; then
+      systemctl --user try-restart tilde-web.service
+    fi
     printf 'Enabled systemd user unit: %s\n' "$UNIT_PATH"
   else
     printf 'systemd --user not available — tilde starts tilde-agentd on demand.\n'

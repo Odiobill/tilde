@@ -14,7 +14,7 @@ export type CliCommand =
   | { kind: 'daemon'; action: 'start' | 'stop' | 'status' | 'foreground' }
   | (WebOptions & {
       kind: 'web';
-      action: 'start' | 'stop' | 'status' | 'setup-code' | 'reset-password';
+      action: 'start' | 'enable' | 'disable' | 'stop' | 'status' | 'setup-code' | 'reset-password';
       foreground: boolean;
       json: boolean;
     })
@@ -33,7 +33,7 @@ export class UsageError extends Error {
 const CONVERSATION_ID_RE = /^[1-9][0-9]*$/;
 const MEMORY_ACTIONS = new Set(['print', 'edit', 'path']);
 const DAEMON_ACTIONS = new Set(['start', 'stop', 'status', 'foreground']);
-const WEB_ACTIONS = new Set(['start', 'stop', 'status', 'setup-code', 'reset-password']);
+const WEB_ACTIONS = new Set(['start', 'enable', 'disable', 'stop', 'status', 'setup-code', 'reset-password']);
 
 function runParseArgs<T extends ParseArgsOptionsConfig>(
   args: string[],
@@ -333,7 +333,7 @@ function parseWeb(args: string[]): CliCommand {
   const action = positionals[0] ?? 'start';
   if (!WEB_ACTIONS.has(action)) {
     throw new UsageError(
-      `Unknown web action "${action}": expected start, stop, status, setup-code, or reset-password`,
+      `Unknown web action "${action}": expected start, stop, status, enable, disable, setup-code, or reset-password`,
     );
   }
   if (values.foreground && action !== 'start') {
@@ -343,6 +343,7 @@ function parseWeb(args: string[]): CliCommand {
     throw new UsageError(`Cannot combine --json with web ${action}`);
   }
   const port = values.port !== undefined ? parsePort(values.port) : undefined;
+  if (action === 'enable' && port === 0) throw new UsageError('Web service requires a stable port');
   const options: WebOptions = {
     ...(values.bind !== undefined ? { bind: values.bind } : {}),
     ...(values['public-url'] !== undefined ? { publicUrl: values['public-url'] } : {}),
@@ -350,8 +351,8 @@ function parseWeb(args: string[]): CliCommand {
     ...(values.local ? { local: true } : {}),
     ...(port !== undefined ? { port } : {}),
   };
-  if (Object.keys(options).length && action !== 'start') {
-    throw new UsageError('Web access options require web start');
+  if (Object.keys(options).length && action !== 'start' && action !== 'enable') {
+    throw new UsageError('Web access options require web start or enable');
   }
   try {
     resolveWebPolicy(options);
@@ -523,9 +524,11 @@ const TOPIC_HELP: Record<string, string> = {
     'Manage the background tilde-agentd daemon (defaults to status).',
   ].join('\n'),
   web: [
-    'Usage: tilde web [start|stop|status|setup-code|reset-password] [options]',
+    'Usage: tilde web [start|stop|status|enable|disable|setup-code|reset-password] [options]',
     '',
     'Start with saved settings or ephemeral loopback by default.',
+    'Enable starts a systemd user service (new local default port 8787).',
+    'Disable stops that service and keeps saved settings.',
     'Stop before changing access. Remove any proxy before switching to local.',
     'Use setup-code to replace a lost claim code in a terminal.',
     'reset-password revokes the password and sessions and prints a recovery code.',

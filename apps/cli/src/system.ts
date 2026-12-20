@@ -167,7 +167,7 @@ export function runCommand(
   });
 }
 
-async function safeRunSystemctl(
+export async function safeRunSystemctl(
   systemctlBin: string,
   args: string[],
   env: NodeJS.ProcessEnv,
@@ -185,7 +185,7 @@ async function safeRunSystemctl(
  */
 export async function probeSystemdUser(
   env: NodeJS.ProcessEnv = process.env,
-  options?: { timeoutMs?: number },
+  options?: { timeoutMs?: number; unit?: string },
 ): Promise<SystemdUserProbe> {
   const systemctl = await findExecutable('systemctl', env);
   if (!systemctl) {
@@ -197,11 +197,12 @@ export async function probeSystemdUser(
     };
   }
 
+  const unit = options?.unit ?? SYSTEMD_UNIT;
   const [showEnv, catRes, isActiveRes, isEnabledRes] = await Promise.all([
     safeRunSystemctl(systemctl, ['show-environment'], env, options?.timeoutMs),
-    safeRunSystemctl(systemctl, ['cat', SYSTEMD_UNIT], env, options?.timeoutMs),
-    safeRunSystemctl(systemctl, ['is-active', SYSTEMD_UNIT], env, options?.timeoutMs),
-    safeRunSystemctl(systemctl, ['is-enabled', SYSTEMD_UNIT], env, options?.timeoutMs),
+    safeRunSystemctl(systemctl, ['cat', unit], env, options?.timeoutMs),
+    safeRunSystemctl(systemctl, ['is-active', unit], env, options?.timeoutMs),
+    safeRunSystemctl(systemctl, ['is-enabled', unit], env, options?.timeoutMs),
   ]);
 
   return {

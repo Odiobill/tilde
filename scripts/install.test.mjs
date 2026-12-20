@@ -347,3 +347,33 @@ test('rejects portable Node tarball when SHA-256 checksum does not match', async
     }
   });
 });
+
+test('installs a disabled web unit and restores only a running service on upgrade', async () => {
+  await withTempInstallEnv(async ({tmpDir, prefixDir, env}) => {
+    const unit = path.join(env.XDG_CONFIG_HOME, 'systemd/user/tilde-web.service');
+    const log = path.join(tmpDir, 'actions');
+    await fs.writeFile(path.join(tmpDir, 'fake-bin/systemctl'), `#!/bin/sh
+echo "$*" >> "${log}"
+case "$2" in is-active|is-enabled) [ "$RUNNING" = yes ];; *) exit 0;; esac
+`, {mode: 0o755});
+    const install = (...args) => {
+      const result = runInstall(['--prefix', prefixDir, ...args], env);
+      assert.equal(result.status, 0, result.stderr);
+    };
+    install('--no-systemd');
+    await assert.rejects(fs.access(unit), {code:'ENOENT'});
+    install();
+    const text = await fs.readFile(unit, 'utf8');
+    assert.ok(text.includes(prefixDir + '/bin/tilde'));
+    assert.match(text, /web --foreground/);
+    assert.match(text, /After=tilde-agentd.service/);
+    assert.match(text, /Wants=tilde-agentd.service/);
+    assert.match(text, /Restart=on-failure\nRestartSec=15/);
+    assert.doesNotMatch(await fs.readFile(log, 'utf8'), /(?:start|enable) .*tilde-web/);
+    env.RUNNING = 'yes';
+    install();
+    const actions = await fs.readFile(log, 'utf8');
+    assert.match(actions, /restart tilde-web.service/);
+    assert.doesNotMatch(actions, / enable .*tilde-web|linger/);
+  });
+});

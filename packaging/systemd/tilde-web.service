@@ -1,0 +1,16 @@
+[Unit]
+Description=Tilde web gateway
+Wants=tilde-agentd.service
+After=tilde-agentd.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+Environment=TILDE_WEB_SERVICE=1
+ExecStart="@TILDE_BIN@" web --foreground
+Restart=on-failure
+RestartSec=15
+UMask=0077
+
+[Install]
+WantedBy=default.target

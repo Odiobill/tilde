@@ -453,3 +453,12 @@ it('rejects duplicate, ambiguous or incomplete web options', () => {
     assert.throws(() => parseCli(['web', ...args.split(' ')]), UsageError);
   }
 });
+
+it('accepts web service options only for enable, requiring stable ports', () => {
+  for (const args of [['enable'], ['enable','--public-url','https://example.test','--port','8070'], ['disable']]) {
+    assert.equal(parseCli(['web', ...args]).kind, 'web');
+  }
+  for (const args of [['disable','--local'], ['enable','--foreground'], ['enable','--port','0']]) {
+    assert.throws(() => parseCli(['web', ...args]), UsageError);
+  }
+});

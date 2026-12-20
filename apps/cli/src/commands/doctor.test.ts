@@ -64,6 +64,9 @@ describe('tilde doctor', () => {
       const code = await runDoctor(ctx, { kind: 'doctor', json: true });
       assert.equal(code, ExitCode.Error);
       const report = JSON.parse(getStdout()) as DoctorReport;
+      assert.equal(report.web.running, false);
+      assert.equal(report.web.bootReady, false);
+      assert.equal(report.web.available, false);
       assert.equal(report.daemon.running, false);
       assert.ok(report.daemon.error && report.daemon.error.length > 0);
       assert.equal(report.daemon.socketPath, paths.socketPath);
@@ -140,7 +143,7 @@ describe('tilde doctor', () => {
     await fs.mkdir(binDir, { recursive: true });
     await fs.writeFile(
       path.join(binDir, 'systemctl'),
-      '#!/bin/sh\nif [ "$1" = "--user" ] && [ "$2" = "show-environment" ]; then exit 0; fi\nexit 1\n',
+      '#!/bin/sh\ncase "$2" in show-environment|cat) exit 0;; is-enabled) echo enabled; exit 0;; esac\nexit 1\n',
       { mode: 0o755 },
     );
     await fs.writeFile(
@@ -172,6 +175,9 @@ describe('tilde doctor', () => {
 
     try {
       const code = await runDoctor(ctx, { kind: 'doctor', json: false });
+      assert.match(getStdout(), /Web gateway/);
+      assert.match(getStdout(), /Startup before login: not verified/);
+      assert.match(getStdout(), /tilde-web.service enabled, inactive/);
       assert.equal(code, ExitCode.Error);
       assert.ok(
         getStdout().includes(
