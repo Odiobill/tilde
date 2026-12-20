@@ -8,7 +8,7 @@ import { el, isSafeHttpUrl } from '../dom.js';
 import type { WebAppState } from '../state.js';
 
 export type OnboardingStep = 1 | 2;
-export type OnboardingAuthMode = 'oauth' | 'apikey' | 'local';
+export type OnboardingAuthMode = 'oauth' | 'apikey' | 'local' | 'model';
 
 export interface OnboardingOAuthViewState {
   sessionId: string;
@@ -192,7 +192,7 @@ function renderStep1(
     }),
   ];
 
-  if (!callbacks.onReturn && callbacks.piAuth?.found && callbacks.piAuth.providers.length > 0) {
+  if (mode !== 'model' && !callbacks.onReturn && callbacks.piAuth?.found && callbacks.piAuth.providers.length > 0) {
     children.push(
       el(
         doc,
@@ -225,7 +225,13 @@ function renderStep1(
     { id: 'local', label: 'Local Endpoint' },
   ];
 
-  children.push(
+  if (mode === 'model') {
+    children.push(
+      el(doc, 'strong', { text: providers.find(p => p.providerId === selectedProviderId)?.name ?? selectedProviderId }),
+      el(doc, 'button', { className: 'btn btn-secondary', attrs: { type: 'button' },
+        text: 'Change provider', on: { click: () => callbacks.onSelectAuthMode('oauth') } }),
+    );
+  } else children.push(
     el(
       doc,
       'div',
@@ -487,7 +493,7 @@ function renderStep1(
         }),
       ),
     );
-  } else {
+  } else if (mode === 'local') {
     const baseUrlInput = el(doc, 'input', {
       className: 'input',
       attrs: {
@@ -586,7 +592,7 @@ function renderStep1(
     }
   }
 
-  children.push(
+  if (mode !== 'model') children.push(
     el(doc, 'div', { className: 'onboarding-auth-panel', attrs: { role: 'tabpanel' } }, ...authPanelChildren),
   );
 

@@ -1265,3 +1265,97 @@ it('requires confirmation before removing a shared Pi credential and shows fallb
   click(findButtonByText(drawer, /Confirm removal/)!);
   assert.deepEqual(removed, [provider.providerId]);
 });
+
+const nextTurn = () => new Promise(resolve => setImmediate(resolve));
+
+it('opens the configured non-OAuth provider directly at model selection', async t => {
+  const doc = createFakeDocument();
+  const root = doc.createElement('div');
+  root.setAttribute('id', 'app');
+  doc.body.appendChild(root);
+  const fake = createFakeTransport();
+  const call = fake.transport.call;
+  let saved: unknown;
+  fake.transport.call = async (method, params) => {
+    if (method === 'config.get') return { defaultProvider: 'anthropic' } as never;
+    if (method === 'auth.listProviders') return makeProviders().map(p =>
+      ({ ...p, configured: p.providerId === 'anthropic' })) as never;
+    if (method === 'config.update') { saved = params; return params as never; }
+    return call(method, params);
+  };
+  const app = mountTildeWebApp({ doc: doc.asDocument(), transport: fake.transport });
+  t.after(() => app.destroy());
+  await nextTurn();
+  assert.equal(root.querySelector('[data-field="default-model"]')?.value, 'claude-sonnet-4-5');
+  assert.equal(root.querySelector('[data-action="oauth-start"]'), null);
+  click(root.querySelector('[data-action="onboarding-continue"]')!);
+  assert.deepEqual(saved, { defaultProvider: 'anthropic', defaultModel: 'claude-sonnet-4-5' });
+});
+
+for (const sameEndpoint of [true, false]) {
+  it(sameEndpoint ? 'merges models at an existing local endpoint' : 'keeps separate IDs for different manual endpoints', async t => {
+    const doc = createFakeDocument();
+    const root = doc.createElement('div');
+    root.setAttribute('id', 'app');
+    doc.body.appendChild(root);
+    const fake = createFakeTransport();
+    const call = fake.transport.call;
+    const existing = { id: 'custom', name: 'Existing', baseUrl: 'http://localhost:8000/v1', models: ['old'], keyless: true };
+    const baseUrl = sameEndpoint ? existing.baseUrl : 'http://localhost:9000/v1';
+    let saved: unknown;
+    fake.transport.call = async (method, params) => {
+      if (method === 'config.get') return { customProviders: [existing] } as never;
+      if (method === 'auth.probeLocal') return [{ providerId: 'custom', name: 'Custom', baseUrl, modelId: 'new' }] as never;
+      if (method === 'config.update') { saved = params; return params as never; }
+      return call(method, params);
+    };
+    const app = mountTildeWebApp({ doc: doc.asDocument(), transport: fake.transport });
+    t.after(() => app.destroy());
+    await nextTurn();
+    click(root.querySelector('[data-auth-mode="local"]')!);
+    root.querySelector('[data-field="local-base-url"]')!.value = baseUrl;
+    click(root.querySelector('[data-action="probe-local-url"]')!);
+    await nextTurn();
+    click(root.querySelectorAll('button').find(b => b.textContent === 'Use model')!);
+    await nextTurn();
+    assert.deepEqual(saved, {
+      defaultProvider: sameEndpoint ? 'custom' : 'custom-2', defaultModel: 'new',
+      customProviders: sameEndpoint ? [{ ...existing, models: ['old', 'new'] }] : [
+        existing, { id: 'custom-2', name: 'Custom', baseUrl, api: 'openai-completions', models: ['new'], keyless: true },
+      ],
+    });
+  });
+}
+
+it('only probes loopback custom endpoints and leaves remote ones unverified', async t => {
+  const doc = createFakeDocument();
+  const root = doc.createElement('div');
+  root.setAttribute('id', 'app');
+  doc.body.appendChild(root);
+  const fake = createFakeTransport();
+  const call = fake.transport.call;
+  fake.transport.call = async (method, params) => {
+    if (method === 'auth.listProviders') return [{ ...makeProviders()[1], configured: true,
+      kind: 'custom', baseUrl: 'https://remote.invalid/v1' },
+      { providerId: 'local', name: 'Local', configured: true, kind: 'custom', baseUrl: 'http://[::1]:8000/v1' }] as never;
+    if (method === 'auth.probeLocal') {
+      fake.rpcCalls.push({ method, params });
+      return [{ modelId: 'test' }] as never;
+    }
+    return call(method, params);
+  };
+  const app = mountTildeWebApp({ doc: doc.asDocument(), transport: fake.transport });
+  t.after(() => app.destroy());
+  await nextTurn();
+  click(root.querySelector('[data-action="open-settings"]')!);
+  click(root.querySelectorAll('button').find(b => b.textContent === 'Test connection')!);
+  await nextTurn();
+  assert.equal(fake.rpcCalls.some(c => c.method === 'auth.probeLocal'), false);
+  assert.match(root.textContent, /connection unverified/);
+  click(root.querySelectorAll('button').filter(b => b.textContent === 'Test connection')[1]!);
+  await nextTurn();
+  assert.deepEqual(fake.rpcCalls.filter(c => c.method === 'auth.probeLocal'), [
+    { method: 'auth.probeLocal', params: { endpoints: [{ name: 'Local', baseUrl: 'http://[::1]:8000/v1' }] } },
+  ]);
+  assert.match(root.textContent, /Local endpoint reachable/);
+});

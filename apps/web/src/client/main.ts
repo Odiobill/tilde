@@ -118,6 +118,12 @@ function countActiveTasks(state: WebAppState): number {
   return ids.size;
 }
 
+function isLocalEndpoint(baseUrl: string): boolean {
+  const url = URL.parse(baseUrl);
+  return !!url && ['http:', 'https:'].includes(url.protocol) &&
+    !url.username && !url.password && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+}
+
 function slugifyProviderId(raw: string): string {
   const slug = raw
     .toLowerCase()
@@ -597,6 +603,15 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
       memoryDraft = memoryContent;
     }
 
+    if (!store.getState().hydrated && configRes.status === 'fulfilled' && providersRes.status === 'fulfilled') {
+      const provider = providersRes.value.find(p => p.providerId === configRes.value.defaultProvider);
+      const model = configRes.value.defaultModel;
+      if (provider?.configured && (!model || (provider.models?.length && !provider.models.includes(model)))) {
+        onboardingAuthMode = 'model';
+        onboardingProviderId = provider.providerId;
+        onboardingModelId = provider.defaultModel ?? provider.models?.[0];
+      }
+    }
     const conversations = convsRes.status === 'fulfilled' ? convsRes.value : undefined;
     store.dispatch({
       type: 'hydrate',
@@ -992,7 +1007,8 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
           security, section, version,
           onSectionChange: value => { section = value; },
           onCheckProvider: async p => {
-            if (p.kind === 'custom' && p.baseUrl) {
+            if (p.kind === 'custom') {
+              if (!p.baseUrl || !isLocalEndpoint(p.baseUrl)) return 'Configured · connection unverified';
               const found = await transport.call('auth.probeLocal', { endpoints: [{ name: p.name, baseUrl: p.baseUrl }] });
               return found.length ? 'Local endpoint reachable.' : 'No models found.';
             }
@@ -1257,6 +1273,11 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
             localBaseUrl = baseUrl;
           },
           onProbeLocal: (baseUrl) => {
+            if (baseUrl && !isLocalEndpoint(baseUrl)) {
+              localError = 'Enter a loopback URL using localhost, 127.0.0.1 or [::1].';
+              renderOnboardingSlot(store.getState());
+              return;
+            }
             localProbing = true;
             localError = undefined;
             if (baseUrl !== undefined) {
@@ -1287,9 +1308,20 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
           },
           onSaveLocalCandidate: (candidate) => {
             onboardingAuthError = undefined;
-            const customId = candidate.providerId ?? slugifyProviderId(candidate.name);
-            const existing = store.getState().config?.customProviders ?? [];
-            const nextProvider: CustomProviderConfig = {
+            const { config, providers } = store.getState();
+            const existing = config?.customProviders ?? [];
+            const match = existing.find(item =>
+              item.baseUrl.replace(/\/+$/, '') === candidate.baseUrl && item.api !== 'openai-responses');
+            const baseId = candidate.providerId ?? slugifyProviderId(candidate.name);
+            let customId = match?.id ?? baseId;
+            if (!match) {
+              const used = new Set([...existing.map(item => item.id), ...providers.map(p => p.providerId)]);
+              for (let suffix = 2; used.has(customId); suffix++) customId = `${baseId}-${suffix}`;
+            }
+            const nextProvider: CustomProviderConfig = match ? {
+              ...match,
+              models: [...new Set([...match.models, candidate.modelId])],
+            } : {
               id: customId,
               name: candidate.name,
               baseUrl: candidate.baseUrl,
@@ -1297,10 +1329,9 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
               models: [candidate.modelId],
               keyless: true,
             };
-            const merged = [
-              ...existing.filter((item) => item.id !== customId),
-              nextProvider,
-            ];
+            const merged = match
+              ? existing.map(item => item === match ? nextProvider : item)
+              : [...existing, nextProvider];
             void transport
               .call('config.update', {
                 customProviders: merged,
