@@ -60,3 +60,36 @@ for (const mode of ['proxy', 'direct'] as const) test(`${mode} sessions expire, 
   store.issueCode('reset');
   assert.equal(sessions.resolve(cookie(e.cookie)), undefined);
 });
+
+test('expiry timer invalidates known devices and retries after a storage failure', async t => {
+  const HOME = mkdtempSync('/tmp/tilde-session-timer-');
+  const paths = resolveRuntimePaths({ HOME });
+  let now = 100;
+  const clock = () => now;
+  const store = await openAccessStore(paths, clock);
+  const policy = resolveWebPolicy({ port: 8787, publicUrl: 'https://example.test' });
+  store.setPolicy(policy);
+  const rev = await store.createOwner(store.exchangeCode(store.issueCode('claim')), 'Synthetic-password!');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const sessions = createSessions(store, policy, clock);
+  t.after(() => { sessions.close(); store.close(); rmSync(HOME, { recursive: true }); });
+  const expired = sessions.issue(rev, false, 'Laptop');
+  const remembered = sessions.issue(rev, true, 'Phone');
+  const invalidated: string[] = [];
+  sessions.onInvalidated(ids => invalidated.push(...ids));
+  const withSessions = store.withSessions;
+  let attempts = 0;
+  store.withSessions = function (...args: Parameters<typeof withSessions>) {
+    if (++attempts <= 2) throw new Error('database busy');
+    return withSessions(...args);
+  } as typeof withSessions;
+  now += 12 * 3600000;
+  t.mock.timers.tick(12 * 3600000);
+  assert.deepEqual(new Set(invalidated), new Set([expired.session.id, remembered.session.id]));
+  assert.equal(attempts, 1);
+  t.mock.timers.tick(1000);
+  assert.equal(attempts, 2);
+  t.mock.timers.tick(1000);
+  assert.equal(attempts, 3);
+  assert.deepEqual(sessions.list().map(device => device.id), [remembered.session.id]);
+});

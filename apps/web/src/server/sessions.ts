@@ -48,6 +48,22 @@ export function createSessions(store: AccessStore, policy: WebPolicy, clock: () 
   function notify(ids: string[]) {
     if (ids.length) for (const listener of listeners) listener(ids);
   }
+  function schedule(delay: number) {
+    timer = setTimeout(expire, delay);
+    timer.unref();
+  }
+  function expire() {
+    try {
+      withRecords(() => undefined);
+    } catch {
+      // Storage is temporarily unavailable. Close sockets whose authorization
+      // cannot be established and retry without terminating the gateway.
+      const removed = [...known];
+      known.clear();
+      schedule(1000);
+      notify(removed);
+    }
+  }
   function withRecords<T>(fn: (records: SessionRecord[], revision: number, valid: boolean) => T): T {
     let active: SessionRecord[] = [];
     const result = store.withSessions((db, revision, claimed, saved) => {
@@ -77,8 +93,7 @@ export function createSessions(store: AccessStore, policy: WebPolicy, clock: () 
     clearTimeout(timer);
     const expiry = active.reduce((earliest, record) => Math.min(earliest, record.expires), Infinity);
     if (active.length) {
-      timer = setTimeout(() => withRecords(() => undefined), Math.max(1, Math.min(2147483647, expiry - clock())));
-      timer.unref();
+      schedule(Math.max(1, Math.min(2147483647, expiry - clock())));
     }
     // Notify after the transaction commits; listeners may call resolve synchronously.
     notify(removed);
