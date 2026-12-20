@@ -95,8 +95,11 @@ export function renderLogin(doc: Document, mode: SessionView['mode'], step: Excl
       credentials(doc, mode, step, action, done),
       el(doc, 'details', {},
         el(doc, 'summary', { text: step === 'login' ? 'Forgot password?' : 'Need a new code?' }),
-        'On the Tilde host, run ',
+        step === 'login' ? 'On the Tilde host, run ' : 'For initial setup, run ',
         el(doc, 'code', { text: step === 'login' ? 'tilde web reset-password' : 'tilde web setup-code' }),
-        step === 'login' ? ' to sign out all devices and get a recovery code. ' : ' to replace the old code. ',
+        step === 'login' ? ' to sign out all devices and get a recovery code. '
+          : ' on the Tilde host to replace the code. If password recovery was interrupted, run ',
+        step !== 'login' && el(doc, 'code', { text: 'tilde web reset-password' }),
+        step !== 'login' && ' again on the host to get a new recovery code. ',
         'Reload this page to start again.')));
 }

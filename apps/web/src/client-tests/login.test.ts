@@ -82,3 +82,12 @@ it('offers a retry instead of opening the workspace when the gateway is down', a
   assert.equal(root.querySelector('.workspace'), null);
   app.destroy();
 });
+
+it('distinguishes replacing an initial claim code from resuming password recovery', () => {
+  for (const step of ['claim', 'create'] as const) {
+    const view = renderLogin(createFakeDocument().asDocument(), 'proxy', step, 'test', async () => {}, () => {});
+    const help = view.querySelector('details')!.textContent!;
+    assert.match(help, /initial.*tilde web setup-code/i);
+    assert.match(help, /recovery.*tilde web reset-password/i);
+  }
+});

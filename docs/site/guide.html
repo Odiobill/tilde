@@ -150,7 +150,7 @@ server {
 }</code></pre>
         <p>Check the configuration with <code>nginx -t</code> before reloading. Keep request bodies, URLs, cookies, authorization headers and codes out of upstream logs and traces. Open the public HTTPS address on your phone. Host and Origin must match exactly.</p>
         <h3>Alternative for an isolated, trusted network</h3>
-        <aside>Direct HTTP is unencrypted. Anyone on the traffic path can steal passwords, provider keys, chats and session tokens or change commands. Never expose this port to the internet. Prefer HTTPS. Use a unique password and configure provider credentials locally.</aside>
+        <aside>Direct HTTP is unencrypted. Anyone on the traffic path can steal passwords, provider keys, chats and session tokens or change commands. Never expose this port to the internet. Prefer HTTPS. Use a unique password and configure provider credentials locally. Use a dedicated IP address for Tilde. Services on other ports of the same address may receive Tilde session cookies.</aside>
         <p>Stop the gateway and remove any proxy first. Replace the address with one assigned to the host. Restrict TCP 8787 to trusted clients on that interface.</p>
         <pre><code>tilde web --bind 192.168.1.50 --port 8787 --allow-insecure-http</code></pre>
         <p>Open <code>http://192.168.1.50:8787</code> using your chosen address. Tilde refuses wildcard binds and fails if the address is missing. Changing between HTTP and HTTPS requires a fresh claim and different password, even via local mode.</p>

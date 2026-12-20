@@ -37,3 +37,11 @@ test('candidate guide shows accepted web commands and proxy safeguards', async (
   for (const directive of ['Host $http_host', 'Origin $http_origin', 'Upgrade $http_upgrade',
     '/api/internal/', 'proxy_cache off', 'access_log off']) assert.ok(html.includes(directive), directive);
 });
+
+test('both direct HTTP guides warn about services sharing the cookie address', async () => {
+  for (const file of ['guide.html', '../../SECURITY.md']) {
+    const text = await fs.readFile(new URL(file, base), 'utf8');
+    assert.match(text, /direct HTTP.*dedicated (?:IP |IPv4 )?address/i, file);
+    assert.match(text, /other ports.*may receive Tilde .*cookies/i, file);
+  }
+});
