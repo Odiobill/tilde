@@ -16,12 +16,13 @@ if (gallery) {
 
   const dialog = document.querySelector('dialog');
   if (dialog?.showModal) {
-    for (const shot of shots) {
+    for (const shot of document.querySelectorAll('.shot, .phones a')) {
       shot.addEventListener('click', event => {
         if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
         event.preventDefault();
         const image = shot.querySelector('img').cloneNode();
         image.loading = 'eager';
+        if (image.height > image.width) image.classList.add('portrait');
         const viewer = dialog.querySelector('.full-image');
         viewer.replaceChildren(image);
         dialog.showModal();

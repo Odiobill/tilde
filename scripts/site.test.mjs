@@ -45,3 +45,16 @@ test('both direct HTTP guides warn about services sharing the cookie address', a
     assert.match(text, /other ports.*may receive Tilde .*cookies/i, file);
   }
 });
+
+test('mobile tour links the two high-resolution phone views to setup instructions', async () => {
+  const page = await fs.readFile(new URL('index.html', base), 'utf8');
+  assert.match(page, /href="guide\.html#self-hosting"/);
+  for (const name of ['mobile-chat', 'mobile-plan']) {
+    const file = 'assets/' + name + '.png';
+    assert.ok(page.includes('href="' + file + '"'));
+    assert.ok(page.includes('src="' + file + '"'));
+    const bytes = await fs.readFile(new URL(file, base));
+    assert.equal(bytes.readUInt32BE(16), 780);
+    assert.equal(bytes.readUInt32BE(20), 1688);
+  }
+});

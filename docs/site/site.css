@@ -126,6 +126,34 @@ pre code { display: block; font-size: 14px; white-space: pre; overflow-x: auto; 
 .copy span:empty { display: none }
 .install-code { background: #211e1b; color: #efe9e1; padding: 24px; line-height: 2; border-color: #39342d }
 .install-code .copy { color: #efe9e1 }
+/* Phone screenshots keep their native proportions, including in the viewer. */
+.mobile-tour {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
+  align-items: center;
+  gap: 8%;
+  border-top: 1px solid var(--line);
+}
+.mobile-copy { max-width: 425px }
+.mobile-copy p + p { margin-top: 16px }
+.phones {
+  grid-area: 1 / 1;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: 5%;
+  width: min(100%, 560px);
+  margin-inline: auto;
+}
+.phones a {
+  cursor: zoom-in;
+  overflow: hidden;
+  border-radius: clamp(12px, 2vw, 22px);
+  box-shadow: 0 24px 44px -16px rgb(var(--shade)/.26), 0 0 0 1px rgb(var(--shade)/.16);
+}
+.phones a + a { margin-top: 19% }
+.phones img { display: block; width: 100%; height: auto }
+.full-image img.portrait { width: min(94vw, 40dvh, 495px) }
 .privacy { background: var(--panel) }
 .explain p + h3 { margin-top: 30px }
 footer { border-top: 1px solid var(--line); color: var(--muted); gap: 24px; padding-block: 34px; font-size: 14px; flex-wrap: wrap }
@@ -173,6 +201,9 @@ html:has(dialog[open]) { overflow: hidden }
   .split { grid-template-columns: minmax(0,1fr); gap: 36px; max-width: 690px }
   .landscape { background-size: 1150px 100%; background-position: 64% bottom }
   .mast { min-height: 78px }
+  .mobile-tour { grid-template-columns: minmax(0, 1fr); gap: 40px; max-width: 690px }
+  .mobile-copy { max-width: 550px }
+  .phones { grid-area: auto; width: min(100%, 510px) }
   .section .link { margin-top: 12px }
 }
 @media (max-width: 640px) {
@@ -205,6 +236,8 @@ html:has(dialog[open]) { overflow: hidden }
   .full-image img { width: 840px }
 }
 @media (max-width: 370px) {
+  .mast nav { gap: 10px }
+  .github span { display: none }
   .views { gap: 9px }
   .views .icon { display: none }
 }
