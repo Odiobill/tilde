@@ -592,3 +592,42 @@ describe('renderConversationView', () => {
     assert.equal(textarea.value, '');
   });
 });
+
+it('checks session before connecting and removes private content on expired wake', async () => {
+  const doc = createFakeDocument();
+  const root = doc.createElement('div');
+  root.setAttribute('id', 'app');
+  doc.body.appendChild(root);
+  const calls: string[] = [];
+  let expired = false;
+  let finish!: () => void;
+  const { mountTildeWebApp } = await import('../client/main.js');
+  const app = mountTildeWebApp({ doc: doc.asDocument(), transport: {
+    async session() {
+      calls.push('session');
+      return { mode: 'direct', phase: expired ? 'login' : 'ready', stableUrl: true };
+    },
+    async sessionAction() {}, async devices() { throw Error(); },
+    onEvent: () => () => {}, onStatus(listener) {
+      this.connect = async () => { calls.push('connect'); listener('connected'); };
+      return () => {};
+    },
+    async connect() {}, close() {}, setVisible() {},
+    async call(method) {
+      if (method === 'memory.get') await new Promise<void>(resolve => { finish = resolve; });
+      return (method === 'memory.get' ? { content: 'private' } : []) as never;
+    },
+  } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ['session', 'connect']);
+  assert.match(root.textContent, /Unencrypted/i);
+  expired = true;
+  doc.dispatchEvent(new FakeEvent('visibilitychange'));
+  await new Promise(resolve => setImmediate(resolve));
+  finish();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(root.textContent, /Sign in/);
+  assert.doesNotMatch(root.textContent, /private/);
+  assert.equal(root.querySelector('.workspace'), null);
+  app.destroy();
+});

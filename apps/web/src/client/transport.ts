@@ -6,7 +6,35 @@ export type TransportStatus =
   | 'reconnecting'
   | 'disconnected';
 
+export interface SessionView {
+  mode: 'local' | 'direct' | 'proxy';
+  stableUrl: boolean;
+  phase: 'local' | 'claim' | 'login' | 'ready';
+}
+
+export interface SessionActions {
+  claim: { code: string };
+  create: { password: string };
+  login: { password: string; remember?: boolean };
+  password: { current: string; next: string };
+  logout: Record<string, never>;
+  revoke: { id: string };
+  'revoke-others': Record<string, never>;
+}
+
+export interface DeviceList {
+  currentId: string;
+  devices: { id: string; label: string; created: number; expires: number; lastUsed: number }[];
+}
+
+export class SessionError extends Error {
+  constructor(readonly status: number) { super('Session request denied'); }
+}
+
 export interface TildeTransport {
+  session(): Promise<SessionView>;
+  sessionAction<A extends keyof SessionActions>(action: A, params: SessionActions[A]): Promise<void>;
+  devices(): Promise<DeviceList>;
   call<M extends TildeRpcMethod>(
     method: M,
     params: TildeRpcMethods[M]['params'],
@@ -14,12 +42,13 @@ export interface TildeTransport {
   onEvent(listener: (event: TildeEvent) => void): () => void;
   onStatus(listener: (status: TransportStatus, detail?: string) => void): () => void;
   setVisible(visible: boolean): void;
-  connect(): Promise<void>;
+  connect(beforeReconnect?: () => Promise<boolean>): Promise<void>;
   close(): void;
 }
 
 export interface WebSocketTransportDeps {
   location?: Location;
+  fetch?: typeof fetch;
   WebSocketCtor?: typeof WebSocket;
   reconnectDelaysMs?: readonly number[];
 }
@@ -74,6 +103,7 @@ export function createWebSocketTransport(deps?: WebSocketTransportDeps): TildeTr
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   let connectEpoch = 0;
   let connectPromise: Promise<void> | undefined;
+  let beforeReconnect: (() => Promise<boolean>) | undefined;
   let currentVisible = true;
   let hasExplicitVisibility = false;
 
@@ -250,6 +280,7 @@ export function createWebSocketTransport(deps?: WebSocketTransportDeps): TildeTr
       return;
     }
     setStatus(isReconnect ? 'reconnecting' : 'connecting');
+    if (isReconnect && beforeReconnect && !await beforeReconnect()) return;
     await openSocket(epoch);
   };
 
@@ -264,7 +295,33 @@ export function createWebSocketTransport(deps?: WebSocketTransportDeps): TildeTr
     return run;
   };
 
+  async function request(path: string, params?: unknown) {
+    const response = await (deps?.fetch ?? globalThis.fetch)('/api/session' + path, {
+      mode: 'same-origin', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(15000),
+      ...(params === undefined ? {} : {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Tilde-Request': '1' },
+        body: JSON.stringify(params),
+      }),
+    });
+    if (!response.ok) throw new SessionError(response.status);
+    return response.json();
+  }
+
   return {
+    async session() {
+      const view: SessionView = await request('');
+      if (typeof view.stableUrl !== 'boolean' || !(view.mode === 'local'
+        ? view.phase === 'local'
+        : ['direct', 'proxy'].includes(view.mode) && ['claim', 'login', 'ready'].includes(view.phase))) {
+        throw new SessionError(502);
+      }
+      return view;
+    },
+    async sessionAction(action, params) {
+      if ((await request('/' + action, params)).ok !== true) throw new SessionError(502);
+    },
+    devices: () => request('/devices'),
     call<M extends TildeRpcMethod>(
       method: M,
       params: TildeRpcMethods[M]['params'],
@@ -326,7 +383,8 @@ export function createWebSocketTransport(deps?: WebSocketTransportDeps): TildeTr
       }
     },
 
-    connect(): Promise<void> {
+    connect(check): Promise<void> {
+      beforeReconnect = check;
       if (connectPromise) {
         return connectPromise;
       }

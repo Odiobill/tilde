@@ -11,7 +11,7 @@ import type {
   TildeConfig,
   TildeEvent,
 } from '@tilde/protocol';
-import type { TransportStatus } from './transport.js';
+import type { SessionView, TransportStatus } from './transport.js';
 
 export type ThemePreference = 'system' | 'dark' | 'light';
 
@@ -35,6 +35,7 @@ export interface AppSnapshot {
 }
 
 export interface WebAppState {
+  session?: SessionView;
   transportStatus: TransportStatus;
   transportDetail?: string;
   hydrated: boolean;
@@ -97,6 +98,7 @@ function createDefaultState(initial?: Partial<WebAppState>): WebAppState {
   const onboardingOpen =
     initial?.onboardingOpen ?? (initial?.config ? !initial.config.defaultProvider : false);
   return {
+    session: initial?.session,
     transportStatus: initial?.transportStatus ?? 'disconnected',
     transportDetail: initial?.transportDetail,
     hydrated: initial?.hydrated ?? false,

@@ -1629,3 +1629,53 @@ a {
     scroll-behavior: auto !important;
   }
 }
+
+.access-page {
+  display: flex;
+  height: 100%;
+  overflow: auto;
+  padding: max(16px, env(safe-area-inset-top)) 16px max(16px, env(safe-area-inset-bottom));
+}
+.access-card {
+  width: min(100%, 27rem);
+  margin: auto;
+  padding: clamp(18px, 5vw, 32px);
+  overflow-wrap: anywhere;
+}
+.access-card, .credentials, .device-list {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+.access-card strong, .http-status { color: var(--color-accent); }
+.http-status { font-size: 0.8rem; }
+.access-card h1, .access-card p, .credentials p, .device-list p { margin: 0; }
+.access-card p, .credentials p, .device-list p { line-height: 1.5; }
+.credential-row { display: flex; gap: 8px; margin-top: 6px; }
+.credential-row .input { min-width: 0; font-size: 16px; }
+.credentials [role="alert"]:empty { display: none; }
+.credentials [role="alert"] { color: var(--color-accent); }
+.credentials .btn, .device-list .btn, .access-card summary, .settings-section summary {
+  min-height: 44px;
+  white-space: normal;
+  cursor: pointer;
+}
+.access-card summary, .settings-section summary { padding-block: 12px; }
+.session-view { height: 100%; }
+@media (max-width: 440px) {
+  .topbar:has(.http-status) .brand-name { display: none; }
+  .topbar:has(.http-status) .topbar-right { gap: 4px; }
+}
+.access-card h1 {
+  font: 600 clamp(1.5rem, 6.7vw, 2rem)/1.15 var(--font-serif);
+  letter-spacing: -0.02em;
+}
+.access-hint, .access-card summary { color: var(--color-muted); font-size: 0.9rem; }
+.credentials .btn { justify-content: center; }
+.credentials .credential-row .btn {
+  flex: none;
+  min-width: 64px;
+  white-space: nowrap;
+  border-color: var(--color-border-strong);
+}
+.credentials .btn-accent { font-size: 1rem; font-weight: 600; }

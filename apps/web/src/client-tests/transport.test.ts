@@ -292,3 +292,46 @@ describe('client transport', () => {
     transport.close();
   });
 });
+
+it('uses same-origin JSON mutations and suppresses sensitive response errors', async () => {
+  const transport = createWebSocketTransport({
+    fetch: async (url, init) => {
+      assert.equal(url, '/api/session/login');
+      assert.equal(init?.method, 'POST');
+      assert.equal(new Headers(init?.headers).get('X-Tilde-Request'), '1');
+      assert.equal(init?.redirect, 'error');
+      return new Response('private', { status: 401 });
+    },
+  });
+  await assert.rejects(transport.sessionAction('login', { password: 'synthetic' }), /denied/);
+});
+
+it('stops reconnecting when the socket closes and the session is gone', async () => {
+  const { createFakeDocument } = await import('./fake-dom.js');
+  const { mountTildeWebApp } = await import('../client/main.js');
+  const doc = createFakeDocument();
+  const root = doc.createElement('div');
+  root.setAttribute('id', 'app');
+  doc.body.appendChild(root);
+  FakeWebSocket.instances = [];
+  let checks = 0;
+  const transport = createWebSocketTransport({
+    location: createFakeLocation(),
+    WebSocketCtor: FakeWebSocket as unknown as typeof WebSocket,
+    reconnectDelaysMs: [1],
+    fetch: async () => Response.json({
+      mode: 'direct', stableUrl: true, phase: ++checks === 1 ? 'ready' : 'login',
+    }),
+  });
+  const app = mountTildeWebApp({ doc: doc.asDocument(), transport });
+  await new Promise(resolve => setImmediate(resolve));
+  const ws = FakeWebSocket.instances[0]!;
+  ws.open();
+  ws.close(1008);
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(checks, 2);
+  assert.equal(FakeWebSocket.instances.length, 1);
+  assert.match(root.textContent, /Sign in/);
+  assert.equal(root.querySelector('.workspace'), null);
+  app.destroy();
+});

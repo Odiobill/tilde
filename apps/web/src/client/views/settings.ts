@@ -5,6 +5,7 @@ import type { ThemePreference, WebAppState } from '../state.js';
 export type NotificationPermissionState = 'default' | 'granted' | 'denied' | 'unsupported';
 
 export interface SettingsCallbacks {
+  security?: HTMLElement;
   memoryDraft?: string;
   memorySaving?: boolean;
   memoryError?: string;
@@ -341,6 +342,7 @@ export function renderSettingsDrawer(
         on: { click: () => callbacks.onClose() },
       }),
     ),
+    callbacks.security,
     memorySection,
     profileSection,
     modelSection,

@@ -6,7 +6,9 @@ import type {
 } from '@tilde/protocol';
 import { clearElement, el } from './dom.js';
 import { createAppStore, type ThemePreference, type WebAction, type WebAppState } from './state.js';
-import { createWebSocketTransport, type TildeTransport } from './transport.js';
+import { renderDevices } from './views/devices.js';
+import { renderLogin, warning } from './views/login.js';
+import { createWebSocketTransport, SessionError, type SessionView, type TildeTransport } from './transport.js';
 import { renderConversationView, renderLiveResponse } from './views/conversation.js';
 import {
   renderOnboarding,
@@ -287,6 +289,168 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
     return { destroy: () => undefined };
   }
 
+  const transport = deps?.transport ?? createWebSocketTransport(win ? { location: win.location } : undefined);
+  return mountSession(doc, win, mountRoot, transport);
+}
+
+function mountSession(doc: Document, win: Window | undefined, root: HTMLElement, transport: TildeTransport) {
+  applyThemeToDocument(doc, readStoredTheme(win));
+  const mountRoot = el(doc, 'div', { className: 'session-view' });
+  const status = el(doc, 'p', { text: 'Connecting to Tilde…', attrs: { role: 'status' } });
+  clearElement(root);
+  root.appendChild(status);
+  root.appendChild(mountRoot);
+  let generation = 0;
+  let wakeRevision = 0;
+  let disposed = false;
+  let workspace: ReturnType<typeof mountWorkspace> | undefined;
+  let previous: SessionView | undefined;
+  let watchdog: ReturnType<typeof setTimeout> | undefined;
+
+  function protect() {
+    if (previous?.mode !== 'local') {
+      mountRoot.hidden = true;
+      status.hidden = false;
+    }
+  }
+
+  function reveal() {
+    status.hidden = true;
+    mountRoot.hidden = false;
+  }
+
+  function clear() {
+    clearTimeout(watchdog);
+    generation++;
+    for (const input of mountRoot.querySelectorAll('input')) input.value = '';
+    workspace?.destroy();
+    workspace = undefined;
+    previous = undefined;
+    clearElement(mountRoot);
+    reveal();
+  }
+
+  function offline() {
+    clear();
+    mountRoot.appendChild(el(doc, 'main', { className: 'access-page' },
+      el(doc, 'section', { className: 'panel access-card' },
+        el(doc, 'h1', { text: 'Tilde is unreachable' }),
+        el(doc, 'p', { text: 'Check the network and gateway. No commands are queued.' }),
+        el(doc, 'button', { className: 'btn btn-accent', text: 'Try again', on: { click: restart } }))));
+  }
+
+  function restart() {
+    clear();
+    protect();
+    void check();
+  }
+
+  // A workspace owns one store and one set of DOM slots. Retire both together:
+  // old promises can never render into a subsequent owner's workspace.
+  async function check(reconnecting = false): Promise<boolean> {
+    const ticket = generation;
+    const wake = wakeRevision;
+    if (disposed) return false;
+    if (workspace) protect();
+    try {
+      const session = await transport.session();
+      if (ticket !== generation || disposed || (!reconnecting && wake !== wakeRevision)) return false;
+      if (previous?.phase === session.phase && previous.mode === session.mode) {
+        if (reconnecting) return true;
+        if (workspace) {
+          clearTimeout(watchdog);
+          watchdog = setTimeout(offline, 15000);
+          const live = await workspace.resume();
+          if (!live || ticket !== generation || wake !== wakeRevision) return false;
+          clearTimeout(watchdog);
+        }
+        if (!doc.hidden) reveal();
+        return true;
+      }
+      clear();
+      const scope = generation;
+      previous = session;
+      const active = () => !disposed && scope === generation;
+      const recheck = () => { if (active()) restart(); };
+      if (session.phase === 'login' || session.phase === 'claim') {
+        const show = (step: 'login' | 'claim' | 'create') => {
+          clearElement(mountRoot);
+          mountRoot.appendChild(renderLogin(doc, session.mode, step, win?.location?.host ?? '',
+            async (action, params) => {
+              if (!active()) throw new SessionError(401);
+              try { await transport.sessionAction(action, params); }
+              catch (error) {
+                if (active() && error instanceof SessionError && error.status === 401) void check();
+                throw error;
+              }
+            }, () => {
+              if (!active()) return;
+              if (step === 'claim') show('create');
+              else recheck();
+            }));
+        };
+        show(session.phase);
+        return false;
+      }
+      let checkedWake = wakeRevision;
+      const connecting = () => {
+        if (!active()) return;
+        protect();
+        clearTimeout(watchdog);
+        watchdog = setTimeout(offline, 15000);
+      };
+      connecting();
+      workspace = mountWorkspace(doc, win, mountRoot, transport, session, recheck,
+        async () => {
+          const revision = wakeRevision;
+          const ready = await check(true);
+          if (ready) checkedWake = revision;
+          return ready;
+        }, connecting, () => {
+          if (active() && checkedWake !== wakeRevision) {
+            void check();
+          } else if (active()) {
+            clearTimeout(watchdog);
+            if (!doc.hidden) reveal();
+          }
+        });
+      return false;
+    } catch {
+      if (ticket === generation && !disposed && (reconnecting || wakeRevision === wake)) offline();
+      return false;
+    }
+  }
+
+  const wake = () => {
+    if (doc.hidden) {
+      if (workspace) protect();
+    } else {
+      wakeRevision++;
+      void check();
+    }
+  };
+  const pageShow = (event: PageTransitionEvent) => { if (event.persisted) restart(); };
+  doc.addEventListener('visibilitychange', wake);
+  win?.addEventListener?.('online', wake);
+  win?.addEventListener?.('offline', offline);
+  win?.addEventListener?.('pagehide', clear);
+  win?.addEventListener?.('pageshow', pageShow);
+  restart();
+  return { destroy() {
+    disposed = true;
+    doc.removeEventListener('visibilitychange', wake);
+    win?.removeEventListener?.('online', wake);
+    win?.removeEventListener?.('offline', offline);
+    win?.removeEventListener?.('pagehide', clear);
+    win?.removeEventListener?.('pageshow', pageShow);
+    clear();
+    clearElement(root);
+  } };
+}
+
+function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLElement,
+  transport: TildeTransport, session: SessionView, recheck: () => void,
+  beforeReconnect: () => Promise<boolean>, connecting: () => void, connected: () => void) {
   const workspaceSlot = el(doc, 'div', { className: 'slot-workspace' });
   const settingsSlot = el(doc, 'div', { className: 'slot-settings' });
   const onboardingSlot = el(doc, 'div', { className: 'slot-onboarding' });
@@ -298,10 +462,7 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
   const initialTheme = readStoredTheme(win);
   applyThemeToDocument(doc, initialTheme);
 
-  const store = createAppStore({ theme: initialTheme });
-  const transport =
-    deps?.transport ??
-    createWebSocketTransport(win ? { location: win.location } : undefined);
+  const store = createAppStore({ theme: initialTheme, session });
 
   let destroyed = false;
   let hydrating = false;
@@ -367,6 +528,7 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
   };
 
   const refreshProviders = async (): Promise<void> => {
+    if (destroyed) return;
     try {
       const providers = await transport.call('auth.listProviders', undefined);
       if (destroyed) {
@@ -513,7 +675,7 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
     if (!conversationId) {
       try {
         const created = await transport.call('conversations.create', { providerId, modelId });
-        if (destroyed) {
+        if (destroyed || mountRoot.hidden) {
           return;
         }
         store.dispatch({
@@ -660,7 +822,8 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
         doc,
         'div',
         { className: 'topbar-right' },
-        modelBadge
+        session.mode === 'direct' && el(doc, 'span', { className: 'http-status', text: 'Unencrypted' }),
+        session.mode !== 'direct' && modelBadge
           ? el(doc, 'span', { className: 'topbar-badge', dataset: { badge: 'model' }, text: modelBadge })
           : null,
         activeTasks > 0
@@ -806,12 +969,17 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
     if (nextScroll) nextScroll.scrollTop = followEnd ? nextScroll.scrollHeight : top;
   };
 
+  let security: HTMLElement | undefined;
   const renderSettingsSlot = (state: WebAppState): void => {
+    if (destroyed) return;
+    if (!state.settingsOpen) security = undefined;
+    else if (session.mode !== 'local') security ??= renderDevices(doc, session.mode, transport, recheck);
     const focusSnapshot = captureFocusState(settingsSlot, doc);
     clearElement(settingsSlot);
     if (state.settingsOpen) {
       settingsSlot.appendChild(
         renderSettingsDrawer(doc, state, {
+          security,
           memoryDraft,
           memorySaving,
           memoryError,
@@ -910,6 +1078,7 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
   };
 
   const renderOnboardingSlot = (state: WebAppState): void => {
+    if (destroyed) return;
     const focusSnapshot = captureFocusState(onboardingSlot, doc);
     clearElement(onboardingSlot);
     if (state.onboardingOpen) {
@@ -1118,6 +1287,8 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
           onCopyText: copyText,
         }),
       );
+      const panel = onboardingSlot.querySelector('.onboarding-panel');
+      if (panel && session.mode === 'direct') panel.insertBefore(warning(doc), panel.firstChild);
       restoreFocusState(onboardingSlot, focusSnapshot);
     }
   };
@@ -1133,10 +1304,11 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
   };
 
   const onVisibilityChange = (): void => {
-    transport.setVisible(!isDocHidden());
+    if (isDocHidden()) transport.setVisible(false);
   };
 
   const onKeyDown = (event: Event): void => {
+    if (mountRoot.hidden) return;
     const keyEvent = event as KeyboardEvent;
     if ((keyEvent.ctrlKey || keyEvent.metaKey) && !keyEvent.shiftKey && !keyEvent.altKey) {
       const lower = keyEvent.key.toLowerCase();
@@ -1177,7 +1349,9 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
   });
   const unsubStatus = transport.onStatus((status, detail) => {
     store.dispatch({ type: 'transport_status', status, detail });
+    if (status === 'reconnecting' || status === 'disconnected') connecting();
     if (status === 'connected') {
+      connected();
       transport.setVisible(!isDocHidden());
       void hydrate();
     }
@@ -1205,9 +1379,15 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
 
   render();
   transport.setVisible(!isDocHidden());
-  void transport.connect();
+  void transport.connect(beforeReconnect).catch(() => { if (!destroyed) connecting(); });
 
   return {
+    async resume() {
+      transport.setVisible(!isDocHidden());
+      if (store.getState().transportStatus !== 'connected') return false;
+      await hydrate();
+      return store.getState().transportStatus === 'connected';
+    },
     destroy(): void {
       if (destroyed) {
         return;
@@ -1218,6 +1398,7 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void
       unsubStore();
       unsubStatus();
       unsubEvents();
+      for (const area of mountRoot.querySelectorAll('textarea')) area.value = '';
       transport.close();
       clearElement(mountRoot);
     },

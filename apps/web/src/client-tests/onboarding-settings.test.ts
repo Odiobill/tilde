@@ -149,6 +149,9 @@ function createFakeTransport() {
   let closed = false;
 
   const transport: TildeTransport = {
+    async session() { return { mode: "local", phase: "local", stableUrl: false }; },
+    async sessionAction() {},
+    async devices() { return { currentId: "", devices: [] }; },
     async call<M extends TildeRpcMethod>(
       method: M,
       params: TildeRpcMethods[M]['params'],
