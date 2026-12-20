@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import net from 'node:net';
@@ -278,6 +281,66 @@ describe('Web Bridge E2E', () => {
     });
     return { paths, bridge, daemon };
   }
+
+  it('gates conversations behind ownership and rejects a revoked browser', { timeout: 15000 }, async () => {
+    const { bridge, paths, daemon } = await setupStack();
+    const port = bridge.port;
+    await bridge.stop();
+    const { withStoppedWebStore, resolveWebPolicy } = await import('./index.js');
+    const host = `127.0.0.1:${port}`;
+    const Origin = 'https://' + host;
+    const code = await withStoppedWebStore(paths, store => {
+      store.setPolicy(resolveWebPolicy({ port, publicUrl: Origin }));
+      return store.issueCode('claim');
+    });
+    const gateway = createWebBridgeServer({ paths, notifications: false });
+    cleanups.push(() => gateway.stop());
+    await gateway.start();
+
+    // Simulate the proxy's plaintext upstream connection with the public HTTPS Origin.
+    const request = async (route: string, data?: unknown, Cookie = '', status = 200) => {
+      const response = await fetch('http://' + host + '/api/session/' + route, {
+        method: data ? 'POST' : 'GET',
+        headers: { Origin, Cookie, 'Content-Type': 'application/json', 'X-Tilde-Request': '1' },
+        body: JSON.stringify(data),
+      });
+      assert.equal(response.status, status);
+      const body = await response.text();
+      return { body, cookie: response.headers.getSetCookie()[0]?.split(';')[0] ?? '' };
+    };
+    const connect = (Cookie: string) => new Promise<WebSocket>((resolve, reject) => {
+      const socket = new WebSocket('ws://' + host + '/ws', { headers: { Origin, Cookie } } as unknown as string);
+      socket.onopen = () => resolve(socket);
+      socket.onerror = () => reject(new Error('Upgrade denied'));
+    });
+    const denied = await request('devices', undefined, '', 401);
+    const grant = (await request('claim', { code })).cookie;
+    await assert.rejects(connect(grant), /Upgrade denied/);
+    assert.deepEqual(daemon.getCalls(), []);
+    const password = 'Synthetic-password!';
+    const owner = (await request('create', { password }, grant)).cookie;
+    const device = (await request('login', { password, remember: true })).cookie;
+    const socket = await connect(device);
+    const reply = new Promise<string>(resolve => { socket.onmessage = event => resolve(String(event.data)); });
+    socket.send(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'conversations.create', params: { title: 'Private chat' } }));
+    assert.equal(JSON.parse(await reply).result.title, 'Private chat');
+    const closed = new Promise<number>(resolve => { socket.onclose = event => resolve(event.code); });
+    await request('revoke-others', {}, owner);
+    assert.equal(await closed, 1008);
+    await assert.rejects(connect(device), /Upgrade denied/);
+    const error = await request('login', { password: password + 'wrong' }, '', 401);
+    const cli = fileURLToPath(new URL('../../../cli/dist/main.js', import.meta.url));
+    const { stdout, stderr } = await promisify(execFile)(process.execPath, [cli, 'web', 'status', '--json'], {
+      env: { PATH: '', HOME: path.dirname(paths.dataDir), XDG_RUNTIME_DIR: path.dirname(paths.socketDir),
+        XDG_CONFIG_HOME: path.dirname(paths.configDir), XDG_DATA_HOME: path.dirname(paths.dataDir) },
+    });
+    assert.equal(JSON.parse(stdout).running, true);
+    const diagnostics = stdout + stderr + denied.body + error.body;
+    for (const secret of [password, code, gateway.adminSecret, 'e2e-host', 'Private chat',
+      ...[grant, owner, device].map(cookie => cookie.split('=')[1]!)]) {
+      assert.ok(secret && !diagnostics.includes(secret));
+    }
+  });
 
   it('requires a new password across HTTP, local and HTTPS restarts', async () => {
     const { bridge, paths } = await setupStack();

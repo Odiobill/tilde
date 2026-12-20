@@ -47,7 +47,7 @@ function readPackageVersion(): string {
   } catch {
     // Fall back to static package version if package.json cannot be resolved.
   }
-  return '0.2.0';
+  return '0.2.1';
 }
 
 export const DAEMON_VERSION = readPackageVersion();

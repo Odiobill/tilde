@@ -21,3 +21,19 @@ test('the site and guide resolve local files and anchors under the GitHub Pages 
     }
   }
 });
+
+test('candidate guide shows accepted web commands and proxy safeguards', async () => {
+  const { parseCli } = await import('../apps/cli/dist/args.js');
+  const html = await fs.readFile(new URL('guide.html', base), 'utf8');
+  for (const command of [
+    'web --port 8787 --public-url https://tilde.example.com',
+    'web --bind 192.168.1.50 --port 8787 --allow-insecure-http',
+    'web setup-code', 'web reset-password', 'web status', 'web stop', 'web --local',
+    'web enable', 'web disable', 'web --foreground',
+  ]) {
+    assert.ok(html.includes('tilde ' + command), command);
+    assert.equal(parseCli(command.split(' ')).kind, 'web');
+  }
+  for (const directive of ['Host $http_host', 'Origin $http_origin', 'Upgrade $http_upgrade',
+    '/api/internal/', 'proxy_cache off', 'access_log off']) assert.ok(html.includes(directive), directive);
+});

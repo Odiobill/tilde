@@ -8,7 +8,9 @@
 
 [Terminal view](docs/site/assets/terminal.png) · [Expanded Plan Check](docs/site/assets/plan-check.png) · Screenshots from the running interfaces use synthetic conversations.
 
-Tilde uses a pure-TypeScript background daemon (`tilde-agentd`) over a user-private Unix socket, paired with a first-class terminal CLI and interactive TUI (`tilde`) plus an optional local Web UI (`tilde web`). There are no GUI toolkit, Rust or C++ build requirements.
+Tilde uses a pure-TypeScript background daemon (`tilde-agentd`) over a user-private Unix socket, paired with a first-class terminal CLI and interactive TUI (`tilde`) plus an optional Web UI (`tilde web`). There are no GUI toolkit, Rust or C++ build requirements.
+
+> **[0.2.1 candidate](docs/releases/0.2.1.md)** adds optional phone access. The installation commands below track stable 0.2.0.
 
 > **[Tilde 0.2.0 release notes](docs/releases/0.2.0.md)** · Upgrading from 0.1.x? Back up your configuration and state first. There is no automatic migration of earlier conversations or settings.
 
@@ -20,7 +22,7 @@ Ordinary shell and file tools run with your account’s permissions, without a s
 
 ## Install
 
-To install Tilde 0.2.0, use Git and an internet connection as a regular Linux user. If you already have this checkout, skip the first two commands. The installer uses your system **Node.js `>=22.19.0`** and `npm` when available, or automatically downloads a checksum-verified portable Node.js 22 LTS runtime into `~/.local/lib/tilde-node` (leaving system Node, e.g. Debian 13's Node 20, untouched):
+To install Tilde 0.2.0, use Git and an internet connection as a regular Linux user. If you already have the stable tag checked out, skip the first two commands. The installer uses your system **Node.js `>=22.19.0`** and `npm` when available, or automatically downloads a checksum-verified portable Node.js 22 LTS runtime into `~/.local/lib/tilde-node` (leaving system Node, e.g. Debian 13's Node 20, untouched):
 
 ```sh
 git clone -b v0.2.0 https://github.com/Odiobill/tilde.git
@@ -52,7 +54,7 @@ tilde setup
 
 To keep inference local, start a model on your machine and select **Use a local model**. Setup checks ports 11434 and 8080. If discovery finds nothing, enter a loopback endpoint such as `http://127.0.0.1:1234/v1`.
 
-Try a new conversation with `tilde ask -n "Which Linux distribution am I using?"`. Run `tilde` for the interactive terminal or `tilde web` to print the local browser URL. If setup fails, run `tilde doctor` and check the [troubleshooting guide](https://odiobill.github.io/tilde/guide.html#troubleshooting).
+Try a new conversation with `tilde ask -n "Which Linux distribution am I using?"`. Run `tilde` for the interactive terminal or `tilde web` to print the browser URL. If setup fails, run `tilde doctor` and check the [troubleshooting guide](https://odiobill.github.io/tilde/guide.html#troubleshooting).
 
 ## Command Reference
 
@@ -68,7 +70,7 @@ Try a new conversation with `tilde ask -n "Which Linux distribution am I using?"
 | `tilde doctor [--json]` | Check Node.js, daemon/socket health, `systemd --user` status, auth configuration, privilege tooling (`sudo`, `setsid`, `pkexec`), and machine profile. |
 | `tilde memory [print\|edit\|path]` | Print, edit, or show the path to `$XDG_DATA_HOME/tilde/memory.md`. |
 | `tilde daemon [start\|stop\|status\|foreground]` | Manage `tilde-agentd` on both systemd and non-systemd systems (defaults to `status`). |
-| `tilde web [start\|stop\|status] [--port <n>] [--foreground] [--json]` | Start, inspect, or stop the pure-TS local Web UI bridge on `127.0.0.1` (prints `http://127.0.0.1:<port>`). |
+| `tilde web [start\|stop\|status] [--port <n>] [--foreground] [--json]` | Manage the web gateway. See [candidate options](#web-access) for self-hosting. |
 | `tilde help [command]` / `-h` / `-v` | Show general or per-command help, or print the CLI version. |
 
 Examples:
@@ -81,22 +83,21 @@ tilde attach 1  # Use the ID printed by tilde tasks
 tilde web
 ```
 
-## Local Web UI (`tilde web`)
+## Web access
 
-`tilde web` runs a zero-dependency local HTTP + WebSocket gateway (`apps/web`) that connects to `tilde-agentd` over the same user-private Unix socket:
+On a fresh install, `tilde web` starts the daemon and gateway and prints a random loopback URL. Use `tilde web status --json` to find it again and `tilde web stop` to stop the gateway. Local mode has no login. Other accounts can reach loopback, so use the terminal on shared machines.
 
-- `tilde web` / `tilde web start` — ensures `tilde-agentd` and `tilde-web` are running and prints `http://127.0.0.1:<port>` without auto-opening a browser.
-- `tilde web --foreground` — runs `tilde-web` attached to the current terminal until `SIGINT`/`SIGTERM`.
-- `tilde web --port <n>` — binds `127.0.0.1:<n>` instead of an ephemeral port (`0-65535`).
-- `tilde web status [--json]` / `tilde web stop` — checks status (never emits secret keys) or stops `tilde-web`.
+The **0.2.1 candidate** saves network settings for subsequent starts. Stop the gateway before changing them. Follow the [phone setup guide](docs/site/guide.html#self-hosting) for the full nginx configuration and firewall scope. For a trusted HTTPS proxy on the same host, run the following command.
 
-### Loopback Security Model
+```sh
+tilde web --port 8787 --public-url https://tilde.example.com
+```
 
-- Listens strictly on `127.0.0.1:<port>` (never `0.0.0.0` or `::`).
-- Validates `Host` (`127.0.0.1:<port>`), `Origin` (`http://127.0.0.1:<port>`), and `Sec-Fetch-Site` (`same-origin` or omitted for non-browser clients) on HTTP requests and WebSocket upgrades (`/ws`) to block cross-site browser attacks (CSRF / CSWSH) and DNS rebinding.
-- Sends strict security headers on every response: `Content-Security-Policy` (`default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' ws://127.0.0.1:<port>; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store`.
-- Designed for single-user local hosts: serves plain `http://127.0.0.1:<port>` without an expiring `#code=` bootstrap or browser session cookie flow. The `0600` user-owned runtime state file at `$XDG_RUNTIME_DIR/tilde/web.json` (fallback `/tmp/tilde-<uid>/web.json`) stores only `adminSecret` for `tilde web stop`, while `web.log` lives under `$XDG_DATA_HOME/tilde`. On shared multi-user machines where other local OS users can connect to loopback TCP ports, use `tilde` / `tilde tui` over the user-private Unix socket instead.
-- `tilde web status --json` exposes only `{ running, pid, url }` (or `{ running: false }`) — zero secrets.
+Open your public HTTPS URL and enter the one-time terminal code within 15 minutes. Set a unique web password. Use `tilde web setup-code` to replace a lost initial code or `tilde web reset-password` to invalidate an existing password and all devices. Both require an interactive terminal.
+
+Direct HTTP requires an assigned IPv4 address, a fixed port and `--allow-insecure-http`. Anyone on the traffic path can steal credentials and sessions or change commands. Limit access to trusted devices on an isolated network. Tilde never opens firewall ports.
+
+Use `tilde web enable` for the installed systemd user unit or supervise `tilde web --foreground`. To return to anonymous loopback, **remove any proxy and firewall exception first**, then run `tilde web disable` for the service or stop the manual gateway, followed by `tilde web --local`.
 
 ## Root Plans Over SSH (Client-Hosted `sudo`)
 

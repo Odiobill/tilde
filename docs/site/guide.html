@@ -36,6 +36,7 @@
       <a href="#tasks">04 · Tasks &amp; SSH</a>
       <a href="#permissions">05 · Plans &amp; privacy</a>
       <a href="#troubleshooting">06 · Troubleshooting</a>
+      <a href="#self-hosting">07 · Phone access (candidate)</a>
     </nav>
     <article>
       <section id="install">
@@ -110,6 +111,61 @@ tilde doctor</code></pre>
         <p>Check for an interactive terminal, <code>sudo</code> and <code>setsid</code> over SSH, or a working desktop polkit agent and <code>pkexec</code>. A restricted process may forbid elevation. Inspect the plan status and logs before retrying in a session where you have permission.</p>
         <h3>Need more detail?</h3>
         <p>Use <code>tilde help</code> or <code>tilde help ask</code>. See the <a href="https://github.com/Odiobill/tilde#command-reference">command reference</a> and <a href="https://github.com/Odiobill/tilde/issues">issue tracker</a>. Follow the <a href="https://github.com/Odiobill/tilde/blob/main/SECURITY.md">security policy</a> for private reports.</p>
+      </section>
+      <section id="self-hosting">
+        <h2>Use Tilde from a phone</h2>
+        <p>These steps require the unpublished 0.2.1 candidate. The stable install above stays local. To upgrade from 0.2.0, finish active work, stop the web gateway and daemon, and back up your config, data and Pi credentials privately. Run the installer from the candidate checkout with the same prefix and service options as before.</p>
+        <pre><code>tilde web stop
+tilde daemon stop
+./scripts/install.sh
+tilde --version
+tilde doctor</code></pre>
+        <p>A fresh <code>tilde web</code> uses a random loopback port with no login. Network settings persist across starts once you choose them. A signed-in device can act as your Linux user. Limit firewall access to your own devices on a private network or VPN. Tilde makes no firewall changes.</p>
+        <h3>Recommended setup over HTTPS</h3>
+        <p>Use a dedicated hostname that resolves to your proxy and a certificate trusted by your phone. Replace the example hostname and certificate paths. Start the gateway on the same host as nginx, then enable this site inside nginx’s HTTP configuration. Serve the whole origin, including WebSocket upgrades at <code>/ws</code>. Allow only the proxy’s HTTPS port through the firewall.</p>
+        <pre><code>tilde web --port 8787 --public-url https://tilde.example.com</code></pre>
+        <pre><code>map $http_upgrade $tilde_connection {
+    default upgrade;
+    '' close;
+}
+server {
+    listen 443 ssl;
+    server_name tilde.example.com;
+    ssl_certificate /etc/nginx/tilde/fullchain.pem;
+    ssl_certificate_key /etc/nginx/tilde/privkey.pem;
+    access_log off;
+    error_log /dev/null;
+    location ^~ /api/internal/ { return 404; }
+    location / {
+        proxy_pass http://127.0.0.1:8787;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header Origin $http_origin;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $tilde_connection;
+        proxy_read_timeout 13h;
+        proxy_cache off;
+        proxy_buffering off;
+    }
+}</code></pre>
+        <p>Check the configuration with <code>nginx -t</code> before reloading. Keep request bodies, URLs, cookies, authorization headers and codes out of upstream logs and traces. Open the public HTTPS address on your phone. Host and Origin must match exactly.</p>
+        <h3>Alternative for an isolated, trusted network</h3>
+        <aside>Direct HTTP is unencrypted. Anyone on the traffic path can steal passwords, provider keys, chats and session tokens or change commands. Never expose this port to the internet. Prefer HTTPS. Use a unique password and configure provider credentials locally.</aside>
+        <p>Stop the gateway and remove any proxy first. Replace the address with one assigned to the host. Restrict TCP 8787 to trusted clients on that interface.</p>
+        <pre><code>tilde web --bind 192.168.1.50 --port 8787 --allow-insecure-http</code></pre>
+        <p>Open <code>http://192.168.1.50:8787</code> using your chosen address. Tilde refuses wildcard binds and fails if the address is missing. Changing between HTTP and HTTPS requires a fresh claim and different password, even via local mode.</p>
+        <h3>Claim ownership and sign in</h3>
+        <p>Enter the one-time terminal code within 15 minutes. Run <code>tilde web setup-code</code> interactively to replace a lost initial code. Choose a separate web password and use it to sign in on other devices. Sessions last up to 12 hours. Only HTTPS offers 30-day remembered devices. Revoke a lost device in Settings. For recovery, run <code>tilde web reset-password</code> in a private terminal. This immediately invalidates the password and sessions. Use the new code in your browser.</p>
+        <p>Choose a model in Settings. Loopback refers to the Linux host. Use a provider device code when available. If switching apps interrupts sign-in, check provider status before starting over. For host-local callbacks use <code>tilde setup</code> on the host. Phone-only authorization depends on the provider. Use the host’s system prompt or an attached terminal for elevation.</p>
+        <p>On HTTPS, use your browser’s install or home-screen action if offered. Direct LAN HTTP has no install prompt. Offline commands are never queued. Reconnect and check the conversation before retrying.</p>
+        <h3>Keep the gateway running</h3>
+        <p>With the installed systemd user unit, stop the manual gateway using <code>tilde web stop</code>, then run <code>tilde web enable</code>. This starts the saved configuration and enables automatic startup. A new local service defaults to port 8787. For startup before login, ask the administrator to enable lingering for your account and ensure your home and network are available at boot.</p>
+        <pre><code>tilde web status
+systemctl --user status tilde-web.service
+journalctl --user -u tilde-web.service -b</code></pre>
+        <p>Verify the advertised URL from the phone after reboot. If the address is late, check the service retries and restore the address. Without systemd, supervise <code>tilde web --foreground</code> as the same unprivileged user with the same HOME and XDG directories. Use a second interactive terminal for codes.</p>
+        <h3>Return to local access</h3>
+        <p>Remove the proxy route and firewall exception first. Run <code>tilde web disable</code> for a managed service or stop your supervisor or manual gateway. Disabling retains settings. Clear network settings with <code>tilde web --local</code>. Verify the URL is on 127.0.0.1. Anyone who can reach this local port needs no password.</p>
       </section>
     </article>
   </main>

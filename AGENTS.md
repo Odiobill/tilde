@@ -6,7 +6,7 @@ Guidance for coding agents and ADEs working in the **Tilde** repository.
 
 Tilde is a strictly local, durable Linux personal assistant written in **100% pure TypeScript/ESM** on **Node.js `>=22.19.0`**.
 
-- **Current version / status:** `0.2.0` (stable). Milestones 1, 2, and 3 are merged on `main`:
+- **Current version / status:** `0.2.1` (candidate), `0.2.0` (stable). Milestones 1, 2, and 3 are merged on `main`:
   - **Milestone 1:** Core durable engine (`@earendil-works/pi-durable`, `pi-ai`, `pi-codemode`), Linux tools/profiler/memory/elevation broker, and Unix-socket `tilde-agentd`.
   - **Milestone 2:** `tilde` CLI + `@earendil-works/pi-tui` TUI, client-hosted TTY `sudo` handoff, `tilde setup`/`doctor`/`daemon`, portable installer, CI.
   - **Milestone 3:** Pure-TS local Web UI gateway (`apps/web`, `tilde web` on `127.0.0.1`), shared `DaemonClient` in `@tilde/protocol`, Warm Paper & Ink native-ESM frontend, unified installer with portable Node 22 LTS fallback.
@@ -24,7 +24,7 @@ packages/
 apps/
   daemon/     # tilde-agentd executable: strictly Unix-socket JSON-RPC 2.0 server, persistent single-instance lock, socket self-heal watchdog, connection-scoped OAuth events
   cli/        # tilde CLI + pi-tui TUI + TTY sudo handoff + setup/doctor/daemon/web commands
-  web/        # Standalone pure-TS local Web UI gateway (src/server/: 127.0.0.1 HTTP + RFC 6455 WS; src/client/: zero-bundler native ESM; public/: index.html, styles.css, tilde.svg)
+  web/        # Standalone pure-TS local Web UI gateway (src/server/: HTTP + RFC 6455 WS; src/client/: zero-bundler native ESM; public/: index.html, styles.css, tilde.svg)
 packaging/
   systemd/    # Optional tilde-agentd.service user unit template
 scripts/
@@ -78,9 +78,9 @@ node --test apps/web/dist/server/server.test.js
 
 4. **Web UI (`apps/web/src/server/`) Access Security:**
    - Pure-TS RFC 6455 WebSocket server (`ws.ts`) with zero external dependencies.
-   - Currently binds strictly to `127.0.0.1`. Planned 0.2.1 access modes preserve ephemeral loopback by default, permit an explicitly configured HTTPS reverse proxy on a fixed loopback port, and permit direct HTTP only on a specific assigned non-loopback unicast IPv4 address with a fixed port and explicit insecure HTTP opt-in. Never bind a wildcard or fall back on configuration failure.
+   - [0.2.1 access modes](docs/superpowers/specs/2026-12-20-tilde-web-self-hosting-design.md) preserve ephemeral loopback by default, permit an explicitly configured HTTPS reverse proxy on a fixed loopback port, and permit direct HTTP only on a specific assigned non-loopback unicast IPv4 address with a fixed port and explicit insecure HTTP opt-in. Never bind a wildcard or fall back on configuration failure.
    - Local mode enforces exact `Host === 127.0.0.1:<port>` on all HTTP (`421`) and WS upgrade (destroy socket), exact `Origin === http://127.0.0.1:<port>` + `Sec-Fetch-Site` (`403`) on `/ws`, strict CSP (`default-src 'self'`, `frame-ancestors 'none'`, `base-uri 'none'`, `form-action 'none'`), `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and static path/symlink containment (`O_NOFOLLOW` + `realpath`).
-   - Serves plain `http://127.0.0.1:<port>` (no expiring `#code=`/cookie flow; intended for single-user local hosts). `POST /api/internal/shutdown` rejects any `Origin` header (`403`) and requires constant-time `Authorization: Bearer <adminSecret>` from `0600` `$XDG_RUNTIME_DIR/tilde/web.json`.
+   - Local mode serves plain `http://127.0.0.1:<port>` (no expiring `#code=`/cookie flow; intended for single-user local hosts). `POST /api/internal/shutdown` rejects any `Origin` header (`403`) and requires constant-time `Authorization: Bearer <adminSecret>` from `0600` `$XDG_RUNTIME_DIR/tilde/web.json`.
    - Planned network modes require owner authentication and exact browser Host and Origin policy, ignore forwarded authority headers, and isolate private administration from browser listeners. Remembered devices require HTTPS.
    - Each authorized WebSocket opens a dedicated **1:1** `DaemonClient` connection to `agentd.sock` (closing it on WS close so connection-scoped OAuth events stay isolated). Redact `adminSecret` and sensitive RPC inputs (`apiKey`, OAuth `code`) from all logs and error responses.
 
