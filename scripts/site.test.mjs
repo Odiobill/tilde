@@ -22,7 +22,7 @@ test('the site and guide resolve local files and anchors under the GitHub Pages 
   }
 });
 
-test('candidate guide shows accepted web commands and proxy safeguards', async () => {
+test('guide shows accepted web commands and proxy safeguards', async () => {
   const { parseCli } = await import('../apps/cli/dist/args.js');
   const html = await fs.readFile(new URL('guide.html', base), 'utf8');
   for (const command of [
@@ -56,5 +56,18 @@ test('mobile tour links the two high-resolution phone views to setup instruction
     const bytes = await fs.readFile(new URL(file, base));
     assert.equal(bytes.readUInt32BE(16), 780);
     assert.equal(bytes.readUInt32BE(20), 1688);
+  }
+});
+
+test('stable installation instructions and release links match the package version', async () => {
+  const { version } = JSON.parse(await fs.readFile(new URL('../../package.json', base), 'utf8'));
+  for (const name of ['index.html', 'guide.html', '../../README.md', '../releases/' + version + '.md']) {
+    const text = await fs.readFile(new URL(name, base), 'utf8');
+    assert.ok(text.includes('git clone -b v' + version + ' https://github.com/Odiobill/tilde.git'), name);
+    if (name === 'index.html') {
+      assert.ok(text.includes('Tilde ' + version + ' <span>Stable release</span>'));
+      assert.ok(text.includes('releases/tag/v' + version + '"'));
+    }
+    assert.doesNotMatch(text, /\b(candidate|unpublished)\b|· Preview/i);
   }
 });

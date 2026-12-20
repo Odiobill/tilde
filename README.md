@@ -10,7 +10,7 @@
 
 Tilde uses a pure-TypeScript background daemon (`tilde-agentd`) over a user-private Unix socket, paired with a first-class terminal CLI and interactive TUI (`tilde`) plus an optional Web UI (`tilde web`). There are no GUI toolkit, Rust or C++ build requirements.
 
-> **[0.2.1 candidate](docs/releases/0.2.1.md)** adds optional phone access. The installation commands below track stable 0.2.0.
+> **[Tilde 0.2.1 release notes](docs/releases/0.2.1.md)** · [Set up phone access](https://odiobill.github.io/tilde/guide.html#self-hosting) · [See the mobile interface](https://odiobill.github.io/tilde/#mobile)
 
 > **[Tilde 0.2.0 release notes](docs/releases/0.2.0.md)** · Upgrading from 0.1.x? Back up your configuration and state first. There is no automatic migration of earlier conversations or settings.
 
@@ -22,10 +22,12 @@ Ordinary shell and file tools run with your account’s permissions, without a s
 
 ## Install
 
-To install Tilde 0.2.0, use Git and an internet connection as a regular Linux user. If you already have the stable tag checked out, skip the first two commands. The installer uses your system **Node.js `>=22.19.0`** and `npm` when available, or automatically downloads a checksum-verified portable Node.js 22 LTS runtime into `~/.local/lib/tilde-node` (leaving system Node, e.g. Debian 13's Node 20, untouched):
+Upgrading from 0.2.0? Follow the [upgrade instructions](docs/releases/0.2.1.md#upgrade-from-020) before running the installer.
+
+To install Tilde 0.2.1, use Git and an internet connection as a regular Linux user. If you already have the stable tag checked out, skip the first two commands. The installer uses your system **Node.js `>=22.19.0`** and `npm` when available, or automatically downloads a checksum-verified portable Node.js 22 LTS runtime into `~/.local/lib/tilde-node` (leaving system Node, e.g. Debian 13's Node 20, untouched):
 
 ```sh
-git clone -b v0.2.0 https://github.com/Odiobill/tilde.git
+git clone -b v0.2.1 https://github.com/Odiobill/tilde.git
 cd tilde
 ./scripts/install.sh
 export PATH="$HOME/.local/bin:$PATH"
@@ -70,7 +72,7 @@ Try a new conversation with `tilde ask -n "Which Linux distribution am I using?"
 | `tilde doctor [--json]` | Check Node.js, daemon/socket health, `systemd --user` status, auth configuration, privilege tooling (`sudo`, `setsid`, `pkexec`), and machine profile. |
 | `tilde memory [print\|edit\|path]` | Print, edit, or show the path to `$XDG_DATA_HOME/tilde/memory.md`. |
 | `tilde daemon [start\|stop\|status\|foreground]` | Manage `tilde-agentd` on both systemd and non-systemd systems (defaults to `status`). |
-| `tilde web [start\|stop\|status] [--port <n>] [--foreground] [--json]` | Manage the web gateway. See [candidate options](#web-access) for self-hosting. |
+| `tilde web [start\|stop\|status] [--port <n>] [--foreground] [--json]` | Manage the web gateway. See [web access options](#web-access) for self-hosting. |
 | `tilde help [command]` / `-h` / `-v` | Show general or per-command help, or print the CLI version. |
 
 Examples:
@@ -87,7 +89,7 @@ tilde web
 
 On a fresh install, `tilde web` starts the daemon and gateway and prints a random loopback URL. Use `tilde web status --json` to find it again and `tilde web stop` to stop the gateway. Local mode has no login. Other accounts can reach loopback, so use the terminal on shared machines.
 
-The **0.2.1 candidate** saves network settings for subsequent starts. Stop the gateway before changing them. Follow the [phone setup guide](docs/site/guide.html#self-hosting) for the full nginx configuration and firewall scope. For a trusted HTTPS proxy on the same host, run the following command.
+Tilde saves network settings for subsequent starts. Stop the gateway before changing them. Follow the [phone setup guide](https://odiobill.github.io/tilde/guide.html#self-hosting) for the full nginx configuration and firewall scope. For a trusted HTTPS proxy on the same host, run the following command.
 
 ```sh
 tilde web --port 8787 --public-url https://tilde.example.com

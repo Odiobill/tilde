@@ -25,7 +25,7 @@
   </header>
   <main id="main" class="wrap guide">
     <header>
-      <p class="label">Tilde 0.2.0 · Linux guide</p>
+      <p class="label">Tilde 0.2.1 · Linux guide</p>
       <h1>Getting <em>started.</em></h1>
       <p class="lead">From a fresh checkout to a conversation you can leave running.</p>
     </header>
@@ -36,14 +36,15 @@
       <a href="#tasks">04 · Tasks &amp; SSH</a>
       <a href="#permissions">05 · Plans &amp; privacy</a>
       <a href="#troubleshooting">06 · Troubleshooting</a>
-      <a href="#self-hosting">07 · Phone access (candidate)</a>
+      <a href="#self-hosting">07 · Phone access</a>
     </nav>
     <article>
       <section id="install">
         <h2>Install Tilde</h2>
-        <p>Use a regular Linux account with Git and internet access. These commands install the stable <code>v0.2.0</code> tag. If you already have the 0.2.0 source, start in its root directory and skip the first two lines.</p>
-        <aside>Upgrading from 0.1.x? Read the <a href="https://github.com/Odiobill/tilde/releases/tag/v0.2.0">release notes</a> before you install. Back up your old settings and history. Tilde 0.2.0 does not automatically migrate them.</aside>
-        <pre><code>git clone -b v0.2.0 https://github.com/Odiobill/tilde.git
+        <p>Use a regular Linux account with Git and internet access. These commands install the stable <code>v0.2.1</code> tag. If you already have the 0.2.1 source, start in its root directory and skip the first two lines.</p>
+        <p>Upgrading from 0.2.0? Finish active work, run <code>tilde web stop</code> and <code>tilde daemon stop</code>, then privately back up your config, data and Pi credentials. Run the installer from the 0.2.1 source with your previous prefix and service options.</p>
+        <aside>Upgrading from 0.1.x? Read the <a href="https://github.com/Odiobill/tilde/releases/tag/v0.2.0">release notes</a> before you install. Back up your old settings and history. Tilde 0.2.x does not automatically migrate them.</aside>
+        <pre><code>git clone -b v0.2.1 https://github.com/Odiobill/tilde.git
 cd tilde
 ./scripts/install.sh
 export PATH="$HOME/.local/bin:$PATH"
@@ -54,13 +55,14 @@ tilde --version</code></pre>
         <ul>
           <li><code>--portable-node</code> always uses the private runtime.</li>
           <li><code>--system-node</code> requires a compatible Node.js and npm on your PATH.</li>
-          <li><code>--no-systemd</code> skips the user service. Otherwise the installer enables it when available. Without the service, Tilde starts the daemon on demand.</li>
+          <li><code>--no-systemd</code> skips user services. Otherwise the installer enables the daemon service when available. The web service is opt-in. Without the service, Tilde starts the daemon on demand.</li>
         </ul>
         <p>Pass options to the installer, for example <code>./scripts/install.sh --no-systemd</code>.</p>
       </section>
       <section id="models">
         <h2>Choose a model</h2>
         <pre><code>tilde setup</code></pre>
+        <p>You can also run <code>tilde web</code> and choose a provider and model in the browser. For another device, <a href="#self-hosting">set up phone access</a> first.</p>
         <p>Tilde offers existing Pi sign-ins when it finds them. You can also sign in to a supported provider, enter an API key at the prompt or choose a local model. Select the model you want for new conversations.</p>
         <h3>Keep inference on this machine</h3>
         <p>Start your local model server with a model available, then select <strong>Use a local model</strong>. Tilde checks Ollama on port 11434 and llama.cpp on port 8080. If discovery finds nothing, enter a loopback URL such as <code>http://127.0.0.1:1234/v1</code>. The server must list models at <code>/v1/models</code> and accept OpenAI-compatible chat completions.</p>
@@ -75,7 +77,7 @@ tilde --version</code></pre>
         <h3>Browser</h3>
         <pre><code>tilde web</code></pre>
         <p>Open the printed <code>http://127.0.0.1:…</code> URL on the same machine. The browser and terminal share conversations. Use <code>tilde web status</code> to find the URL again and <code>tilde web stop</code> to stop serving it.</p>
-        <aside>Use the Web UI only on a single-user machine. Other local accounts can reach its loopback port. On shared hosts, use the terminal over the private Unix socket.</aside>
+        <aside>Use anonymous local mode only on a single-user machine. Other local accounts can reach its loopback port. On shared hosts, use the terminal over the private Unix socket.</aside>
       </section>
       <section id="tasks">
         <h2>Return to work over SSH</h2>
@@ -116,12 +118,7 @@ tilde doctor</code></pre>
       </section>
       <section id="self-hosting">
         <h2>Use Tilde from a phone</h2>
-        <p>These steps require the unpublished 0.2.1 candidate. The stable install above stays local. To upgrade from 0.2.0, finish active work, stop the web gateway and daemon, and back up your config, data and Pi credentials privately. Run the installer from the candidate checkout with the same prefix and service options as before.</p>
-        <pre><code>tilde web stop
-tilde daemon stop
-./scripts/install.sh
-tilde --version
-tilde doctor</code></pre>
+        <p>Start with the <a href="#install">Linux installation</a> on the machine that will run Tilde. You can finish provider setup from your phone.</p>
         <p>A fresh <code>tilde web</code> uses a random loopback port with no login. Network settings persist across starts once you choose them. A signed-in device can act as your Linux user. Limit firewall access to your own devices on a private network or VPN. Tilde makes no firewall changes.</p>
         <h3>Recommended setup over HTTPS</h3>
         <p>Use a dedicated hostname that resolves to your proxy and a certificate trusted by your phone. Replace the example hostname and certificate paths. Start the gateway on the same host as nginx, then enable this site inside nginx’s HTTP configuration. Serve the whole origin, including WebSocket upgrades at <code>/ws</code>. Allow only the proxy’s HTTPS port through the firewall.</p>
