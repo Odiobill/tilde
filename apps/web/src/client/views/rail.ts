@@ -12,6 +12,7 @@ export interface RailCallbacks {
   onRenameConversation?(conv: ConversationSummary, nextTitle: string): void;
   onTogglePin?(conv: ConversationSummary): void;
   onToggleArchive?(conv: ConversationSummary): void;
+  onExportConversation?(conv: ConversationSummary, format: 'markdown' | 'json'): void;
   renamingConversationId?: string;
   onStartRename?(id: string | undefined): void;
 }
@@ -208,7 +209,10 @@ function renderRailItem(
 
   const hasActions =
     conv &&
-    (callbacks.onStartRename || callbacks.onTogglePin || callbacks.onToggleArchive);
+    (callbacks.onStartRename ||
+      callbacks.onTogglePin ||
+      callbacks.onToggleArchive ||
+      callbacks.onExportConversation);
   const archiveBlocked = !entry.archivedAt && isActiveTaskStatus(entry.status);
   const prefDisabledReason = !supportsPreferences ? 'Requires Tilde 0.3 daemon' : undefined;
   const archiveDisabledReason =
@@ -260,6 +264,20 @@ function renderRailItem(
               dataset: { action: 'archive', conversationId: entry.conversationId },
               text: entry.archivedAt ? 'Restore' : 'Archive',
               on: { click: () => callbacks.onToggleArchive?.(conv) },
+            })
+          : null,
+        callbacks.onExportConversation
+          ? el(doc, 'button', {
+              className: 'rail-action-btn',
+              attrs: {
+                type: 'button',
+                'aria-label': `Export ${entry.title || 'conversation'}`,
+                disabled: prefDisabledReason ? true : undefined,
+                title: prefDisabledReason ?? 'Download Markdown transcript (omits raw tool output)',
+              },
+              dataset: { action: 'export', conversationId: entry.conversationId },
+              text: 'Export',
+              on: { click: () => callbacks.onExportConversation?.(conv, 'markdown') },
             })
           : null,
       )

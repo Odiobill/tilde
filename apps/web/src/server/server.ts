@@ -39,7 +39,14 @@ const OBSERVER_MAX_BACKOFF_MS = 30_000;
 const JSON_RPC_PARSE_ERROR = -32700;
 const JSON_RPC_INVALID_REQUEST = -32600;
 const JSON_RPC_METHOD_NOT_FOUND = -32601;
+const JSON_RPC_INVALID_PARAMS = -32602;
 const JSON_RPC_SERVER_ERROR = -32000;
+const ALLOWED_EXPORTS_PAGE_KEYS = new Set([
+  'conversationId',
+  'format',
+  'includeTools',
+  'cursor',
+]);
 
 // Re-export/bind the exhaustive exposure table so every RPC method is explicitly classified
 // as 'browser' or 'socket_only' and checked by value (default-deny).
@@ -738,6 +745,51 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
       }
 
       const rpcMethod = parsed.method as TildeRpcMethod;
+      if (rpcMethod === 'exports.page') {
+        const exportParams = parsed.params;
+        if (!isPlainObject(exportParams)) {
+          sendWsJson({
+            jsonrpc: '2.0',
+            id,
+            error: {
+              code: JSON_RPC_INVALID_PARAMS,
+              message: 'exports.page requires a parameters object',
+            },
+          });
+          return;
+        }
+        for (const key of Object.keys(exportParams)) {
+          if (!ALLOWED_EXPORTS_PAGE_KEYS.has(key)) {
+            sendWsJson({
+              jsonrpc: '2.0',
+              id,
+              error: {
+                code: JSON_RPC_INVALID_PARAMS,
+                message: `exports.page rejects unsupported parameter "${key}"`,
+              },
+            });
+            return;
+          }
+        }
+        if (
+          typeof exportParams.conversationId !== 'string' ||
+          exportParams.conversationId.trim().length === 0 ||
+          (exportParams.format !== 'markdown' && exportParams.format !== 'json') ||
+          typeof exportParams.includeTools !== 'boolean' ||
+          (exportParams.cursor !== undefined &&
+            (typeof exportParams.cursor !== 'string' || exportParams.cursor.length === 0))
+        ) {
+          sendWsJson({
+            jsonrpc: '2.0',
+            id,
+            error: {
+              code: JSON_RPC_INVALID_PARAMS,
+              message: 'Invalid exports.page parameters',
+            },
+          });
+          return;
+        }
+      }
       const params = parsed.params as TildeRpcMethods[typeof rpcMethod]['params'];
       const extraSecrets = collectSensitiveRpcInputs(rpcMethod, params);
       if (

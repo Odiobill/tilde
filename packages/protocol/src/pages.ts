@@ -208,3 +208,18 @@ export interface ConversationRow extends ConversationSummary {
 
 export type ConversationSummaryPage = Window<ConversationRow>;
 export type TaskRowPage = Window<TaskRow>;
+
+export type ExportFormat = 'markdown' | 'json';
+
+export interface ExportsPageParams {
+  conversationId: string;
+  format: ExportFormat;
+  includeTools: boolean;
+  cursor?: string;
+}
+
+export interface ExportsPageResult {
+  text: string;
+  next?: string;
+  revision: Revision;
+}

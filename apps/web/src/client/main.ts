@@ -12,6 +12,7 @@ import type {
 } from '@tilde/protocol';
 import { clearElement, el } from './dom.js';
 import { createWebDraftController } from './drafts.js';
+import { collectExportPages, triggerBrowserDownload } from './export.js';
 import {
   createPagedThreadController,
   detectCapabilities,
@@ -1590,6 +1591,24 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
       },
       onToggleArchive: (conv) => {
         void handleUpdateConversation(conv, { archived: !conv.archivedAt });
+      },
+      onExportConversation: (conv, format) => {
+        if (!capabilities.raw.includes('workspace.exports')) return;
+        void collectExportPages(transport, {
+          conversationId: conv.id,
+          format,
+          includeTools: false,
+        })
+          .then((exported) => {
+            if (!destroyed) {
+              triggerBrowserDownload(doc, win, exported);
+            }
+          })
+          .catch((err) => {
+            if (!destroyed) {
+              store.dispatch({ type: 'run_error_set', error: errorMessage(err) });
+            }
+          });
       },
     });
     if (capabilities.workspacePages && taskCenterRows.length > 0) {

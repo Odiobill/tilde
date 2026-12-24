@@ -66,6 +66,8 @@ import {
   type DraftGetResult,
   type DraftSaveParams,
   type ElevationMode,
+  type ExportsPageParams,
+  type ExportsPageResult,
   type MachineProfile,
   type MessageRow,
   type MessagesPageParams,
@@ -91,6 +93,7 @@ import {
   truncateUtf8Preview,
   verifyContentRefToken,
 } from './content.js';
+import { createExportPager } from './export.js';
 import {
   computeEntryRevision,
   computePlanRevision,
@@ -230,6 +233,10 @@ export interface TildeEngine {
   rebuildProjections(options?: BackfillOptions): Promise<{ processed: number }>;
   resumeProjections(options?: BackfillOptions): Promise<{ processed: number }>;
   readContent(params: ContentReadParams): Promise<ContentReadResult>;
+  exportConversationPage(
+    params: ExportsPageParams,
+    options?: { maxChunkBytes?: number },
+  ): Promise<ExportsPageResult>;
   sendMessage(
     conversationId: string,
     content: string,
@@ -703,6 +710,7 @@ export async function createTildeEngine(
   const planToCallId = new Map<string, string>();
   const inflightPlanDecisions = new Map<string, symbol>();
   const activeElevations = new Map<string, ActiveElevationRun>();
+  const exportPager = createExportPager();
 
   function emit(event: DaemonEvent): void {
     for (const listener of [...listeners]) {
@@ -2092,6 +2100,7 @@ export async function createTildeEngine(
       }
       closing = true;
       closePromise = (async () => {
+        exportPager.clear();
         detachController.abort(new Error('TildeEngine closing'));
         for (const active of activeElevations.values()) {
           if (!active.requiresRoot) {
@@ -2242,6 +2251,31 @@ export async function createTildeEngine(
       );
 
       return { summary, messages, pendingPlans };
+    },
+
+    async exportConversationPage(
+      params: ExportsPageParams,
+      exportOptions?: { maxChunkBytes?: number },
+    ): Promise<ExportsPageResult> {
+      const activeHarness = assertStarted();
+      const piId = parseConversationId(params.conversationId);
+      if (piId === undefined) {
+        throw new ConversationNotFoundError(params.conversationId);
+      }
+      const conversation = await activeHarness.conversation(piId, BACKGROUND_CONTEXT);
+      if (!conversation) {
+        throw new ConversationNotFoundError(params.conversationId);
+      }
+
+      const plans = await planStore.list(params.conversationId);
+      const [summary, entries, live] = await Promise.all([
+        buildSummary(activeHarness, piId, plans),
+        scanAllEntries(conversation),
+        activeHarness.snapshot(LiveDoc, piId, BACKGROUND_CONTEXT),
+      ]);
+      const messages = buildMessagesFromEntries(params.conversationId, entries, live?.tools, plans);
+
+      return exportPager.page(params, { summary, messages, plans }, exportOptions);
     },
 
     async pageMessages(

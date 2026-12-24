@@ -146,6 +146,17 @@ async function startTestDaemonServer(paths: RuntimePaths): Promise<TestDaemonSer
               updatedAt: new Date().toISOString(),
             };
             break;
+          case 'exports.page':
+            result = {
+              text: JSON.stringify({
+                schemaVersion: 1,
+                conversation: { id: String(p.conversationId ?? '') },
+                messages: [],
+                plans: [],
+              }),
+              revision: 'exp:e2e',
+            };
+            break;
           case 'conversations.get': {
             const convId = String(p.conversationId ?? '');
             const summary = conversations.get(convId);
@@ -717,6 +728,23 @@ describe('Web Bridge E2E', () => {
         });
         assert.equal(ackRes.error, undefined);
         assert.equal((ackRes.result as { needsAttention?: boolean })?.needsAttention, false);
+
+        // Browser gateway forwards valid exports.page and rejects destination path fields.
+        const badExport = await call(7, 'exports.page', {
+          conversationId: created.id,
+          format: 'json',
+          includeTools: false,
+          destination: '/tmp/evil.json',
+        });
+        assert.equal((badExport.error as { code?: number } | undefined)?.code, -32602);
+
+        const okExport = await call(8, 'exports.page', {
+          conversationId: created.id,
+          format: 'json',
+          includeTools: false,
+        });
+        assert.equal(okExport.error, undefined);
+        assert.equal(JSON.parse((okExport.result as { text: string }).text).schemaVersion, 1);
       } finally {
         ws2.close();
       }

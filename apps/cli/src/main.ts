@@ -8,6 +8,7 @@ import { runBackupCommand } from './commands/backup.js';
 import { runCancel } from './commands/cancel.js';
 import { runDaemonCommand } from './commands/daemon.js';
 import { runDoctor } from './commands/doctor.js';
+import { runExport } from './commands/export.js';
 import { runLogs } from './commands/logs.js';
 import { runMemory } from './commands/memory.js';
 import { runRestoreCommand } from './commands/restore.js';
@@ -39,6 +40,8 @@ async function dispatchCommand(cmd: CliCommand, ctx: CliContext): Promise<number
       return await runTasks(ctx, cmd);
     case 'logs':
       return await runLogs(ctx, cmd);
+    case 'export':
+      return await runExport(ctx, cmd);
     case 'cancel':
       return await runCancel(ctx, cmd);
     case 'memory':

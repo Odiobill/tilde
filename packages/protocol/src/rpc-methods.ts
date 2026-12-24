@@ -19,6 +19,8 @@ import type {
   ContentReadResult,
   ConversationRow,
   ConversationsPageParams,
+  ExportsPageParams,
+  ExportsPageResult,
   MessageRow,
   MessagesPageParams,
   PlanRow,
@@ -231,6 +233,10 @@ export interface TildeRpcMethods {
     params: TaskAcknowledgeParams;
     result: TaskRow;
   };
+  'exports.page': {
+    params: ExportsPageParams;
+    result: ExportsPageResult;
+  };
   'events.subscribe': {
     params: { conversationId?: string; since?: Stamp } | undefined;
     result: {
@@ -283,6 +289,7 @@ export const RPC_METHOD_EXPOSURE: Readonly<Record<TildeRpcMethod, RpcExposure>> 
   'tasks.list': 'browser',
   'tasks.page': 'browser',
   'tasks.acknowledge': 'browser',
+  'exports.page': 'browser',
   'events.subscribe': 'browser',
 });
 

@@ -70,6 +70,13 @@ const ALLOWED_CUSTOM_PROVIDER_APIS = new Set<'openai-completions' | 'openai-resp
   'openai-responses',
 ]);
 const ALLOWED_CONVERSATION_PATCH_KEYS = new Set(['title', 'pinned', 'archived']);
+const ALLOWED_EXPORTS_PAGE_KEYS = new Set([
+  'conversationId',
+  'format',
+  'includeTools',
+  'cursor',
+]);
+const ALLOWED_EXPORT_FORMATS = new Set(['markdown', 'json']);
 const ALLOWED_CONFIG_KEYS = new Set([
   'defaultProvider',
   'defaultModel',
@@ -117,6 +124,7 @@ export const DAEMON_CAPABILITIES: readonly string[] = Object.freeze([
   'workspace.preferences',
   'workspace.drafts',
   'workspace.tasks',
+  'workspace.exports',
   'submissions.idempotent',
 ]);
 
@@ -986,6 +994,34 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
         conversationId,
         submissionId,
         expectedRevision,
+      });
+    },
+    'exports.page': async (params) => {
+      const obj = requiredParamsObject(params, 'exports.page');
+      for (const key of Object.keys(obj)) {
+        if (!ALLOWED_EXPORTS_PAGE_KEYS.has(key)) {
+          throw new InvalidRpcParamsError(
+            `exports.page does not accept parameter "${key}" (exports never write to server paths)`,
+          );
+        }
+      }
+      const conversationId = requireNonEmptyString(obj, 'conversationId', 'exports.page');
+      const format = requireNonEmptyString(obj, 'format', 'exports.page');
+      if (!ALLOWED_EXPORT_FORMATS.has(format)) {
+        throw new InvalidRpcParamsError('exports.page "format" must be "markdown" or "json"');
+      }
+      if (typeof obj.includeTools !== 'boolean') {
+        throw new InvalidRpcParamsError('exports.page "includeTools" must be a boolean');
+      }
+      const cursor = optionalString(obj, 'cursor', 'exports.page');
+      if (cursor !== undefined && cursor.trim().length === 0) {
+        throw new InvalidRpcParamsError('exports.page "cursor" must be non-empty when provided');
+      }
+      return await deps.engine.exportConversationPage({
+        conversationId,
+        format: format as 'markdown' | 'json',
+        includeTools: obj.includeTools,
+        ...(cursor !== undefined ? { cursor } : {}),
       });
     },
   };

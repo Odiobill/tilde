@@ -89,6 +89,22 @@ export {
   type WorkspaceProjector,
 } from './projections.js';
 export {
+  DEFAULT_EXPORT_CHUNK_BYTES,
+  EXPORT_SCHEMA_VERSION,
+  EXPORT_SENSITIVE_WARNING,
+  ExportSnapshotInvalidatedError,
+  InvalidExportCursorError,
+  computeExportRevision,
+  createExportPager,
+  renderExportDocument,
+  type ExportPager,
+  type ExportSourceSnapshot,
+  type ExportedActivity,
+  type ExportedMessage,
+  type ExportedPlan,
+  type ExportedTranscriptV1,
+} from './export.js';
+export {
   ContextRevisionConflictError,
   RequestConflictError,
   RequestUncertainError,

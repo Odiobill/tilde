@@ -1373,3 +1373,26 @@ it('an unavailable final step blocks approval and concurrent decisions launch on
   assert.equal(launchCount, 1);
   assert.equal(losingClient.refreshed, true);
 });
+
+it('web export joins paged chunks into valid JSON and triggers browser download without server paths', async () => {
+  const { collectExportPages } = await import('../client/export.js');
+  const calls: Array<{ method: string; params: unknown }> = [];
+  const res = await collectExportPages(
+    {
+      async call(method: string, params: unknown) {
+        calls.push({ method, params });
+        const cursor = (params as { cursor?: string })?.cursor;
+        if (!cursor) {
+          return { text: '{"schemaVersion":1,"messages":[', next: 'p2', revision: 'exp:abc' };
+        }
+        return { text: '{"id":"m1"}]}', revision: 'exp:abc' };
+      },
+    } as unknown as import('../client/transport.js').TildeTransport,
+    { conversationId: '9', format: 'json', includeTools: false },
+  );
+
+  assert.equal(JSON.parse(res.text).schemaVersion, 1);
+  assert.equal(res.filename, 'tilde-conversation-9.json');
+  assert.equal(res.mimeType, 'application/json; charset=utf-8');
+  assert.equal(calls.length, 2);
+});

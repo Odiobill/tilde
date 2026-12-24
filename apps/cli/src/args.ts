@@ -7,6 +7,7 @@ export type CliCommand =
   | { kind: 'tasks'; all: boolean; attention?: boolean; json: boolean }
   | { kind: 'attach'; conversationId: string }
   | { kind: 'logs'; conversationId: string; follow: boolean; json: boolean }
+  | { kind: 'export'; conversationId: string; format: 'markdown' | 'json'; includeTools: boolean }
   | { kind: 'cancel'; conversationId: string }
   | { kind: 'setup'; providerId?: string; modelId?: string; apiKeyFromStdin: boolean }
   | { kind: 'doctor'; json: boolean }
@@ -192,6 +193,33 @@ function parseLogs(args: string[]): CliCommand {
     conversationId: requireSingleConversationId(positionals, 'logs'),
     follow: Boolean(values.follow),
     json: Boolean(values.json),
+  };
+}
+
+function parseExport(args: string[]): CliCommand {
+  const { values, positionals } = runParseArgs(
+    args,
+    {
+      format: { type: 'string', short: 'f' },
+      'include-tools': { type: 'boolean' },
+      help: { type: 'boolean', short: 'h' },
+    },
+    true,
+    true,
+  );
+  if (values.help) {
+    return { kind: 'help', topic: 'export' };
+  }
+  const conversationId = requireSingleConversationId(positionals, 'export');
+  const format = values.format ?? 'markdown';
+  if (format !== 'markdown' && format !== 'json') {
+    throw new UsageError(`Invalid --format "${format}": expected markdown or json`);
+  }
+  return {
+    kind: 'export',
+    conversationId,
+    format,
+    includeTools: Boolean(values['include-tools']),
   };
 }
 
@@ -484,6 +512,7 @@ const SUBCOMMAND_PARSERS: Record<string, (args: string[]) => CliCommand> = {
   tasks: parseTasks,
   attach: parseAttach,
   logs: parseLogs,
+  export: parseExport,
   cancel: parseCancel,
   setup: parseSetup,
   doctor: parseDoctor,
@@ -583,6 +612,16 @@ const TOPIC_HELP: Record<string, string> = {
     '      --json               Emit JSON output',
     '  -h, --help               Show this help',
   ].join('\n'),
+  export: [
+    'Usage: tilde export <conversation-id> [--format markdown|json] [--include-tools]',
+    '',
+    'Export a conversation transcript in order to stdout (omits private drafts and raw tool output by default).',
+    '',
+    'Options:',
+    '  -f, --format <fmt>       Output format: markdown (default) or json',
+    '      --include-tools      Include raw tool and plan execution output',
+    '  -h, --help               Show this help',
+  ].join('\n'),
   cancel: [
     'Usage: tilde cancel <conversation-id>',
     '',
@@ -680,6 +719,7 @@ export function helpText(topic?: string): string {
     '  tasks                    List active tasks and approvals',
     '  attach <id>              Attach to a conversation',
     '  logs <id>                Show conversation transcript and activity',
+    '  export <id>              Export a conversation transcript to stdout',
     '  cancel <id>              Cancel a running conversation',
     '  setup                    Configure model provider and auth',
     '  doctor                   Check daemon, auth, and system health',
