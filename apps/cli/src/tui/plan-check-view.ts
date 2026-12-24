@@ -17,10 +17,13 @@ export class PlanCheckView implements Component {
   private inspecting = false;
   private notice: string | undefined;
   private elevationOwner = false;
+  private reviewComplete = true;
+  private reviewBlockedReason: string | undefined;
 
   onDecision?: (decision: 'proceed' | 'skip') => void;
   onDefer?: () => void;
   onRetry?: () => void;
+  onToggleInspect?: (inspecting: boolean) => void;
 
   constructor(plan: PlanCheckPayload, theme: TuiTheme) {
     this.plan = plan;
@@ -51,6 +54,17 @@ export class PlanCheckView implements Component {
     this.elevationOwner = owned;
   }
 
+  setReviewComplete(complete: boolean, reason?: string): void {
+    this.reviewComplete = complete;
+    this.reviewBlockedReason = complete
+      ? undefined
+      : (reason ?? 'Complete review of all plan steps required before proceeding');
+  }
+
+  isReviewComplete(): boolean {
+    return this.reviewComplete;
+  }
+
   invalidate(): void {
     // No cached render state.
   }
@@ -58,11 +72,17 @@ export class PlanCheckView implements Component {
   handleInput(data: string): void {
     if (this.isPendingChoices()) {
       if (matchesKey(data, 'p')) {
+        if (!this.reviewComplete) {
+          this.notice =
+            this.reviewBlockedReason ?? 'Complete review of all plan steps before proceeding';
+          return;
+        }
         this.onDecision?.('proceed');
       } else if (matchesKey(data, 's')) {
         this.onDecision?.('skip');
       } else if (matchesKey(data, 'i')) {
         this.inspecting = !this.inspecting;
+        this.onToggleInspect?.(this.inspecting);
       } else if (matchesKey(data, Key.escape)) {
         this.onDefer?.();
       }
@@ -87,6 +107,7 @@ export class PlanCheckView implements Component {
         this.onRetry?.();
       } else if (matchesKey(data, 'i')) {
         this.inspecting = !this.inspecting;
+        this.onToggleInspect?.(this.inspecting);
       } else if (matchesKey(data, Key.escape)) {
         this.onDefer?.();
       }
@@ -200,6 +221,18 @@ export class PlanCheckView implements Component {
 
   private buildFooterLines(): Array<{ text: string; style: (s: string) => string }> {
     if (this.isPendingChoices()) {
+      if (!this.reviewComplete) {
+        return [
+          {
+            text: this.reviewBlockedReason ?? 'Complete review required before proceeding',
+            style: this.theme.fg.accent,
+          },
+          {
+            text: '[i] Inspect   [s] Skip   [esc] Later',
+            style: this.theme.fg.muted,
+          },
+        ];
+      }
       return [
         {
           text: '[p] Proceed   [i] Inspect   [s] Skip   [esc] Later',

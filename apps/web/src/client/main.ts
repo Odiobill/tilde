@@ -6,6 +6,7 @@ import type {
   Draft,
   LocalModelCandidate,
   PiAuthStatus,
+  TaskRow,
   TaskSummary,
   TildeEvent,
 } from '@tilde/protocol';
@@ -14,6 +15,7 @@ import { createWebDraftController } from './drafts.js';
 import {
   createPagedThreadController,
   detectCapabilities,
+  inspectPlan,
   isErrorCode,
   type DaemonCapabilities,
 } from './pages.js';
@@ -39,6 +41,7 @@ import {
 } from './views/onboarding.js';
 import { resolveWebElevationMode } from './views/plan-card.js';
 import { renderRail } from './views/rail.js';
+import { renderTasksView, type TaskCenterFilter } from './views/tasks.js';
 import { renderSettingsDrawer, type NotificationPermissionState } from './views/settings.js';
 
 export interface MountTildeWebAppDeps {
@@ -596,6 +599,11 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
   // Local UI state (never stores API keys or session tokens)
   const expandedPlanIds = new Set<string>();
   const expandedActivityIds = new Set<string>();
+  const planRevisions = new Map<string, string>();
+  const reviewedPlanRevisions = new Map<string, string>();
+  const planReviewBlocked = new Map<string, string>();
+  let taskCenterRows: TaskRow[] = [];
+  let taskCenterFilter: TaskCenterFilter = 'all';
 
   let activeProvisionalKey: string | undefined;
   const activeDraftKey = (): string => {
@@ -755,6 +763,20 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
     },
     onThreadLoaded: (snapshot) => {
       if (destroyed) return;
+      if (snapshot.pendingPlanRevisions) {
+        for (const [planId, rev] of Object.entries(snapshot.pendingPlanRevisions)) {
+          planRevisions.set(planId, rev);
+        }
+      }
+      const incompleteSet = new Set(snapshot.incompletePlanIds ?? []);
+      for (const plan of snapshot.pendingPlans) {
+        const rev = snapshot.pendingPlanRevisions?.[plan.planId];
+        if (incompleteSet.has(plan.planId) && (!rev || reviewedPlanRevisions.get(plan.planId) !== rev)) {
+          planReviewBlocked.set(plan.planId, 'Inspect every step completely before proceeding');
+        } else if (!incompleteSet.has(plan.planId)) {
+          planReviewBlocked.delete(plan.planId);
+        }
+      }
       store.dispatch({
         type: 'conversation_loaded',
         summary: snapshot.summary,
@@ -987,10 +1009,12 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
 
     let tasks: TaskSummary[] | undefined;
     if (tasksRes.status === 'fulfilled') {
-      const val = tasksRes.value as TaskSummary[] | { items: Array<{ conversationId: string; title: string; state: string; activePlanId?: string; updatedAt: string }> };
+      const val = tasksRes.value as TaskSummary[] | { items: TaskRow[] };
       if (Array.isArray(val)) {
         tasks = val;
+        taskCenterRows = [];
       } else if (val && Array.isArray(val.items)) {
+        taskCenterRows = val.items;
         tasks = val.items.map((t) => ({
           conversationId: t.conversationId,
           title: t.title,
@@ -1185,18 +1209,37 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
     }
   };
 
+  const refreshTaskCenter = async (): Promise<void> => {
+    if (destroyed || !capabilities.workspacePages) return;
+    try {
+      const page = await transport.call('tasks.page', {
+        filter: taskCenterFilter === 'attention' ? 'attention' : 'all',
+      });
+      if (destroyed) return;
+      taskCenterRows = page.items;
+      renderWorkspaceSlot(store.getState());
+    } catch {
+      // Keep existing task center rows on transient refresh error.
+    }
+  };
+
   const handlePlanDecision = async (planId: string, decision: 'proceed' | 'skip'): Promise<void> => {
     const state = store.getState();
     const plan = state.pendingPlans.find((item) => item.planId === planId);
+    if (decision === 'proceed' && planReviewBlocked.has(planId)) {
+      return;
+    }
     const elevationMode =
       decision === 'proceed' && plan
         ? resolveWebElevationMode(plan, state.profile)
         : undefined;
+    const expectedRevision = planRevisions.get(planId);
     try {
       const updated = await transport.call('plans.decide', {
         planId,
         decision,
         elevationMode,
+        ...(expectedRevision !== undefined ? { expectedRevision } : {}),
       });
       if (destroyed) {
         return;
@@ -1210,8 +1253,19 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
           timestamp: updated.updatedAt,
         },
       });
-    } catch {
-      // Leave current card state unchanged so user can retry.
+      void refreshTaskCenter();
+    } catch (err) {
+      if (destroyed) return;
+      if (
+        isErrorCode(err, 'PLAN_ALREADY_SETTLED') ||
+        isErrorCode(err, 'REVISION_CONFLICT') ||
+        isErrorCode(err, 'PLAN_REVIEW_REQUIRED')
+      ) {
+        if (plan) {
+          void openThread(plan.conversationId);
+        }
+        void refreshTaskCenter();
+      }
     }
   };
 
@@ -1502,44 +1556,91 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
     topbarSlot.appendChild(renderTopbar(state));
 
     clearElement(railSlot);
-    railSlot.appendChild(
-      renderRail(doc, state, {
-        renamingConversationId,
-        onStartRename: (id) => {
-          renamingConversationId = id;
-          renderWorkspaceSlot(store.getState());
-        },
-        onSelectConversation: (id) => {
-          store.dispatch({ type: 'rail_set', open: false });
-          void openThread(id);
-        },
-        onNewConversation: () => {
-          void handleNewConversation();
-        },
-        onClose: () => store.dispatch({ type: 'rail_set', open: false }),
-        onSearchChange: (query) => {
-          void loadConversationsList({ query }).catch(() => undefined);
-        },
-        onFilterChange: (filter) => {
-          void loadConversationsList({ filter }).catch(() => undefined);
-        },
-        onLoadMore: () => {
-          const later = store.getState().conversationsLater;
-          if (later) {
-            void loadConversationsList({ cursor: later, append: true }).catch(() => undefined);
-          }
-        },
-        onRenameConversation: (conv, nextTitle) => {
-          void handleUpdateConversation(conv, { title: nextTitle });
-        },
-        onTogglePin: (conv) => {
-          void handleUpdateConversation(conv, { pinned: !conv.pinnedAt });
-        },
-        onToggleArchive: (conv) => {
-          void handleUpdateConversation(conv, { archived: !conv.archivedAt });
-        },
-      }),
-    );
+    const railEl = renderRail(doc, state, {
+      renamingConversationId,
+      onStartRename: (id) => {
+        renamingConversationId = id;
+        renderWorkspaceSlot(store.getState());
+      },
+      onSelectConversation: (id) => {
+        store.dispatch({ type: 'rail_set', open: false });
+        void openThread(id);
+      },
+      onNewConversation: () => {
+        void handleNewConversation();
+      },
+      onClose: () => store.dispatch({ type: 'rail_set', open: false }),
+      onSearchChange: (query) => {
+        void loadConversationsList({ query }).catch(() => undefined);
+      },
+      onFilterChange: (filter) => {
+        void loadConversationsList({ filter }).catch(() => undefined);
+      },
+      onLoadMore: () => {
+        const later = store.getState().conversationsLater;
+        if (later) {
+          void loadConversationsList({ cursor: later, append: true }).catch(() => undefined);
+        }
+      },
+      onRenameConversation: (conv, nextTitle) => {
+        void handleUpdateConversation(conv, { title: nextTitle });
+      },
+      onTogglePin: (conv) => {
+        void handleUpdateConversation(conv, { pinned: !conv.pinnedAt });
+      },
+      onToggleArchive: (conv) => {
+        void handleUpdateConversation(conv, { archived: !conv.archivedAt });
+      },
+    });
+    if (capabilities.workspacePages && taskCenterRows.length > 0) {
+      railEl.appendChild(
+        renderTasksView(doc, taskCenterRows, {
+          filter: taskCenterFilter,
+          onFilterChange: (nextFilter) => {
+            taskCenterFilter = nextFilter;
+            void refreshTaskCenter();
+          },
+          onOpenTask: (task) => {
+            store.dispatch({ type: 'rail_set', open: false });
+            if (task.activePlanId) {
+              expandedPlanIds.add(task.activePlanId);
+            }
+            void openThread(task.conversationId);
+          },
+          onAcknowledgeTask: (task) => {
+            if (!task.revision) return;
+            void transport
+              .call('tasks.acknowledge', {
+                conversationId: task.conversationId,
+                submissionId: task.submissionId ?? task.taskKey,
+                expectedRevision: task.revision,
+              })
+              .then(() => refreshTaskCenter())
+              .catch(() => refreshTaskCenter());
+          },
+          onStopConversation: (convId) => {
+            void transport
+              .call('conversations.cancel', { conversationId: convId })
+              .then((res) => {
+                if (destroyed) return;
+                const notes: string[] = [];
+                if (res && typeof res.withdrawnQueued === 'number' && res.withdrawnQueued > 0) {
+                  notes.push(`Withdrew ${res.withdrawnQueued} queued message${res.withdrawnQueued === 1 ? '' : 's'}.`);
+                }
+                if (res && Array.isArray(res.detachedRunningPlans) && res.detachedRunningPlans.length > 0) {
+                  notes.push('Detached elevated work continues until it finishes.');
+                }
+                if (notes.length > 0) {
+                  store.dispatch({ type: 'run_error_set', conversationId: convId, error: notes.join(' ') });
+                }
+                return refreshTaskCenter();
+              })
+              .catch(() => undefined);
+          },
+        }),
+      );
+    }
+    railSlot.appendChild(railEl);
     restoreFocusState(railSlot, railFocus);
 
     clearElement(bannerSlot);
@@ -1553,12 +1654,28 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
       renderConversationStream(doc, state, {
         serverHost,
         expandedPlanIds,
+        planReviewBlocked,
         ...activityCallbacks,
         onSendMessage: (text) => void handleSendMessage(text),
         onCancelRun: () => {
           const activeId = store.getState().activeConversationId;
           if (activeId) {
-            void transport.call('conversations.cancel', { conversationId: activeId }).catch(() => undefined);
+            void transport
+              .call('conversations.cancel', { conversationId: activeId })
+              .then((res) => {
+                if (destroyed) return;
+                const notes: string[] = [];
+                if (res && typeof res.withdrawnQueued === 'number' && res.withdrawnQueued > 0) {
+                  notes.push(`Withdrew ${res.withdrawnQueued} queued message${res.withdrawnQueued === 1 ? '' : 's'}.`);
+                }
+                if (res && Array.isArray(res.detachedRunningPlans) && res.detachedRunningPlans.length > 0) {
+                  notes.push('Detached elevated work continues until it finishes.');
+                }
+                if (notes.length > 0) {
+                  store.dispatch({ type: 'run_error_set', conversationId: activeId, error: notes.join(' ') });
+                }
+              })
+              .catch(() => undefined);
           }
         },
         onSelectModel: (providerId, modelId) => {
@@ -1567,8 +1684,33 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
         onPlanToggleInspect: (planId) => {
           if (expandedPlanIds.has(planId)) {
             expandedPlanIds.delete(planId);
-          } else {
-            expandedPlanIds.add(planId);
+            renderWorkspaceSlot(store.getState());
+            return;
+          }
+          expandedPlanIds.add(planId);
+          const rev = planRevisions.get(planId);
+          const activeId = store.getState().activeConversationId;
+          if (capabilities.historyPages && activeId && rev) {
+            void inspectPlan(transport, activeId, planId, rev)
+              .then((fullPlan) => {
+                if (destroyed) return;
+                reviewedPlanRevisions.set(planId, rev);
+                planReviewBlocked.delete(planId);
+                store.dispatch({
+                  type: 'event',
+                  event: {
+                    type: 'plan_updated',
+                    conversationId: fullPlan.conversationId,
+                    plan: fullPlan,
+                    timestamp: fullPlan.updatedAt,
+                  },
+                });
+              })
+              .catch((err) => {
+                if (destroyed) return;
+                planReviewBlocked.set(planId, errorMessage(err));
+                renderWorkspaceSlot(store.getState());
+              });
           }
           renderWorkspaceSlot(store.getState());
         },

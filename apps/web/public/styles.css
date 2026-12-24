@@ -1899,3 +1899,89 @@ dialog.panel::backdrop { background-color: rgba(0, 0, 0, 0.48); }
   flex-wrap: wrap;
   gap: 8px;
 }
+
+/* Task center in rail */
+.task-center {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--color-border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.task-center-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.task-center-filters {
+  display: flex;
+  gap: 4px;
+}
+
+.task-center-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.task-center-item {
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  padding: 8px;
+  background: var(--color-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.task-center-row-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.task-marker--accent {
+  color: var(--color-accent);
+}
+
+.task-marker--sage {
+  color: var(--color-sage);
+}
+
+.task-marker--muted {
+  color: var(--color-muted);
+}
+
+.task-center-title {
+  font-size: 0.86rem;
+  font-weight: 500;
+  color: var(--color-ink);
+}
+
+.task-center-status,
+.task-center-detail,
+.task-center-reason {
+  margin: 0;
+  font-size: 0.78rem;
+  color: var(--color-muted);
+}
+
+.task-center-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.task-row-btn {
+  font-size: 0.75rem;
+  padding: 3px 8px;
+}

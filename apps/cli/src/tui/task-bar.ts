@@ -35,7 +35,9 @@ export class TaskBar implements Component {
     const runningCount = others.filter((task) => task.status === 'running').length;
     const needYouCount = others.filter(
       (task) =>
-        task.status === 'awaiting_plan' || task.status === 'awaiting_elevation',
+        task.status === 'awaiting_plan' ||
+        task.status === 'awaiting_elevation' ||
+        task.status === 'error',
     ).length;
 
     const segments: string[] = [];

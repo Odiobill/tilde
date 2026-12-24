@@ -444,6 +444,7 @@ export async function runAsk(
           try {
             const outcome = await runLinePlanCheck(client, event.plan, planIo, handoffFn, {
               signal: planAbort.signal,
+              capabilities,
             });
             if (outcome === 'deferred' && !settled) {
               finish(ExitCode.AwaitingUser);

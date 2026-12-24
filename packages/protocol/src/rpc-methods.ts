@@ -207,6 +207,7 @@ export interface TildeRpcMethods {
       planId: string;
       decision: PlanDecision;
       elevationMode?: ElevationMode;
+      expectedRevision?: Revision;
     };
     result: PlanCheckPayload;
   };

@@ -4,6 +4,8 @@ import type {
   MessageRow,
   PlanCheckPayload,
   PlanRow,
+  PlanStep,
+  Revision,
   Stamp,
   Window,
 } from '@tilde/protocol';
@@ -102,6 +104,15 @@ export function planRowToPayload(row: PlanRow): PlanCheckPayload {
     ...(row.lateExitCode !== undefined ? { lateExitCode: row.lateExitCode } : {}),
     ...(row.lateResolvedAt !== undefined ? { lateResolvedAt: row.lateResolvedAt } : {}),
   };
+}
+
+export function planRowHasExternalizedSteps(row: PlanRow): boolean {
+  for (const step of row.steps) {
+    if (step.kind === 'shell' && step.commandRef) return true;
+    if (step.kind === 'write_file' && step.contentRef) return true;
+    if (step.kind === 'edit_file' && (step.oldTextRef || step.newTextRef)) return true;
+  }
+  return false;
 }
 
 export function mergeUniqueMessages<T extends { id: string }>(
@@ -227,4 +238,80 @@ export async function fetchConversationPlansPaged(
     cursor = page.later;
   }
   return out;
+}
+
+async function readFullRef(
+  client: DaemonClient,
+  conversationId: string,
+  ref: string,
+): Promise<string> {
+  const chunks: string[] = [];
+  await streamContentRef(client, conversationId, ref, (c) => chunks.push(c));
+  return chunks.join('');
+}
+
+/**
+ * Resolves EVERY step of a frozen plan for the exact revision before enabling approval.
+ * Fails closed if any step or externalized chunk is unavailable or if revision changed.
+ */
+export async function inspectPlan(
+  client: DaemonClient,
+  conversationId: string,
+  id: string,
+  revision: Revision,
+): Promise<PlanCheckPayload> {
+  let cursor: string | undefined;
+  let target: PlanRow | undefined;
+
+  while (true) {
+    const page = await client.call('plans.page', {
+      conversationId,
+      ...(cursor !== undefined ? { cursor } : {}),
+    });
+    const match = page.items.find((p) => p.planId === id);
+    if (match) {
+      target = match;
+      break;
+    }
+    if (!page.later) break;
+    cursor = page.later;
+  }
+
+  if (!target) {
+    throw new Error(`PLAN_NOT_FOUND: plan "${id}" is not available`);
+  }
+  if (target.revision !== revision) {
+    throw Object.assign(new Error(`REVISION_CONFLICT: plan "${id}" changed`), {
+      code: 'REVISION_CONFLICT',
+      currentRevision: target.revision,
+    });
+  }
+
+  const steps: PlanStep[] = [];
+  for (const step of target.steps) {
+    if (step.kind === 'shell') {
+      const command = step.commandRef
+        ? await readFullRef(client, conversationId, step.commandRef.ref)
+        : step.command;
+      steps.push({ kind: 'shell', command, ...(step.cwd ? { cwd: step.cwd } : {}) });
+    } else if (step.kind === 'write_file') {
+      const content = step.contentRef
+        ? await readFullRef(client, conversationId, step.contentRef.ref)
+        : step.content;
+      steps.push({ kind: 'write_file', path: step.path, content });
+    } else {
+      const oldText = step.oldTextRef
+        ? await readFullRef(client, conversationId, step.oldTextRef.ref)
+        : step.oldText;
+      const newText = step.newTextRef
+        ? await readFullRef(client, conversationId, step.newTextRef.ref)
+        : step.newText;
+      steps.push({ kind: 'edit_file', path: step.path, oldText, newText });
+    }
+  }
+
+  return {
+    ...planRowToPayload(target),
+    steps,
+  };
 }

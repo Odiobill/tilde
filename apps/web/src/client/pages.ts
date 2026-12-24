@@ -4,6 +4,8 @@ import type {
   MessageRow,
   PlanCheckPayload,
   PlanRow,
+  PlanStep,
+  Revision,
   Stamp,
   TildeEvent,
 } from '@tilde/protocol';
@@ -99,6 +101,123 @@ export function planRowToPayload(row: PlanRow): PlanCheckPayload {
   };
 }
 
+export function planRowHasExternalizedSteps(row: PlanRow): boolean {
+  for (const step of row.steps) {
+    if (step.kind === 'shell' && step.commandRef) return true;
+    if (step.kind === 'write_file' && step.contentRef) return true;
+    if (step.kind === 'edit_file' && (step.oldTextRef || step.newTextRef)) return true;
+  }
+  return false;
+}
+
+async function readAllContentRefChunks(
+  transport: TildeTransport,
+  conversationId: string,
+  ref: string,
+): Promise<string> {
+  let offset = 0;
+  const chunks: string[] = [];
+  while (true) {
+    const res = await transport.call('content.read', {
+      conversationId,
+      ref,
+      offset,
+    });
+    chunks.push(res.text);
+    if (res.eof) {
+      return chunks.join('');
+    }
+    if (res.nextOffset <= offset) {
+      throw new Error(`Incomplete content read for reference "${ref}"`);
+    }
+    offset = res.nextOffset;
+  }
+}
+
+/**
+ * Resolves EVERY step (including every externalized ContentRef) of a frozen plan
+ * for the exact revision before enabling approval. Fails closed if any step or chunk
+ * is unavailable or if the revision no longer matches.
+ */
+export async function inspectPlan(
+  transport: TildeTransport,
+  conversationId: string,
+  id: string,
+  revision: Revision,
+): Promise<PlanCheckPayload> {
+  let cursor: string | undefined;
+  let targetRow: PlanRow | undefined;
+
+  while (true) {
+    const page = await transport.call('plans.page', {
+      conversationId,
+      ...(cursor !== undefined ? { cursor } : {}),
+    });
+    const match = page.items.find((p) => p.planId === id);
+    if (match) {
+      targetRow = match;
+      break;
+    }
+    if (!page.later) {
+      break;
+    }
+    cursor = page.later;
+  }
+
+  if (!targetRow) {
+    throw new Error(`PLAN_NOT_FOUND: plan "${id}" is not available`);
+  }
+  if (targetRow.revision !== revision) {
+    const err = Object.assign(
+      new Error(`REVISION_CONFLICT: plan "${id}" revision changed`),
+      { code: 'REVISION_CONFLICT', currentRevision: targetRow.revision },
+    );
+    throw err;
+  }
+
+  const resolvedSteps: PlanStep[] = [];
+  for (const step of targetRow.steps) {
+    if (step.kind === 'shell') {
+      const command = step.commandRef
+        ? await readAllContentRefChunks(transport, conversationId, step.commandRef.ref)
+        : step.command;
+      resolvedSteps.push({
+        kind: 'shell',
+        command,
+        ...(step.cwd !== undefined ? { cwd: step.cwd } : {}),
+      });
+    } else if (step.kind === 'write_file') {
+      const content = step.contentRef
+        ? await readAllContentRefChunks(transport, conversationId, step.contentRef.ref)
+        : step.content;
+      resolvedSteps.push({
+        kind: 'write_file',
+        path: step.path,
+        content,
+      });
+    } else {
+      const oldText = step.oldTextRef
+        ? await readAllContentRefChunks(transport, conversationId, step.oldTextRef.ref)
+        : step.oldText;
+      const newText = step.newTextRef
+        ? await readAllContentRefChunks(transport, conversationId, step.newTextRef.ref)
+        : step.newText;
+      resolvedSteps.push({
+        kind: 'edit_file',
+        path: step.path,
+        oldText,
+        newText,
+      });
+    }
+  }
+
+  const base = planRowToPayload(targetRow);
+  return {
+    ...base,
+    steps: resolvedSteps,
+  };
+}
+
 /**
  * Prepends earlier messages before current messages while strictly deduplicating by stable ID.
  */
@@ -127,6 +246,8 @@ export interface ThreadSnapshotPayload {
   summary: ConversationSummary;
   messages: ConversationMessage[];
   pendingPlans: PlanCheckPayload[];
+  pendingPlanRevisions?: Record<string, string>;
+  incompletePlanIds?: string[];
   earlier?: string;
   anchor?: string;
 }
@@ -242,24 +363,45 @@ export function createPagedThreadController(
     const caps = deps.getCapabilities();
     try {
       if (caps.historyPages) {
-        const [msgPage, plansPage] = await Promise.all([
+        const fetchAllPlanRows = async (): Promise<PlanRow[]> => {
+          const rows: PlanRow[] = [];
+          let cursor: string | undefined;
+          while (true) {
+            const page = await deps.transport.call('plans.page', {
+              conversationId: id,
+              ...(cursor !== undefined ? { cursor } : {}),
+            });
+            rows.push(...page.items);
+            if (!page.later) break;
+            cursor = page.later;
+          }
+          return rows;
+        };
+        const [msgPage, planRows] = await Promise.all([
           deps.transport.call('messages.page', {
             conversationId: id,
             ...(anchor !== undefined ? { anchor } : {}),
           }),
-          deps.transport.call('plans.page', { conversationId: id }).catch(() => ({
-            items: [] as PlanRow[],
-            revision: '',
-            stamp: { epoch: '', sequence: 0 },
-          })),
+          fetchAllPlanRows().catch(() => [] as PlanRow[]),
         ]);
         if (gen !== generation || activeConversationId !== id) {
           return;
         }
         const messages = msgPage.items.map(messageRowToConversationMessage);
-        const pendingPlans = plansPage.items
-          .filter((p) => p.status === 'pending' || p.status === 'awaiting_elevation')
-          .map(planRowToPayload);
+        const pendingRows = planRows.filter(
+          (p) => p.status === 'pending' || p.status === 'awaiting_elevation',
+        );
+        const pendingPlans = pendingRows.map(planRowToPayload);
+        const pendingPlanRevisions: Record<string, string> = {};
+        const incompletePlanIds: string[] = [];
+        for (const row of pendingRows) {
+          if (row.revision) {
+            pendingPlanRevisions[row.planId] = row.revision;
+          }
+          if (planRowHasExternalizedSteps(row)) {
+            incompletePlanIds.push(row.planId);
+          }
+        }
         const existingSummary = deps.getConversationSummary(id);
         const now = new Date().toISOString();
         const summary: ConversationSummary = existingSummary ?? {
@@ -288,6 +430,8 @@ export function createPagedThreadController(
           summary,
           messages,
           pendingPlans,
+          pendingPlanRevisions,
+          incompletePlanIds,
           earlier: msgPage.earlier,
           anchor: firstVisibleId,
         });

@@ -922,10 +922,16 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
           'plans.decide "elevationMode" must be "pkexec", "tty_sudo", or "none"',
         );
       }
+      const expectedRevision = optionalNonEmptyString(
+        obj,
+        'expectedRevision',
+        'plans.decide',
+      );
       return await deps.engine.decidePlan(planId, decisionRaw as PlanDecision, {
         ...(elevationModeRaw !== undefined
           ? { elevationMode: elevationModeRaw as ElevationMode }
           : {}),
+        ...(expectedRevision !== undefined ? { expectedRevision } : {}),
       });
     },
     'plans.notifyElevationStarted': async (params) => {

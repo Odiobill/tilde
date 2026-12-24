@@ -133,6 +133,19 @@ async function startTestDaemonServer(paths: RuntimePaths): Promise<TestDaemonSer
               stamp: { epoch: 'e2e-epoch', sequence: 1 },
             };
             break;
+          case 'tasks.acknowledge':
+            result = {
+              taskKey: `${String(p.conversationId ?? '')}:${String(p.submissionId ?? '')}`,
+              conversationId: String(p.conversationId ?? ''),
+              submissionId: String(p.submissionId ?? ''),
+              title: 'E2E task',
+              state: 'completed',
+              needsAttention: false,
+              planIds: [],
+              acknowledgedAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+            };
+            break;
           case 'conversations.get': {
             const convId = String(p.conversationId ?? '');
             const summary = conversations.get(convId);
@@ -695,6 +708,15 @@ describe('Web Bridge E2E', () => {
         });
         assert.equal(s2.error?.data?.code, 'REVISION_CONFLICT');
         assert.equal(s2.error?.data?.currentRevision, s1.revision);
+
+        // Browser gateway forwards tasks.acknowledge (not rejected as unknown method).
+        const ackRes = await call(6, 'tasks.acknowledge', {
+          conversationId: created.id,
+          submissionId: 's1',
+          expectedRevision: 'task:rev-1',
+        });
+        assert.equal(ackRes.error, undefined);
+        assert.equal((ackRes.result as { needsAttention?: boolean })?.needsAttention, false);
       } finally {
         ws2.close();
       }

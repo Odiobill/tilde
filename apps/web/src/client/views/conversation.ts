@@ -17,6 +17,7 @@ export interface ConversationCallbacks {
   onExpandContent?(messageId: string, ref: ContentRef): void;
   serverHost?: string;
   expandedPlanIds?: ReadonlySet<string>;
+  planReviewBlocked?: ReadonlyMap<string, string>;
   expandedActivityIds?: ReadonlySet<string>;
   onToggleActivity?(activityId: string): void;
   composerDraft?: string;
@@ -286,6 +287,8 @@ export function renderConversationStream(
       serverHost: callbacks.serverHost,
       profile: state.profile,
       expanded: expandedPlanIds?.has(plan.planId) ?? false,
+      reviewComplete: !callbacks.planReviewBlocked?.has(plan.planId),
+      reviewError: callbacks.planReviewBlocked?.get(plan.planId),
       onToggleInspect: () => callbacks.onPlanToggleInspect(plan.planId),
       onProceed: () => callbacks.onPlanProceed(plan.planId),
       onSkip: () => callbacks.onPlanSkip(plan.planId),

@@ -709,4 +709,60 @@ describe('switcher', () => {
     list.handleInput('\x1b');
     assert.equal(cancelled, true);
   });
+
+  it('PlanCheckView blocks Proceed when reviewComplete is false and TasksOverlay renders evidence groups', async () => {
+    const { TasksOverlay } = await import('./tasks.js');
+    const theme = createTuiTheme('dark', 'none');
+    const decisions: string[] = [];
+    const view = new PlanCheckView(makePlan({ status: 'pending' }), theme);
+    view.setReviewComplete(false, 'Final step unavailable');
+    view.onDecision = (d) => decisions.push(d);
+
+    view.handleInput('p');
+    assert.deepEqual(decisions, [], 'Proceed must be blocked while reviewComplete is false');
+    const blockedText = stripLines(view.render(80));
+    assert.match(blockedText, /Final step unavailable|Complete review/i);
+
+    view.handleInput('s');
+    assert.deepEqual(decisions, ['skip'], 'Skip remains allowed');
+
+    const overlay = new TasksOverlay(
+      [
+        {
+          taskKey: '1:s1',
+          conversationId: '1',
+          submissionId: 's1',
+          title: 'Disk check',
+          state: 'approval_needed',
+          needsAttention: true,
+          activePlanId: 'p1',
+          planIds: ['p1'],
+          updatedAt: '2026-12-20T01:00:00Z',
+          latestEvent: 'Approval needed',
+        },
+        {
+          taskKey: '2:s2',
+          conversationId: '2',
+          submissionId: 's2',
+          title: 'Log tail',
+          state: 'running',
+          needsAttention: false,
+          planIds: [],
+          queuedCount: 2,
+          updatedAt: '2026-12-20T01:00:00Z',
+        },
+      ],
+      theme,
+      {
+        onOpen: () => {},
+        onAcknowledge: () => {},
+        onStopConversation: () => {},
+        onClose: () => {},
+      },
+    );
+    const rendered = stripLines(overlay.render(60));
+    assert.match(rendered, /Needs attention/);
+    assert.match(rendered, /Running/);
+    assert.match(rendered, /Disk check/);
+  });
 });

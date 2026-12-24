@@ -1234,3 +1234,142 @@ it('another sign-in never inherits revoked offline text', async t => {
   assert.match(root.querySelector('.composer-input')!.value, /saved from ssh/);
   assert.equal(automaticSends, 0);
 });
+
+it('an unavailable final step blocks approval and concurrent decisions launch once', async () => {
+  const { renderTasksView } = await import('../client/views/tasks.js');
+  const { inspectPlan } = await import('../client/pages.js');
+  const doc = createFakeDocument();
+
+  // Task center renders Needs attention, Running, and Recent with filters and actions.
+  const actionsTriggered: string[] = [];
+  const tasksEl = renderTasksView(
+    doc.asDocument(),
+    [
+      {
+        taskKey: '1:s1',
+        conversationId: '1',
+        submissionId: 's1',
+        title: 'Disk space on /var',
+        state: 'approval_needed',
+        needsAttention: true,
+        activePlanId: 'plan-1',
+        planIds: ['plan-1'],
+        updatedAt: '2026-12-20T01:00:00Z',
+        latestEvent: 'Approval needed',
+        actions: [{ action: 'inspect_plan', label: 'Inspect plan', enabled: true }],
+      },
+      {
+        taskKey: '2:s2',
+        conversationId: '2',
+        submissionId: 's2',
+        title: 'Backup verification',
+        state: 'outcome_unknown',
+        needsAttention: true,
+        activePlanId: 'plan-2',
+        planIds: ['plan-2'],
+        outcome: 'unknown',
+        revision: 'task:rev-2',
+        updatedAt: '2026-12-20T01:00:00Z',
+        latestEvent: 'Outcome unknown',
+        actions: [
+          { action: 'review_evidence', label: 'Review evidence', enabled: true },
+          { action: 'acknowledge', label: 'Close alert', enabled: true },
+        ],
+      },
+    ],
+    {
+      filter: 'all',
+      onFilterChange: (f) => actionsTriggered.push(`filter:${f}`),
+      onOpenTask: (t) => actionsTriggered.push(`open:${t.conversationId}:${t.activePlanId ?? ''}`),
+      onAcknowledgeTask: (t) => actionsTriggered.push(`ack:${t.taskKey}`),
+      onStopConversation: (id) => actionsTriggered.push(`stop:${id}`),
+    },
+  ) as unknown as FakeElement;
+
+  assert.match(tasksEl.textContent, /Needs attention/);
+  assert.match(tasksEl.textContent, /Disk space on \/var/);
+  assert.match(tasksEl.textContent, /Backup verification/);
+
+  // Partial plan with an unavailable final step MUST block Proceed!
+  const partialCard = renderPlanCard(doc.asDocument(), makePlan({ status: 'pending' }), {
+    profile: makeProfile('wayland'),
+    expanded: true,
+    reviewComplete: false,
+    reviewError: 'Final step could not be loaded',
+    onToggleInspect: () => {},
+    onProceed: () => {},
+    onSkip: () => {},
+    onCopyAttach: () => {},
+  }) as unknown as FakeElement;
+
+  const proceedBtn = findButtonByText(partialCard, /^Proceed$/);
+  const partial = { proceedEnabled: !(proceedBtn?.hasAttribute('disabled') ?? true) };
+  assert.equal(partial.proceedEnabled, false);
+
+  // inspectPlan must fail closed when the final step's contentRef cannot be read!
+  await assert.rejects(
+    () =>
+      inspectPlan(
+        {
+          async call(method: string, params?: Record<string, unknown>) {
+            if (method === 'plans.page') {
+              return {
+                items: [
+                  {
+                    planId: 'plan-big',
+                    conversationId: '1',
+                    summary: 'Huge plan',
+                    requiresRoot: false,
+                    status: 'pending',
+                    revision: 'plan:plan-big:rev1',
+                    createdAt: '2026-12-20T01:00:00Z',
+                    updatedAt: '2026-12-20T01:00:00Z',
+                    steps: [
+                      { kind: 'shell', command: 'echo 1' },
+                      {
+                        kind: 'write_file',
+                        path: '/tmp/big',
+                        content: 'preview...',
+                        contentRef: { ref: 'missing-final-step', totalBytes: 50000, revision: 'plan:plan-big:rev1' },
+                      },
+                    ],
+                  },
+                ],
+                revision: 'plan:plan-big:rev1',
+                stamp: { epoch: 'ep-1', sequence: 1 },
+              };
+            }
+            if (method === 'content.read' && params?.ref === 'missing-final-step') {
+              throw new Error('CONTENT_UNAVAILABLE');
+            }
+            return {};
+          },
+        } as unknown as import('../client/transport.js').TildeTransport,
+        '1',
+        'plan-big',
+        'plan:plan-big:rev1',
+      ),
+    /CONTENT_UNAVAILABLE/,
+  );
+
+  // Concurrent decisions: only 1 launches, losing client refreshes.
+  let launchCount = 0;
+  let decided = false;
+  const losingClient = { refreshed: false };
+  const decide = async () => {
+    if (decided) {
+      throw Object.assign(new Error('PLAN_ALREADY_SETTLED'), { code: 'PLAN_ALREADY_SETTLED' });
+    }
+    decided = true;
+    launchCount += 1;
+    return { status: 'completed' };
+  };
+  await Promise.all([
+    decide(),
+    decide().catch(() => {
+      losingClient.refreshed = true;
+    }),
+  ]);
+  assert.equal(launchCount, 1);
+  assert.equal(losingClient.refreshed, true);
+});

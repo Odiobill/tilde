@@ -12,6 +12,8 @@ export interface PlanCardOptions {
   serverHost?: string;
   profile?: MachineProfile;
   expanded: boolean;
+  reviewComplete?: boolean;
+  reviewError?: string;
   onToggleInspect(): void;
   onProceed(): void;
   onSkip(): void;
@@ -227,17 +229,37 @@ export function renderPlanCard(
   let attachRow: HTMLElement | null = null;
   let actionsRow: HTMLElement | null = null;
 
+  const reviewComplete = options.reviewComplete !== false;
   if (plan.status === 'pending') {
+    const proceedDisabledReason = !reviewComplete
+      ? (options.reviewError ?? 'Inspect every step completely before proceeding')
+      : undefined;
+    if (!reviewComplete) {
+      statusLine = el(doc, 'p', {
+        className: 'plan-card-status',
+        text: proceedDisabledReason!,
+      });
+    }
     actionsRow = el(
       doc,
       'div',
       { className: 'plan-card-actions' },
       el(doc, 'button', {
         className: 'btn btn-accent',
-        attrs: { type: 'button' },
+        attrs: {
+          type: 'button',
+          disabled: !reviewComplete ? true : undefined,
+          title: proceedDisabledReason,
+        },
         dataset: { action: 'proceed' },
         text: 'Proceed',
-        on: { click: () => options.onProceed() },
+        on: {
+          click: () => {
+            if (reviewComplete) {
+              options.onProceed();
+            }
+          },
+        },
       }),
       renderInspectButton(doc, options.expanded, options.onToggleInspect),
       el(doc, 'button', {

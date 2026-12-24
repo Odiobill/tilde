@@ -112,6 +112,7 @@ import {
   ConversationHasOpenWorkError,
   createPreferencesStore,
   initialPreferenceRevision,
+  RevisionConflictError,
   type PreferencesStore,
 } from './preferences.js';
 import {
@@ -246,7 +247,7 @@ export interface TildeEngine {
   decidePlan(
     planId: string,
     decision: PlanDecision,
-    options?: { elevationMode?: ElevationMode },
+    options?: { elevationMode?: ElevationMode; expectedRevision?: string },
   ): Promise<PlanCheckPayload>;
   notifyClientElevationStarted(planId: string, pid?: number): Promise<void>;
   listPlans(conversationId?: string): Promise<PlanCheckPayload[]>;
@@ -270,6 +271,40 @@ export class ElevationAlreadyStartedError extends Error {
     super(`ELEVATION_ALREADY_STARTED: plan "${planId}" has already started elevated execution`);
     this.name = 'ElevationAlreadyStartedError';
   }
+}
+
+export class PlanReviewRequiredError extends Error {
+  readonly code = 'PLAN_REVIEW_REQUIRED';
+  readonly currentRevision: string;
+
+  constructor(planId: string, currentRevision: string) {
+    super(
+      `PLAN_REVIEW_REQUIRED: plan "${planId}" contains oversized steps and requires complete frozen review with expectedRevision`,
+    );
+    this.name = 'PlanReviewRequiredError';
+    this.currentRevision = currentRevision;
+  }
+}
+
+function stepFieldExceedsInline(text: string): boolean {
+  return (
+    Buffer.byteLength(text, 'utf8') > INLINE_TEXT_MAX_BYTES ||
+    Buffer.byteLength(JSON.stringify(text), 'utf8') > INLINE_TEXT_MAX_BYTES * 2
+  );
+}
+
+function hasOversizedPlanStep(plan: PlanCheckPayload): boolean {
+  for (const step of plan.steps) {
+    if (step.kind === 'shell' && stepFieldExceedsInline(step.command)) return true;
+    if (step.kind === 'write_file' && stepFieldExceedsInline(step.content)) return true;
+    if (
+      step.kind === 'edit_file' &&
+      (stepFieldExceedsInline(step.oldText) || stepFieldExceedsInline(step.newText))
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 async function fileExists(targetPath: string): Promise<boolean> {
@@ -2985,7 +3020,7 @@ export async function createTildeEngine(
     async decidePlan(
       planId: string,
       decision: PlanDecision,
-      decideOptions?: { elevationMode?: ElevationMode },
+      decideOptions?: { elevationMode?: ElevationMode; expectedRevision?: string },
     ): Promise<PlanCheckPayload> {
       assertStarted();
       if (inflightPlanDecisions.has(planId)) {
@@ -3005,6 +3040,17 @@ export async function createTildeEngine(
           const current = await planStore.get(planId);
           if (!current) {
             throw new PlanNotFoundError(planId);
+          }
+          const currentRevision = computePlanRevision(current);
+          if (
+            decideOptions?.expectedRevision !== undefined &&
+            decideOptions.expectedRevision !== currentRevision
+          ) {
+            throw new RevisionConflictError(
+              `Plan "${planId}" revision mismatch`,
+              currentRevision,
+              current.updatedAt,
+            );
           }
 
           const exitPath = current.exitPath ?? planStore.getExitPath(planId);
@@ -3041,6 +3087,18 @@ export async function createTildeEngine(
           throw new PlanNotFoundError(planId);
         }
 
+        const currentRevision = computePlanRevision(current);
+        if (
+          decideOptions?.expectedRevision !== undefined &&
+          decideOptions.expectedRevision !== currentRevision
+        ) {
+          throw new RevisionConflictError(
+            `Plan "${planId}" revision mismatch`,
+            currentRevision,
+            current.updatedAt,
+          );
+        }
+
         if (decision === 'skip') {
           const skipped = await planStore.transition(
             planId,
@@ -3065,6 +3123,10 @@ export async function createTildeEngine(
           throw new PlanAlreadySettledError(planId, current.status, ['pending', 'awaiting_elevation']);
         }
 
+        if (hasOversizedPlanStep(current) && decideOptions?.expectedRevision === undefined) {
+          throw new PlanReviewRequiredError(planId, currentRevision);
+        }
+
         const mode = decideOptions?.elevationMode ?? (await resolveDefaultElevationMode());
         const activeHarness = assertStarted();
         const piId = parseConversationId(current.conversationId);
@@ -3077,6 +3139,17 @@ export async function createTildeEngine(
         const latestBeforeLaunch = await planStore.get(planId);
         if (!latestBeforeLaunch) {
           throw new PlanNotFoundError(planId);
+        }
+        const latestRevision = computePlanRevision(latestBeforeLaunch);
+        if (
+          decideOptions?.expectedRevision !== undefined &&
+          decideOptions.expectedRevision !== latestRevision
+        ) {
+          throw new RevisionConflictError(
+            `Plan "${planId}" was superseded before launch`,
+            latestRevision,
+            latestBeforeLaunch.updatedAt,
+          );
         }
         if (
           latestBeforeLaunch.status !== 'pending' &&

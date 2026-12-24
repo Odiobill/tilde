@@ -36,9 +36,11 @@ import {
 } from '../handoff.js';
 import {
   detectCliCapabilities,
+  inspectPlan,
   isErrorCode,
   isMethodNotFoundError,
   messageRowToCliMessage,
+  planRowHasExternalizedSteps,
   planRowToPayload,
   type CliDaemonCapabilities,
 } from '../pages.js';
@@ -52,6 +54,7 @@ import {
 } from './state.js';
 import { buildSwitcherItems, createSwitcher } from './switcher.js';
 import { TaskBar } from './task-bar.js';
+import { TasksOverlay } from './tasks.js';
 import {
   clampToWidth,
   createTuiTheme,
@@ -83,6 +86,7 @@ const DEFAULT_CANCEL_CONFIRM_MS = 2000;
 const SLASH_COMMANDS: SlashCommand[] = [
   { name: 'new', description: 'Start a new conversation' },
   { name: 'switch', description: 'Switch or search conversations' },
+  { name: 'tasks', description: 'Open the Task Center' },
   { name: 'earlier', description: 'Load earlier messages in this conversation' },
   { name: 'rename', description: 'Rename the current conversation' },
   { name: 'pin', description: 'Pin the current conversation' },
@@ -331,6 +335,9 @@ export class TildeTuiApp {
   private readonly ownedElevationPlanIds = new Set<string>();
   private readonly handoffRequests = new Map<string, HandoffRequest>();
   private readonly deferredKeys = new Map<string, string>();
+  private readonly planRevisions = new Map<string, string>();
+  private readonly reviewedPlanRevisions = new Map<string, string>();
+  private readonly planReviewBlocked = new Map<string, string>();
   private readonly bufferedEvents: TildeEvent[] = [];
 
   private loadingConversation = false;
@@ -597,7 +604,18 @@ export class TildeTuiApp {
       return;
     }
     try {
-      await client.call('conversations.cancel', { conversationId });
+      const res = await client.call('conversations.cancel', { conversationId });
+      const notes: string[] = [];
+      if (res && typeof res.withdrawnQueued === 'number' && res.withdrawnQueued > 0) {
+        notes.push(`Withdrew ${res.withdrawnQueued} queued message${res.withdrawnQueued === 1 ? '' : 's'}.`);
+      }
+      if (res && Array.isArray(res.detachedRunningPlans) && res.detachedRunningPlans.length > 0) {
+        notes.push('Detached elevated work continues until it finishes.');
+      }
+      if (notes.length > 0 && !this.exiting && !this.reconnecting) {
+        this.footer.setNotice(notes.join(' '));
+        this.requestRender();
+      }
     } catch (err) {
       if (!this.exiting && !this.reconnecting) {
         this.footer.setNotice(`Could not cancel task: ${errorMessage(err)}`);
@@ -627,6 +645,10 @@ export class TildeTuiApp {
     }
     if (text === '/switch') {
       await this.openSwitcher();
+      return;
+    }
+    if (text === '/tasks') {
+      await this.openTasksCenter();
       return;
     }
     if (text === '/earlier') {
@@ -928,24 +950,51 @@ export class TildeTuiApp {
   ): Promise<boolean> {
     if (this.capabilities.historyPages) {
       try {
-        const [msgPage, plansPage] = await Promise.all([
+        const fetchAllPlans = async () => {
+          const rows = [];
+          let cursor: string | undefined;
+          while (true) {
+            const page = await client.call('plans.page', {
+              conversationId,
+              ...(cursor !== undefined ? { cursor } : {}),
+            });
+            rows.push(...page.items);
+            if (!page.later) break;
+            cursor = page.later;
+          }
+          return rows;
+        };
+        const [msgPage, planRows] = await Promise.all([
           client.call('messages.page', {
             conversationId,
             ...(anchor !== undefined ? { anchor } : {}),
           }),
-          client.call('plans.page', { conversationId }).catch(() => ({
-            items: [],
-            revision: '',
-            stamp: { epoch: '', sequence: 0 },
-          })),
+          fetchAllPlans().catch(() => []),
         ]);
         if (this.exiting || token !== this.loadToken || this.client !== client) {
           return false;
         }
         const messages = msgPage.items.map(messageRowToCliMessage);
-        const pendingPlans = plansPage.items
-          .filter((p) => p.status === 'pending' || p.status === 'awaiting_elevation')
-          .map(planRowToPayload);
+        const pendingRows = planRows.filter(
+          (p) => p.status === 'pending' || p.status === 'awaiting_elevation',
+        );
+        const pendingPlans = pendingRows.map(planRowToPayload);
+        for (const row of pendingRows) {
+          if (row.revision) {
+            this.planRevisions.set(row.planId, row.revision);
+          }
+          if (
+            planRowHasExternalizedSteps(row) &&
+            (!row.revision || this.reviewedPlanRevisions.get(row.planId) !== row.revision)
+          ) {
+            this.planReviewBlocked.set(
+              row.planId,
+              'Press [i] to inspect every step before proceeding',
+            );
+          } else if (!planRowHasExternalizedSteps(row)) {
+            this.planReviewBlocked.delete(row.planId);
+          }
+        }
         const existing = this.knownConversations.get(conversationId);
         const now = new Date().toISOString();
         const summary: ConversationSummary = existing ?? {
@@ -1199,6 +1248,74 @@ export class TildeTuiApp {
     }
   }
 
+  private async openTasksCenter(): Promise<void> {
+    const client = this.client;
+    if (!client || this.exiting || this.reconnecting) {
+      return;
+    }
+    try {
+      const page = this.capabilities.workspacePages
+        ? await client.call('tasks.page', { filter: 'all' })
+        : {
+            items: (await client.call('tasks.list', undefined)).map((t) => ({
+              taskKey: `${t.conversationId}:legacy`,
+              conversationId: t.conversationId,
+              title: t.title,
+              state:
+                t.status === 'awaiting_plan'
+                  ? ('approval_needed' as const)
+                  : t.status === 'awaiting_elevation'
+                    ? ('auth_needed' as const)
+                    : ('running' as const),
+              needsAttention:
+                t.status === 'awaiting_plan' || t.status === 'awaiting_elevation',
+              ...(t.activePlanId ? { activePlanId: t.activePlanId } : {}),
+              planIds: t.activePlanId ? [t.activePlanId] : [],
+              updatedAt: t.updatedAt,
+            })),
+          };
+      if (this.exiting || this.client !== client) return;
+      this.closeSwitcher();
+      const overlay = new TasksOverlay(page.items, this.theme, {
+        onOpen: (task) => {
+          this.closeSwitcher();
+          void this.openThread(task.conversationId);
+        },
+        onAcknowledge: (task) => {
+          if (!task.revision || !this.capabilities.workspacePages) return;
+          void client
+            .call('tasks.acknowledge', {
+              conversationId: task.conversationId,
+              submissionId: task.submissionId ?? task.taskKey,
+              expectedRevision: task.revision,
+            })
+            .then(() => this.openTasksCenter())
+            .catch(() => undefined);
+        },
+        onStopConversation: (convId) => {
+          void client
+            .call('conversations.cancel', { conversationId: convId })
+            .then(() => this.openTasksCenter())
+            .catch(() => undefined);
+        },
+        onClose: () => {
+          this.closeSwitcher();
+          this.requestRender();
+        },
+      });
+      this.switcherOverlay = this.tui.showOverlay(overlay, {
+        width: '85%',
+        maxHeight: '70%',
+      });
+      this.requestRender();
+    } catch (err) {
+      if (!this.exiting && !this.reconnecting) {
+        this.footer.setNotice(`Could not open Task Center: ${errorMessage(err)}`);
+        this.requestRender();
+      }
+    }
+  }
+
   private async openSwitcher(): Promise<void> {
     const client = this.client;
     if (!client || this.exiting || this.reconnecting) {
@@ -1310,6 +1427,14 @@ export class TildeTuiApp {
         planView.setElevationOwner(this.ownedElevationPlanIds.has(plan.planId));
       }
 
+      const blockedReason = this.planReviewBlocked.get(plan.planId);
+      planView.setReviewComplete(!blockedReason, blockedReason);
+      planView.onToggleInspect = (inspecting) => {
+        if (inspecting) {
+          void this.inspectPlanForView(plan.planId);
+        }
+      };
+
       planView.onDecision = (decision) => {
         void this.handlePlanDecision(plan.planId, decision);
       };
@@ -1370,6 +1495,40 @@ export class TildeTuiApp {
     this.tui.setFocus(this.editor);
   }
 
+  private async inspectPlanForView(planId: string): Promise<void> {
+    const client = this.client;
+    const convId = this.state?.summary.id;
+    const rev = this.planRevisions.get(planId);
+    if (!client || !convId || !rev || !this.capabilities.historyPages || this.exiting) {
+      return;
+    }
+    try {
+      const fullPlan = await inspectPlan(client, convId, planId, rev);
+      if (this.exiting || this.client !== client) return;
+      this.reviewedPlanRevisions.set(planId, rev);
+      this.planReviewBlocked.delete(planId);
+      if (this.state && this.state.summary.id === fullPlan.conversationId) {
+        const plans = new Map(this.state.plans);
+        plans.set(fullPlan.planId, fullPlan);
+        this.state = { ...this.state, plans };
+      }
+      const planView = this.view.getPlanView(planId);
+      if (planView) {
+        planView.setPlan(fullPlan);
+        planView.setReviewComplete(true);
+        planView.setNotice(undefined);
+      }
+      this.requestRender();
+    } catch (err) {
+      if (this.exiting) return;
+      const reason = errorMessage(err);
+      this.planReviewBlocked.set(planId, reason);
+      const planView = this.view.getPlanView(planId);
+      planView?.setReviewComplete(false, reason);
+      this.requestRender();
+    }
+  }
+
   private async handlePlanDecision(
     planId: string,
     decision: 'proceed' | 'skip',
@@ -1379,13 +1538,32 @@ export class TildeTuiApp {
     if (!client || !plan || this.exiting || this.reconnecting) {
       return;
     }
+    if (decision === 'proceed' && this.planReviewBlocked.has(planId)) {
+      const planView = this.view.getPlanView(planId);
+      planView?.setNotice(
+        this.planReviewBlocked.get(planId) ??
+          'Complete review of all plan steps before proceeding',
+      );
+      this.requestRender();
+      return;
+    }
 
+    const expectedRevision = this.planRevisions.get(planId);
     try {
       const updated = await client.call(
         'plans.decide',
         decision === 'proceed' && plan.requiresRoot
-          ? { planId, decision: 'proceed', elevationMode: 'tty_sudo' }
-          : { planId, decision },
+          ? {
+              planId,
+              decision: 'proceed',
+              elevationMode: 'tty_sudo',
+              ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+            }
+          : {
+              planId,
+              decision,
+              ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+            },
       );
 
       if (this.exiting) {
@@ -1440,6 +1618,21 @@ export class TildeTuiApp {
       await this.runHandoff(planId, request);
     } catch (err) {
       if (!this.exiting && !this.reconnecting) {
+        if (
+          isErrorCode(err, 'PLAN_ALREADY_SETTLED') ||
+          isErrorCode(err, 'REVISION_CONFLICT') ||
+          isErrorCode(err, 'PLAN_REVIEW_REQUIRED')
+        ) {
+          this.footer.setNotice(
+            isErrorCode(err, 'PLAN_REVIEW_REQUIRED')
+              ? 'Full plan inspection required before proceeding; refreshing plan.'
+              : 'Plan was already decided or updated elsewhere; refreshed conversation.',
+          );
+          void this.openThread(plan.conversationId);
+          void this.refreshTasks();
+          this.requestRender();
+          return;
+        }
         const planView = this.view.getPlanView(planId);
         if (planView) {
           planView.setNotice(`Plan decision failed: ${errorMessage(err)}`);

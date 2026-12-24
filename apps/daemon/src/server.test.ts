@@ -2317,4 +2317,110 @@ describe('DaemonServer & tilde-agentd IPC', () => {
 
     await client.close();
   });
+
+  it('rejects unreviewed oversized plans, enforces expectedRevision on plans.decide, and launches concurrent decisions once', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({ defaultProvider: 'faux-plan-rev', defaultModel: 'faux-plan-rev-model' });
+    const auth = createAuthManager({ paths, config });
+    const memory = createMemoryStore(paths.memoryPath);
+    const models = buildFauxModels('faux-plan-rev', () => fauxAssistantMessage('ok'));
+
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => models,
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    const server = createDaemonServer({ paths, engine, config, auth, memory });
+    serversToStop.push(server);
+    await server.start();
+
+    const client1 = await connectRpcClient(paths.socketPath);
+    const client2 = await connectRpcClient(paths.socketPath);
+
+    const conv = await client1.call<ConversationSummary>('conversations.create', {
+      title: 'Oversized Plan Review',
+    });
+
+    const markerFile = path.join(paths.dataDir, 'plan-launch-count.txt');
+    const planStore = new PlanStore(paths.runsDir);
+    const hugeContent = 'L'.repeat(32 * 1024);
+    const createdPlan = await planStore.create({
+      conversationId: conv.id,
+      summary: 'Write large config and mark run',
+      requiresRoot: false,
+      steps: [
+        { kind: 'shell', command: `printf 'x' >> ${JSON.stringify(markerFile)}` },
+        { kind: 'write_file', path: path.join(paths.dataDir, 'big-step.txt'), content: hugeContent },
+      ],
+    });
+
+    // Legacy proceed WITHOUT expectedRevision on an oversized plan must be rejected!
+    await assert.rejects(
+      () =>
+        client1.call('plans.decide', {
+          planId: createdPlan.planId,
+          decision: 'proceed',
+        }),
+      (err: unknown) => {
+        assert.equal((err as { data?: { code?: string } }).data?.code, 'PLAN_REVIEW_REQUIRED');
+        return true;
+      },
+    );
+
+    // Fetch exact revision via plans.page.
+    const plansPage = await client1.call<{ items: Array<{ planId: string; revision: string }> }>(
+      'plans.page',
+      { conversationId: conv.id },
+    );
+    const exactRev = plansPage.items.find((p) => p.planId === createdPlan.planId)?.revision;
+    assert.ok(exactRev);
+
+    // Wrong expectedRevision rejects with REVISION_CONFLICT.
+    await assert.rejects(
+      () =>
+        client1.call('plans.decide', {
+          planId: createdPlan.planId,
+          decision: 'proceed',
+          expectedRevision: 'plan:wrong:rev',
+        }),
+      (err: unknown) => {
+        assert.equal((err as { data?: { code?: string } }).data?.code, 'REVISION_CONFLICT');
+        return true;
+      },
+    );
+
+    // Simultaneous proceed vs skip across two clients produces at most 1 launch!
+    const [r1, r2] = await Promise.allSettled([
+      client1.call('plans.decide', {
+        planId: createdPlan.planId,
+        decision: 'proceed',
+        expectedRevision: exactRev,
+      }),
+      client2.call('plans.decide', {
+        planId: createdPlan.planId,
+        decision: 'skip',
+        expectedRevision: exactRev,
+      }),
+    ]);
+
+    const wins = [r1, r2].filter((r) => r.status === 'fulfilled');
+    const losses = [r1, r2].filter((r) => r.status === 'rejected');
+    assert.equal(wins.length, 1, 'Exactly one concurrent decision must win');
+    assert.equal(losses.length, 1, 'Losing client must be rejected so it refreshes');
+
+    if (r1.status === 'fulfilled') {
+      const marks = await fs.readFile(markerFile, 'utf8');
+      assert.equal(marks.length, 1, 'Plan script must have launched exactly once');
+    }
+
+    await client1.close();
+    await client2.close();
+  });
 });
