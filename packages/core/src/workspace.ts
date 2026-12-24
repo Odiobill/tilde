@@ -413,6 +413,23 @@ const MIGRATIONS: readonly MigrationDefinition[] = [
       `);
     },
   },
+  {
+    version: 3,
+    name: 'conversation_drafts',
+    apply(db: DatabaseSync): void {
+      db.exec(`
+        CREATE TABLE conversation_drafts (
+          conversation_id TEXT PRIMARY KEY,
+          text TEXT,
+          context_revision TEXT,
+          rev_seq INTEGER NOT NULL DEFAULT 0,
+          revision TEXT NOT NULL,
+          tombstone INTEGER NOT NULL DEFAULT 0,
+          edited_at TEXT NOT NULL
+        ) STRICT;
+      `);
+    },
+  },
 ];
 
 function readDbSchemaVersion(db: DatabaseSync): number {

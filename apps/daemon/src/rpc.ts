@@ -12,6 +12,7 @@ import type { MemoryStore } from '@tilde/linux';
 import {
   DEFAULT_MAX_LINE_BYTES,
   FrameTooLargeError,
+  MAX_DRAFT_BYTES,
   MAX_PAGE_ENVELOPE_BYTES,
   type ConnectionEvent,
   type ConversationPageFilter,
@@ -114,6 +115,7 @@ export const DAEMON_CAPABILITIES: readonly string[] = Object.freeze([
   'history.pages',
   'workspace.pages',
   'workspace.preferences',
+  'workspace.drafts',
   'submissions.idempotent',
 ]);
 
@@ -747,6 +749,41 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
         conversationId,
         expectedRevision,
         patch,
+      });
+    },
+    'drafts.get': async (params) => {
+      const obj = requiredParamsObject(params, 'drafts.get');
+      const conversationId = requireNonEmptyString(obj, 'conversationId', 'drafts.get');
+      return await deps.engine.getDraft(conversationId);
+    },
+    'drafts.save': async (params, sensitiveInputs) => {
+      const obj = requiredParamsObject(params, 'drafts.save');
+      const conversationId = requireNonEmptyString(obj, 'conversationId', 'drafts.save');
+      const expectedRevision = requireNonEmptyString(obj, 'expectedRevision', 'drafts.save');
+      const text = requireString(obj, 'text', 'drafts.save');
+      const contextRevision = requireNonEmptyString(obj, 'contextRevision', 'drafts.save');
+      if (text.length > 0) {
+        sensitiveInputs.push(text);
+      }
+      if (text.includes('\0') || Buffer.byteLength(text, 'utf8') > MAX_DRAFT_BYTES) {
+        throw new InvalidRpcParamsError(
+          `drafts.save "text" must be valid UTF-8 within ${MAX_DRAFT_BYTES} bytes`,
+        );
+      }
+      return await deps.engine.saveDraft({
+        conversationId,
+        expectedRevision,
+        text,
+        contextRevision,
+      });
+    },
+    'drafts.discard': async (params) => {
+      const obj = requiredParamsObject(params, 'drafts.discard');
+      const conversationId = requireNonEmptyString(obj, 'conversationId', 'drafts.discard');
+      const expectedRevision = requireNonEmptyString(obj, 'expectedRevision', 'drafts.discard');
+      return await deps.engine.discardDraft({
+        conversationId,
+        expectedRevision,
       });
     },
     'conversations.create': async (params) => {

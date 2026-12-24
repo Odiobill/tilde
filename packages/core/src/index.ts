@@ -54,6 +54,14 @@ export {
   INLINE_TEXT_MAX_BYTES,
 } from './history.js';
 export {
+  DraftConflictError,
+  InvalidDraftError,
+  createDraftStore,
+  initialDraftRevision,
+  validateDraftText,
+  type DraftStore,
+} from './drafts.js';
+export {
   ConversationArchivedError,
   ConversationHasOpenWorkError,
   InvalidPreferenceError,

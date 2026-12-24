@@ -178,6 +178,9 @@ function collectSensitiveRpcInputs(method: TildeRpcMethod, params: unknown): str
   if (method === 'auth.submitOAuthCode' && typeof params.code === 'string' && params.code.length > 0) {
     return [params.code];
   }
+  if (method === 'drafts.save' && typeof params.text === 'string' && params.text.length > 0) {
+    return [params.text];
+  }
   return [];
 }
 

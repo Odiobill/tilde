@@ -178,6 +178,7 @@ export function reduceEvent(
         ...state,
         running: false,
       };
+    case 'draft_updated':
     case 'elevation_handoff':
       return state;
   }

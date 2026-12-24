@@ -68,8 +68,14 @@ export {
 } from './rpc-methods.js';
 export {
   CURRENT_WORKSPACE_SCHEMA,
+  MAX_DRAFT_BYTES,
   type ConversationUpdateParams,
   type ConversationUpdatePatch,
+  type Draft,
+  type DraftDiscardParams,
+  type DraftGetParams,
+  type DraftGetResult,
+  type DraftSaveParams,
   type Revision,
   type RpcExposure,
   type Stamp,

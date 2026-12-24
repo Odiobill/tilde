@@ -2243,4 +2243,78 @@ describe('DaemonServer & tilde-agentd IPC', () => {
 
     await client.close();
   });
+
+  it('supports drafts.get, drafts.save, drafts.discard with metadata-only events and conflict metadata over IPC', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({ defaultProvider: 'faux-dr', defaultModel: 'faux-dr-model' });
+    const auth = createAuthManager({ paths, config });
+    const memory = createMemoryStore(paths.memoryPath);
+    const models = buildFauxModels('faux-dr', () => fauxAssistantMessage('done'));
+
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => models,
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    const server = createDaemonServer({ paths, engine, config, auth, memory });
+    serversToStop.push(server);
+    await server.start();
+
+    const client = await connectRpcClient(paths.socketPath);
+    await client.call('events.subscribe');
+
+    const conv = await client.call<ConversationSummary>('conversations.create', {
+      title: 'Draft IPC Chat',
+    });
+    const ctxRev = conv.contextRevision!;
+    assert.ok(ctxRev);
+
+    const got0 = await client.call<{ draft: unknown; revision: string }>('drafts.get', {
+      conversationId: conv.id,
+    });
+    assert.equal(got0.draft, null);
+
+    const evP = client.waitForEvent('draft_updated', (e) => e.conversationId === conv.id);
+    const saved = await client.call<{ revision: string; text: string }>('drafts.save', {
+      conversationId: conv.id,
+      expectedRevision: got0.revision,
+      text: 'private terminal draft',
+      contextRevision: ctxRev,
+    });
+    const ev = await evP;
+    assert.equal(saved.text, 'private terminal draft');
+    assert.equal(JSON.stringify(ev).includes('private terminal draft'), false);
+
+    // Stale save fails with REVISION_CONFLICT + currentRevision.
+    await assert.rejects(
+      () =>
+        client.call('drafts.save', {
+          conversationId: conv.id,
+          expectedRevision: got0.revision,
+          text: 'competing draft',
+          contextRevision: ctxRev,
+        }),
+      (err: unknown) => {
+        const data = (err as { data?: { code?: string; currentRevision?: string } }).data;
+        assert.equal(data?.code, 'REVISION_CONFLICT');
+        assert.equal(data?.currentRevision, saved.revision);
+        return true;
+      },
+    );
+
+    const discarded = await client.call<{ ok: true }>('drafts.discard', {
+      conversationId: conv.id,
+      expectedRevision: saved.revision,
+    });
+    assert.deepEqual(discarded, { ok: true });
+
+    await client.close();
+  });
 });

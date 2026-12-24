@@ -1047,8 +1047,16 @@ it('missing migrated workspace fails closed and private methods stay local', asy
   const webForwardedPrivateCalls = daemon.connections[0]!.calls.length - callsBefore;
   assert.equal(webForwardedPrivateCalls, 0);
 
-  // New bounded paging RPCs are allowlisted for browsers.
-  for (const [idx, method] of ['messages.page', 'plans.page', 'content.read'].entries()) {
+  // New bounded paging & draft RPCs are allowlisted for browsers.
+  for (const [idx, method] of [
+    'messages.page',
+    'plans.page',
+    'content.read',
+    'conversations.update',
+    'drafts.get',
+    'drafts.save',
+    'drafts.discard',
+  ].entries()) {
     ws.sendJson({ jsonrpc: '2.0', id: 200 + idx, method, params: {} });
     const reply = (await ws.nextJson()) as { id: number; error?: { code: number } };
     assert.equal(reply.id, 200 + idx);

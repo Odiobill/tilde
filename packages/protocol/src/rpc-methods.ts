@@ -29,6 +29,11 @@ import type {
 } from './pages.js';
 import type {
   ConversationUpdateParams,
+  Draft,
+  DraftDiscardParams,
+  DraftGetParams,
+  DraftGetResult,
+  DraftSaveParams,
   Revision,
   RpcExposure,
   Stamp,
@@ -132,6 +137,18 @@ export interface TildeRpcMethods {
   'conversations.update': {
     params: ConversationUpdateParams;
     result: ConversationRow;
+  };
+  'drafts.get': {
+    params: DraftGetParams;
+    result: DraftGetResult;
+  };
+  'drafts.save': {
+    params: DraftSaveParams;
+    result: Draft;
+  };
+  'drafts.discard': {
+    params: DraftDiscardParams;
+    result: { ok: true };
   };
   'conversations.create': {
     params: { title?: string; providerId?: string; modelId?: string } | undefined;
@@ -241,6 +258,9 @@ export const RPC_METHOD_EXPOSURE: Readonly<Record<TildeRpcMethod, RpcExposure>> 
   'conversations.list': 'browser',
   'conversations.page': 'browser',
   'conversations.update': 'browser',
+  'drafts.get': 'browser',
+  'drafts.save': 'browser',
+  'drafts.discard': 'browser',
   'conversations.create': 'browser',
   'conversations.get': 'browser',
   'messages.page': 'browser',

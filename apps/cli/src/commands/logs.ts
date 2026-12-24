@@ -326,6 +326,7 @@ export async function runLogs(
         case 'run_started':
         case 'run_completed':
         case 'conversation_updated':
+        case 'draft_updated':
           break;
       }
     };

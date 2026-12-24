@@ -293,6 +293,14 @@ export type DaemonEventPayload =
       type: 'conversation_updated';
       conversation: ConversationSummary;
       timestamp: string;
+    }
+  | {
+      type: 'draft_updated';
+      conversationId: string;
+      revision: Revision;
+      hasDraft: boolean;
+      editedAt: string;
+      timestamp: string;
     };
 
 export type DaemonEvent = DaemonEventPayload & {

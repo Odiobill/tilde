@@ -620,6 +620,7 @@ function reduceEvent(state: WebAppState, event: TildeEvent): WebAppState {
       };
     }
 
+    case 'draft_updated':
     case 'events_resync': {
       return state;
     }

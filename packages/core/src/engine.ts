@@ -60,6 +60,10 @@ import {
   type ConversationUpdateParams,
   type ConversationsPageParams,
   type DaemonEvent,
+  type Draft,
+  type DraftDiscardParams,
+  type DraftGetResult,
+  type DraftSaveParams,
   type ElevationMode,
   type MachineProfile,
   type MessageRow,
@@ -97,6 +101,10 @@ import {
   readSingleEntry,
   type HistoryHelpers,
 } from './history.js';
+import {
+  createDraftStore,
+  type DraftStore,
+} from './drafts.js';
 import {
   ConversationArchivedError,
   ConversationHasOpenWorkError,
@@ -202,6 +210,9 @@ export interface TildeEngine {
     options?: { envelopeBudgetBytes?: number; stamp?: Stamp },
   ): Promise<Window<ConversationRow>>;
   updateConversation(params: ConversationUpdateParams): Promise<ConversationRow>;
+  getDraft(conversationId: string): Promise<DraftGetResult>;
+  saveDraft(params: DraftSaveParams): Promise<Draft>;
+  discardDraft(params: DraftDiscardParams): Promise<{ ok: true }>;
   pageTasks(
     params?: TasksPageParams,
     options?: { envelopeBudgetBytes?: number; stamp?: Stamp },
@@ -608,6 +619,7 @@ export async function createTildeEngine(
   let workspace: WorkspaceStore | undefined;
   let projector: WorkspaceProjector | undefined;
   let preferences: PreferencesStore | undefined;
+  let drafts: DraftStore | undefined;
   let submissions: SubmissionCoordinator | undefined;
   let ownsWorkspace = false;
   let harness: Harness | undefined;
@@ -1737,6 +1749,7 @@ export async function createTildeEngine(
       }
       projector = createWorkspaceProjector(workspace, tokenCodec);
       preferences = createPreferencesStore(workspace);
+      drafts = createDraftStore(workspace);
       submissions = createSubmissionCoordinator(workspace);
 
       try {
@@ -2296,6 +2309,72 @@ export async function createTildeEngine(
         });
         return row;
       });
+    },
+
+    async getDraft(conversationId: string): Promise<DraftGetResult> {
+      const activeHarness = assertStarted();
+      const piId = parseConversationId(conversationId);
+      if (piId === undefined) {
+        throw new ConversationNotFoundError(conversationId);
+      }
+      const conversation = await activeHarness.conversation(piId, BACKGROUND_CONTEXT);
+      if (!conversation) {
+        throw new ConversationNotFoundError(conversationId);
+      }
+      if (!drafts) {
+        throw new Error('DraftStore is not initialized');
+      }
+      return drafts.get(conversationId);
+    },
+
+    async saveDraft(params: DraftSaveParams): Promise<Draft> {
+      const activeHarness = assertStarted();
+      const piId = parseConversationId(params.conversationId);
+      if (piId === undefined) {
+        throw new ConversationNotFoundError(params.conversationId);
+      }
+      const conversation = await activeHarness.conversation(piId, BACKGROUND_CONTEXT);
+      if (!conversation) {
+        throw new ConversationNotFoundError(params.conversationId);
+      }
+      if (!drafts) {
+        throw new Error('DraftStore is not initialized');
+      }
+      const saved = drafts.save(params);
+      emit({
+        type: 'draft_updated',
+        conversationId: saved.conversationId,
+        revision: saved.revision,
+        hasDraft: true,
+        editedAt: saved.editedAt,
+        timestamp: nowIso(),
+      });
+      return saved;
+    },
+
+    async discardDraft(params: DraftDiscardParams): Promise<{ ok: true }> {
+      const activeHarness = assertStarted();
+      const piId = parseConversationId(params.conversationId);
+      if (piId === undefined) {
+        throw new ConversationNotFoundError(params.conversationId);
+      }
+      const conversation = await activeHarness.conversation(piId, BACKGROUND_CONTEXT);
+      if (!conversation) {
+        throw new ConversationNotFoundError(params.conversationId);
+      }
+      if (!drafts) {
+        throw new Error('DraftStore is not initialized');
+      }
+      const res = drafts.discard(params);
+      emit({
+        type: 'draft_updated',
+        conversationId: params.conversationId,
+        revision: res.revision,
+        hasDraft: false,
+        editedAt: res.editedAt,
+        timestamp: nowIso(),
+      });
+      return { ok: true };
     },
 
     async pageTasks(

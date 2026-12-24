@@ -1,4 +1,5 @@
-export const CURRENT_WORKSPACE_SCHEMA = 2;
+export const CURRENT_WORKSPACE_SCHEMA = 3;
+export const MAX_DRAFT_BYTES = 1024 * 1024;
 
 export type Revision = string;
 
@@ -44,4 +45,33 @@ export interface ConversationUpdateParams {
   conversationId: string;
   expectedRevision: Revision;
   patch: ConversationUpdatePatch;
+}
+
+export interface Draft {
+  conversationId: string;
+  text: string;
+  revision: Revision;
+  contextRevision: Revision;
+  editedAt: string;
+}
+
+export interface DraftGetParams {
+  conversationId: string;
+}
+
+export interface DraftGetResult {
+  draft: Draft | null;
+  revision: Revision;
+}
+
+export interface DraftSaveParams {
+  conversationId: string;
+  expectedRevision: Revision;
+  text: string;
+  contextRevision: Revision;
+}
+
+export interface DraftDiscardParams {
+  conversationId: string;
+  expectedRevision: Revision;
 }
