@@ -277,6 +277,9 @@ async function runOAuthAttempt(
   };
 
   const handleConnectionEvent = (event: ConnectionEvent): void => {
+    if (event.type === 'events_resync') {
+      return;
+    }
     if (sessionId === undefined) {
       bufferedEvents.push(event);
       return;

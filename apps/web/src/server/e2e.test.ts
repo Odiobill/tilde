@@ -118,6 +118,20 @@ async function startTestDaemonServer(paths: RuntimePaths): Promise<TestDaemonSer
           case 'conversations.list':
             result = [...conversations.values()];
             break;
+          case 'conversations.page':
+            result = {
+              items: [...conversations.values()],
+              revision: 'gen:e2e',
+              stamp: { epoch: 'e2e-epoch', sequence: 1 },
+            };
+            break;
+          case 'tasks.page':
+            result = {
+              items: [],
+              revision: 'gen:e2e',
+              stamp: { epoch: 'e2e-epoch', sequence: 1 },
+            };
+            break;
           case 'conversations.get': {
             const convId = String(p.conversationId ?? '');
             const summary = conversations.get(convId);
@@ -535,6 +549,46 @@ describe('Web Bridge E2E', () => {
         check();
       });
       assert.equal(receivedUpdated.type, 'plan_updated');
+    } finally {
+      ws.close();
+    }
+  });
+
+  it('forwards conversations.page and tasks.page over WebSocket', async () => {
+    const { bridge } = await setupStack();
+    const ws = new WebSocket(`ws://127.0.0.1:${bridge.port}/ws`, {
+      headers: {
+        Host: `127.0.0.1:${bridge.port}`,
+        Origin: `http://127.0.0.1:${bridge.port}`,
+        'Sec-Fetch-Site': 'same-origin',
+      },
+    } as unknown as string);
+    await new Promise<void>((resolve, reject) => {
+      ws.addEventListener('open', () => resolve());
+      ws.addEventListener('error', () => reject(new Error('WebSocket failed to open')));
+    });
+
+    const call = (id: number, method: string, params: unknown) =>
+      new Promise<{ id: number; result?: unknown; error?: { message: string } }>((resolve) => {
+        const handler = (msg: MessageEvent) => {
+          const data = JSON.parse(String(msg.data)) as { id?: number; result?: unknown; error?: { message: string } };
+          if (data.id === id) {
+            ws.removeEventListener('message', handler);
+            resolve(data as { id: number; result?: unknown; error?: { message: string } });
+          }
+        };
+        ws.addEventListener('message', handler);
+        ws.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
+      });
+
+    try {
+      const convPage = await call(1, 'conversations.page', { filter: 'all' });
+      assert.equal(convPage.error, undefined);
+      assert.ok(Array.isArray((convPage.result as { items?: unknown[] })?.items));
+
+      const taskPage = await call(2, 'tasks.page', { filter: 'all' });
+      assert.equal(taskPage.error, undefined);
+      assert.ok(Array.isArray((taskPage.result as { items?: unknown[] })?.items));
     } finally {
       ws.close();
     }

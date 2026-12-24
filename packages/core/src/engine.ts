@@ -56,6 +56,7 @@ import {
   type ConversationMessage,
   type ConversationStatus,
   type ConversationSummary,
+  type ConversationsPageParams,
   type DaemonEvent,
   type ElevationMode,
   type MachineProfile,
@@ -66,7 +67,10 @@ import {
   type PlanRow,
   type PlansPageParams,
   type RuntimePaths,
+  type Stamp,
+  type TaskRow,
   type TaskSummary,
+  type TasksPageParams,
   type Window,
   type WorkspaceStatusInfo,
 } from '@tilde/protocol';
@@ -91,6 +95,11 @@ import {
   readSingleEntry,
   type HistoryHelpers,
 } from './history.js';
+import {
+  createWorkspaceProjector,
+  type BackfillOptions,
+  type WorkspaceProjector,
+} from './projections.js';
 import {
   createTildeToolsExtension,
   PLAN_DECISION_SIGNAL,
@@ -159,12 +168,22 @@ export interface TildeEngine {
   }>;
   pageMessages(
     params: MessagesPageParams,
-    options?: { envelopeBudgetBytes?: number },
+    options?: { envelopeBudgetBytes?: number; stamp?: Stamp },
   ): Promise<Window<MessageRow>>;
   pagePlans(
     params: PlansPageParams,
-    options?: { envelopeBudgetBytes?: number },
+    options?: { envelopeBudgetBytes?: number; stamp?: Stamp },
   ): Promise<Window<PlanRow>>;
+  pageConversations(
+    params?: ConversationsPageParams,
+    options?: { envelopeBudgetBytes?: number; stamp?: Stamp },
+  ): Promise<Window<ConversationSummary>>;
+  pageTasks(
+    params?: TasksPageParams,
+    options?: { envelopeBudgetBytes?: number; stamp?: Stamp },
+  ): Promise<Window<TaskRow>>;
+  rebuildProjections(options?: BackfillOptions): Promise<{ processed: number }>;
+  resumeProjections(options?: BackfillOptions): Promise<{ processed: number }>;
   readContent(params: ContentReadParams): Promise<ContentReadResult>;
   sendMessage(
     conversationId: string,
@@ -557,6 +576,7 @@ export async function createTildeEngine(
   let cachedProfile: MachineProfile | undefined = options.profile;
   let storage: Storage | undefined = options.storage;
   let workspace: WorkspaceStore | undefined;
+  let projector: WorkspaceProjector | undefined;
   let ownsWorkspace = false;
   let harness: Harness | undefined;
   let sandbox: CodemodeSandbox | undefined;
@@ -765,7 +785,9 @@ export async function createTildeEngine(
   async function emitConversationUpdated(piId: ConversationId): Promise<void> {
     if (!harness || closing || closed) return;
     try {
-      const summary = await buildSummary(harness, piId);
+      const plans = await planStore.list(String(piId));
+      const summary = await buildSummary(harness, piId, plans);
+      projector?.upsertConversation(summary, plans);
       emit({
         type: 'conversation_updated',
         conversation: summary,
@@ -1312,6 +1334,22 @@ export async function createTildeEngine(
             ...(boundedFinalMsg ? { message: boundedFinalMsg } : {}),
             timestamp: nowIso(),
           });
+          const doneMeta = await activeHarness
+            .snapshot(TildeMetaDoc, conversation.id, BACKGROUND_CONTEXT)
+            .catch(() => undefined);
+          const donePlans = await planStore.list(convId).catch(() => []);
+          projector?.upsertTask({
+            taskKey: `${convId}:${submissionId}`,
+            conversationId: convId,
+            submissionId,
+            title: doneMeta?.title ?? 'Conversation',
+            state: 'completed',
+            needsAttention: false,
+            planIds: donePlans.map((p) => p.planId),
+            updatedAt: nowIso(),
+            completedAt: nowIso(),
+            ...(boundedFinalMsg?.content ? { latestEvent: truncatePreview(boundedFinalMsg.content) } : {}),
+          });
           await emitConversationUpdated(conversation.id);
           return;
         }
@@ -1323,6 +1361,22 @@ export async function createTildeEngine(
               conversationId: convId,
               submissionId,
               timestamp: nowIso(),
+            });
+            const cancelMeta = await activeHarness
+              .snapshot(TildeMetaDoc, conversation.id, BACKGROUND_CONTEXT)
+              .catch(() => undefined);
+            const cancelPlans = await planStore.list(convId).catch(() => []);
+            projector?.upsertTask({
+              taskKey: `${convId}:${submissionId}`,
+              conversationId: convId,
+              submissionId,
+              title: cancelMeta?.title ?? 'Conversation',
+              state: 'cancelled',
+              needsAttention: false,
+              planIds: cancelPlans.map((p) => p.planId),
+              updatedAt: nowIso(),
+              completedAt: nowIso(),
+              latestEvent: 'Cancelled',
             });
             await emitConversationUpdated(conversation.id);
             return;
@@ -1342,6 +1396,22 @@ export async function createTildeEngine(
             submissionId,
             error: errorText,
             timestamp: nowIso(),
+          });
+          const failMeta = await activeHarness
+            .snapshot(TildeMetaDoc, conversation.id, BACKGROUND_CONTEXT)
+            .catch(() => undefined);
+          const failPlans = await planStore.list(convId).catch(() => []);
+          projector?.upsertTask({
+            taskKey: `${convId}:${submissionId}`,
+            conversationId: convId,
+            submissionId,
+            title: failMeta?.title ?? 'Conversation',
+            state: 'failed',
+            needsAttention: false,
+            planIds: failPlans.map((p) => p.planId),
+            updatedAt: nowIso(),
+            completedAt: nowIso(),
+            latestEvent: truncatePreview(errorText),
           });
           await emitConversationUpdated(conversation.id);
         }
@@ -1535,6 +1605,37 @@ export async function createTildeEngine(
     tracked.catch(() => undefined);
   }
 
+  async function runProjectionBackfill(
+    activeHarness: Harness,
+    backfillOptions?: BackfillOptions & { reset?: boolean },
+  ): Promise<{ processed: number }> {
+    if (!projector) {
+      return { processed: 0 };
+    }
+    const groupedPlans = await groupPlans();
+    return await projector.backfill(
+      async (cursorRaw, limit) => {
+        const piCursor = cursorRaw ? JSON.parse(cursorRaw) : undefined;
+        const page = await activeHarness.commit(
+          async (tx) => await tx.scanConversations({}, limit, piCursor),
+          BACKGROUND_CONTEXT,
+        );
+        const items = await Promise.all(
+          page.items.map(async (rec) => {
+            const plans = groupedPlans.get(String(rec.id)) ?? [];
+            const summary = await buildSummary(activeHarness, rec.id, plans);
+            return { summary, plans };
+          }),
+        );
+        return {
+          items,
+          ...(page.next !== undefined ? { nextCursor: JSON.stringify(page.next) } : {}),
+        };
+      },
+      backfillOptions,
+    );
+  }
+
   async function resolveDefaultElevationMode(): Promise<ElevationMode> {
     const cfg = await options.config.load();
     if (cfg.elevationMode) {
@@ -1575,6 +1676,7 @@ export async function createTildeEngine(
         });
         ownsWorkspace = true;
       }
+      projector = createWorkspaceProjector(workspace, tokenCodec);
 
       try {
         await resolveProfile(false);
@@ -1813,6 +1915,12 @@ export async function createTildeEngine(
             attachRunningPlanWatch(plan);
           }
         }
+
+        // Synchronize derived workspace projections (read-only over Pi Durable + PlanStore).
+        const cp = workspace?.getCheckpoint('workspace_projections');
+        if (!cp || cp.status !== 'complete') {
+          await runProjectionBackfill(openedHarness, { reset: !cp });
+        }
       } catch (err) {
         await engine.close().catch(() => undefined);
         throw err;
@@ -1929,7 +2037,8 @@ export async function createTildeEngine(
       );
 
       await ensureObserved(conversation.id);
-      const summary = await buildSummary(activeHarness, conversation.id);
+      const summary = await buildSummary(activeHarness, conversation.id, []);
+      projector?.upsertConversation(summary, []);
       emit({
         type: 'conversation_updated',
         conversation: summary,
@@ -1971,7 +2080,7 @@ export async function createTildeEngine(
 
     async pageMessages(
       params: MessagesPageParams,
-      pageOptions?: { envelopeBudgetBytes?: number },
+      pageOptions?: { envelopeBudgetBytes?: number; stamp?: Stamp },
     ): Promise<Window<MessageRow>> {
       const activeHarness = assertStarted();
       const piId = parseConversationId(params.conversationId);
@@ -1987,21 +2096,71 @@ export async function createTildeEngine(
         plans,
         helpers: historyHelpers,
         codec: tokenCodec,
-        stamp: { epoch, sequence: eventSequence },
+        stamp: pageOptions?.stamp ?? { epoch, sequence: eventSequence },
         envelopeBudgetBytes: pageOptions?.envelopeBudgetBytes,
       });
     },
 
     async pagePlans(
       params: PlansPageParams,
-      pageOptions?: { envelopeBudgetBytes?: number },
+      pageOptions?: { envelopeBudgetBytes?: number; stamp?: Stamp },
     ): Promise<Window<PlanRow>> {
       assertStarted();
       const plans = await planStore.list(params.conversationId);
       return pageConversationPlans(plans, params, {
         codec: tokenCodec,
-        stamp: { epoch, sequence: eventSequence },
+        stamp: pageOptions?.stamp ?? { epoch, sequence: eventSequence },
         envelopeBudgetBytes: pageOptions?.envelopeBudgetBytes,
+      });
+    },
+
+    async pageConversations(
+      params: ConversationsPageParams = {},
+      pageOptions?: { envelopeBudgetBytes?: number; stamp?: Stamp },
+    ): Promise<Window<ConversationSummary>> {
+      assertStarted();
+      if (!projector) {
+        throw new Error('Workspace projector is not initialized');
+      }
+      return projector.pageConversations(
+        params,
+        pageOptions?.stamp ?? { epoch, sequence: eventSequence },
+        { envelopeBudgetBytes: pageOptions?.envelopeBudgetBytes },
+      );
+    },
+
+    async pageTasks(
+      params: TasksPageParams = {},
+      pageOptions?: { envelopeBudgetBytes?: number; stamp?: Stamp },
+    ): Promise<Window<TaskRow>> {
+      assertStarted();
+      if (!projector) {
+        throw new Error('Workspace projector is not initialized');
+      }
+      return projector.pageTasks(
+        params,
+        pageOptions?.stamp ?? { epoch, sequence: eventSequence },
+        { envelopeBudgetBytes: pageOptions?.envelopeBudgetBytes },
+      );
+    },
+
+    async rebuildProjections(
+      backfillOptions?: BackfillOptions,
+    ): Promise<{ processed: number }> {
+      const activeHarness = assertStarted();
+      return await runProjectionBackfill(activeHarness, {
+        ...backfillOptions,
+        reset: true,
+      });
+    },
+
+    async resumeProjections(
+      backfillOptions?: BackfillOptions,
+    ): Promise<{ processed: number }> {
+      const activeHarness = assertStarted();
+      return await runProjectionBackfill(activeHarness, {
+        ...backfillOptions,
+        reset: false,
       });
     },
 
@@ -2172,6 +2331,25 @@ export async function createTildeEngine(
         },
         BACKGROUND_CONTEXT,
       );
+
+      const now = nowIso();
+      const sendMeta = await activeHarness
+        .snapshot(TildeMetaDoc, piId, BACKGROUND_CONTEXT)
+        .catch(() => undefined);
+      const sendPlans = await planStore.list(conversationId).catch(() => []);
+      projector?.upsertTask({
+        taskKey: `${conversationId}:${String(submission.id)}`,
+        conversationId,
+        submissionId: String(submission.id),
+        title: sendMeta?.title ?? 'New conversation',
+        state: 'running',
+        needsAttention: false,
+        planIds: sendPlans.map((p) => p.planId),
+        startedAt: now,
+        updatedAt: now,
+        latestEvent: truncatePreview(content),
+      });
+      await emitConversationUpdated(piId);
 
       trackSubmission(activeHarness, conversation, submission);
       return { submissionId: String(submission.id) };

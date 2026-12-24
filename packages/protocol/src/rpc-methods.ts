@@ -17,13 +17,16 @@ import type {
 import type {
   ContentReadParams,
   ContentReadResult,
+  ConversationsPageParams,
   MessageRow,
   MessagesPageParams,
   PlanRow,
   PlansPageParams,
+  TaskRow,
+  TasksPageParams,
   Window,
 } from './pages.js';
-import type { RpcExposure, WorkspaceStatusInfo } from './workspace.js';
+import type { RpcExposure, Stamp, WorkspaceStatusInfo } from './workspace.js';
 
 export interface TildeRpcMethods {
   health: {
@@ -115,6 +118,10 @@ export interface TildeRpcMethods {
     params: undefined;
     result: ConversationSummary[];
   };
+  'conversations.page': {
+    params: ConversationsPageParams | undefined;
+    result: Window<ConversationSummary>;
+  };
   'conversations.create': {
     params: { title?: string; providerId?: string; modelId?: string } | undefined;
     result: ConversationSummary;
@@ -172,9 +179,19 @@ export interface TildeRpcMethods {
     params: undefined;
     result: TaskSummary[];
   };
+  'tasks.page': {
+    params: TasksPageParams | undefined;
+    result: Window<TaskRow>;
+  };
   'events.subscribe': {
-    params: { conversationId?: string } | undefined;
-    result: { ok: true; subscribed: true };
+    params: { conversationId?: string; since?: Stamp } | undefined;
+    result: {
+      ok: true;
+      subscribed: true;
+      stamp?: Stamp;
+      resyncRequired?: boolean;
+      resyncReason?: 'gap' | 'overflow' | 'epoch';
+    };
   };
 }
 
@@ -199,6 +216,7 @@ export const RPC_METHOD_EXPOSURE: Readonly<Record<TildeRpcMethod, RpcExposure>> 
   'memory.get': 'browser',
   'memory.set': 'browser',
   'conversations.list': 'browser',
+  'conversations.page': 'browser',
   'conversations.create': 'browser',
   'conversations.get': 'browser',
   'messages.page': 'browser',
@@ -210,6 +228,7 @@ export const RPC_METHOD_EXPOSURE: Readonly<Record<TildeRpcMethod, RpcExposure>> 
   'plans.notifyElevationStarted': 'browser',
   'plans.list': 'browser',
   'tasks.list': 'browser',
+  'tasks.page': 'browser',
   'events.subscribe': 'browser',
 });
 

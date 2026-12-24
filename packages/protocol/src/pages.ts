@@ -1,5 +1,6 @@
 import type {
   ActivityItem,
+  ConversationSummary,
   ElevationMode,
   PlanDecision,
   PlanOutcomeCertainty,
@@ -121,3 +122,59 @@ export interface PlansPageParams {
   cursor?: string;
   limit?: number;
 }
+
+export type ConversationPageFilter =
+  | 'all'
+  | 'active'
+  | 'attention'
+  | 'pinned'
+  | 'archived'
+  | 'recent';
+
+export interface ConversationsPageParams {
+  filter?: ConversationPageFilter;
+  query?: string;
+  cursor?: string;
+  limit?: number;
+}
+
+export type TaskPageFilter = 'all' | 'active' | 'attention' | 'recent';
+
+export type TaskAttentionState =
+  | 'queued'
+  | 'running'
+  | 'approval_needed'
+  | 'auth_needed'
+  | 'cancelling'
+  | 'interrupted'
+  | 'outcome_unknown'
+  | 'completed'
+  | 'completed_with_warnings'
+  | 'failed'
+  | 'cancelled';
+
+export interface TaskRow {
+  taskKey: string;
+  conversationId: string;
+  submissionId?: string;
+  title: string;
+  state: TaskAttentionState;
+  needsAttention: boolean;
+  activePlanId?: string;
+  planIds: string[];
+  outcomeState?: PlanOutcomeCertainty;
+  writerState?: PlanWriterState;
+  startedAt?: string;
+  updatedAt: string;
+  completedAt?: string;
+  latestEvent?: string;
+}
+
+export interface TasksPageParams {
+  filter?: TaskPageFilter;
+  cursor?: string;
+  limit?: number;
+}
+
+export type ConversationSummaryPage = Window<ConversationSummary>;
+export type TaskRowPage = Window<TaskRow>;

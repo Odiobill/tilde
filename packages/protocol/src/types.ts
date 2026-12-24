@@ -1,3 +1,5 @@
+import type { Stamp } from './workspace.js';
+
 export interface DistroInfo {
   id: string;
   name: string;
@@ -211,7 +213,7 @@ export interface TaskSummary {
   updatedAt: string;
 }
 
-export type DaemonEvent =
+export type DaemonEventPayload =
   | {
       type: 'run_started';
       conversationId: string;
@@ -289,6 +291,11 @@ export type DaemonEvent =
       timestamp: string;
     };
 
+export type DaemonEvent = DaemonEventPayload & {
+  stamp?: Stamp;
+  eventId?: string;
+};
+
 export type ConnectionEvent =
   | {
       type: 'oauth_completed';
@@ -301,6 +308,12 @@ export type ConnectionEvent =
       sessionId: string;
       providerId: string;
       error: string;
+      timestamp: string;
+    }
+  | {
+      type: 'events_resync';
+      reason: 'gap' | 'overflow' | 'epoch';
+      stamp: Stamp;
       timestamp: string;
     };
 

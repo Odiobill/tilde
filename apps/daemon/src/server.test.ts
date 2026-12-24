@@ -2023,4 +2023,98 @@ describe('DaemonServer & tilde-agentd IPC', () => {
 
     await client.close();
   });
+
+  it('sequences visible events without false gaps, supports conversations.page & tasks.page, and signals resync on stale epoch', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({ defaultProvider: 'faux-ev', defaultModel: 'faux-ev-model' });
+    const auth = createAuthManager({ paths, config });
+    const memory = createMemoryStore(paths.memoryPath);
+    const models = buildFauxModels('faux-ev', (ctx) =>
+      fauxAssistantMessage(`echo:${lastUserText(ctx)}`),
+    );
+
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => models,
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    const server = createDaemonServer({ paths, engine, config, auth, memory });
+    serversToStop.push(server);
+    await server.start();
+
+    const c1 = await connectRpcClient(paths.socketPath);
+    const c2 = await connectRpcClient(paths.socketPath);
+
+    // Subscribe BEFORE loading snapshot.
+    const subGlobal = await c1.call<{
+      ok: true;
+      subscribed: true;
+      stamp?: { epoch: string; sequence: number };
+    }>('events.subscribe');
+    assert.ok(subGlobal.stamp?.epoch);
+    assert.equal(typeof subGlobal.stamp?.sequence, 'number');
+
+    const convA = await c1.call<ConversationSummary>('conversations.create', { title: 'Conv A' });
+    const convB = await c1.call<ConversationSummary>('conversations.create', { title: 'Conv B' });
+
+    // Filtered subscription on convA must receive contiguous sequences with zero false gaps from convB events!
+    const subFiltered = await c2.call<{
+      ok: true;
+      subscribed: true;
+      stamp?: { epoch: string; sequence: number };
+    }>('events.subscribe', { conversationId: convA.id });
+    assert.ok(subFiltered.stamp?.epoch);
+
+    const doneB = c1.waitForEvent('run_completed', (e) => e.conversationId === convB.id);
+    const doneA = c2.waitForEvent('run_completed', (e) => e.conversationId === convA.id);
+    await Promise.all([
+      c1.call('conversations.send', { conversationId: convB.id, content: 'msg-b' }),
+      c1.call('conversations.send', { conversationId: convA.id, content: 'msg-a' }),
+    ]);
+    await Promise.all([doneA, doneB]);
+
+    // Verify filtered subscriber saw strictly contiguous sequences (no gaps from convB).
+    const filteredSeqs = c2.events
+      .map((e) => (e as { stamp?: { sequence: number } }).stamp?.sequence)
+      .filter((s): s is number => typeof s === 'number');
+    assert.ok(filteredSeqs.length >= 2);
+    for (let i = 1; i < filteredSeqs.length; i += 1) {
+      assert.equal(filteredSeqs[i], filteredSeqs[i - 1]! + 1, 'Filtered events must not have false sequence gaps');
+    }
+
+    // Resubscribe with stale epoch -> resyncRequired: true, reason: 'epoch'.
+    const staleRes = await c1.call<{
+      ok: true;
+      subscribed: true;
+      resyncRequired?: boolean;
+      resyncReason?: string;
+    }>('events.subscribe', { since: { epoch: 'old-dead-epoch', sequence: 1 } });
+    assert.equal(staleRes.resyncRequired, true);
+    assert.equal(staleRes.resyncReason, 'epoch');
+
+    // conversations.page and tasks.page return consistent watermarks.
+    const convPage = await c1.call<{
+      items: ConversationSummary[];
+      stamp: { epoch: string; sequence: number };
+    }>('conversations.page', { filter: 'all' });
+    assert.equal(convPage.items.length, 2);
+    assert.equal(convPage.stamp.epoch, subGlobal.stamp!.epoch);
+
+    const taskPage = await c1.call<{
+      items: Array<{ conversationId: string; state: string }>;
+      stamp: { epoch: string; sequence: number };
+    }>('tasks.page', { filter: 'recent' });
+    assert.ok(taskPage.items.length >= 2);
+    assert.equal(taskPage.stamp.epoch, subGlobal.stamp!.epoch);
+
+    await c1.close();
+    await c2.close();
+  });
 });

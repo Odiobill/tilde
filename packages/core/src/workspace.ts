@@ -329,6 +329,47 @@ const MIGRATIONS: readonly MigrationDefinition[] = [
           status TEXT NOT NULL,
           updated_at TEXT NOT NULL
         ) STRICT;
+
+        CREATE TABLE conversation_projections (
+          conversation_id TEXT PRIMARY KEY,
+          numeric_id INTEGER NOT NULL,
+          title TEXT NOT NULL,
+          status TEXT NOT NULL,
+          provider_id TEXT,
+          model_id TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          last_message_preview TEXT,
+          pinned_at TEXT,
+          archived_at TEXT,
+          needs_attention INTEGER NOT NULL DEFAULT 0,
+          is_active INTEGER NOT NULL DEFAULT 0,
+          revision TEXT NOT NULL
+        ) STRICT;
+
+        CREATE INDEX idx_conv_proj_order
+          ON conversation_projections (updated_at DESC, numeric_id DESC);
+
+        CREATE TABLE task_projections (
+          task_key TEXT PRIMARY KEY,
+          conversation_id TEXT NOT NULL,
+          submission_id TEXT,
+          title TEXT NOT NULL,
+          state TEXT NOT NULL,
+          needs_attention INTEGER NOT NULL DEFAULT 0,
+          is_active INTEGER NOT NULL DEFAULT 0,
+          active_plan_id TEXT,
+          plan_ids_json TEXT NOT NULL,
+          outcome_state TEXT,
+          writer_state TEXT,
+          started_at TEXT,
+          updated_at TEXT NOT NULL,
+          completed_at TEXT,
+          latest_event TEXT
+        ) STRICT;
+
+        CREATE INDEX idx_task_proj_order
+          ON task_projections (updated_at DESC, task_key DESC);
       `);
     },
   },

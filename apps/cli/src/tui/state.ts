@@ -47,7 +47,11 @@ export function reduceEvent(
   state: ConversationState,
   event: TildeEvent,
 ): ConversationState {
-  if (event.type === 'oauth_completed' || event.type === 'oauth_failed') {
+  if (
+    event.type === 'oauth_completed' ||
+    event.type === 'oauth_failed' ||
+    event.type === 'events_resync'
+  ) {
     return state;
   }
 

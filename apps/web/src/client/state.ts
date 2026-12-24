@@ -549,6 +549,10 @@ function reduceEvent(state: WebAppState, event: TildeEvent): WebAppState {
         },
       };
     }
+
+    case 'events_resync': {
+      return state;
+    }
   }
 }
 

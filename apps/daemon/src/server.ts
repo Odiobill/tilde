@@ -408,6 +408,7 @@ export function createDaemonServer(options: CreateDaemonServerOptions): DaemonSe
           }
         }
         clients.clear();
+        dispatcher.dispose?.();
 
         const server = netServer;
         netServer = undefined;

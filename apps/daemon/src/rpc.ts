@@ -14,6 +14,7 @@ import {
   FrameTooLargeError,
   MAX_PAGE_ENVELOPE_BYTES,
   type ConnectionEvent,
+  type ConversationPageFilter,
   type CustomProviderConfig,
   type DaemonEvent,
   type ElevationMode,
@@ -22,9 +23,13 @@ import {
   type JsonRpcResponse,
   type PlanDecision,
   type PlanStatus,
+  type Stamp,
+  type TaskPageFilter,
   type TildeConfig,
+  type TildeEvent,
   type TildeRpcMethod,
 } from '@tilde/protocol';
+import { createEventBroker, type EventBroker } from './events.js';
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const ALLOWED_ELEVATION_MODES = new Set<ElevationMode>(['pkexec', 'tty_sudo', 'none']);
@@ -37,6 +42,20 @@ const ALLOWED_PLAN_STATUSES = new Set<PlanStatus>([
   'failed',
   'skipped',
   'interrupted',
+]);
+const ALLOWED_CONVERSATION_FILTERS = new Set<ConversationPageFilter>([
+  'all',
+  'active',
+  'attention',
+  'pinned',
+  'archived',
+  'recent',
+]);
+const ALLOWED_TASK_FILTERS = new Set<TaskPageFilter>([
+  'all',
+  'active',
+  'attention',
+  'recent',
 ]);
 const LEGACY_UNBOUNDED_METHODS = new Set<string>([
   'conversations.get',
@@ -91,6 +110,7 @@ export const DAEMON_CAPABILITIES: readonly string[] = Object.freeze([
   'maintenance.fence',
   'execution.evidence',
   'history.pages',
+  'workspace.pages',
 ]);
 
 export interface DaemonRpcDeps {
@@ -101,6 +121,7 @@ export interface DaemonRpcDeps {
   version?: string;
   epoch?: string;
   capabilities?: readonly string[];
+  eventBroker?: EventBroker;
 }
 
 export interface RpcClientConnection {
@@ -115,6 +136,7 @@ export interface RpcConnectionHandler {
 
 export interface RpcDispatcher {
   attachConnection(conn: RpcClientConnection): RpcConnectionHandler;
+  dispose?(): void;
 }
 
 interface ConnectionContext {
@@ -428,9 +450,33 @@ function buildErrorResponse(
   };
 }
 
-function eventMatchesConversation(event: DaemonEvent, conversationId: string): boolean {
+function parseOptionalStamp(
+  obj: Record<string, unknown>,
+  key: string,
+  method: string,
+): Stamp | undefined {
+  const value = obj[key];
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!isPlainObject(value)) {
+    throw new InvalidRpcParamsError(`${method} "${key}" must be an object`);
+  }
+  const epoch = requireNonEmptyString(value, 'epoch', `${method}.${key}`);
+  const sequence = requireNonNegativeInteger(value, 'sequence', `${method}.${key}`);
+  return { epoch, sequence };
+}
+
+function eventMatchesConversation(event: TildeEvent, conversationId: string): boolean {
   if (event.type === 'conversation_updated') {
     return event.conversation.id === conversationId;
+  }
+  if (
+    event.type === 'events_resync' ||
+    event.type === 'oauth_completed' ||
+    event.type === 'oauth_failed'
+  ) {
+    return true;
   }
   return event.conversationId === conversationId;
 }
@@ -443,6 +489,10 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
   const version = deps.version ?? DAEMON_VERSION;
   const epoch = deps.epoch ?? deps.engine.epoch ?? crypto.randomUUID();
   const capabilities = [...(deps.capabilities ?? DAEMON_CAPABILITIES)];
+  const eventBroker = deps.eventBroker ?? createEventBroker({ epoch });
+  const unsubEngine = deps.engine.subscribe((event) => {
+    eventBroker.publish(event);
+  });
   const disposedConnections = new WeakSet<ConnectionContext>();
   const oauthSessionSecrets = new Map<string, string[]>();
 
@@ -603,6 +653,34 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
       optionalParamsObject(params, 'conversations.list');
       return await deps.engine.listConversations();
     },
+    'conversations.page': async (params, _sensitive, _conn, requestId) => {
+      const obj = optionalParamsObject(params, 'conversations.page');
+      const filterRaw = optionalNonEmptyString(obj, 'filter', 'conversations.page');
+      if (
+        filterRaw !== undefined &&
+        !ALLOWED_CONVERSATION_FILTERS.has(filterRaw as ConversationPageFilter)
+      ) {
+        throw new InvalidRpcParamsError(`conversations.page invalid "filter": ${filterRaw}`);
+      }
+      const query = optionalString(obj, 'query', 'conversations.page');
+      const cursor = optionalNonEmptyString(obj, 'cursor', 'conversations.page');
+      const limit = optionalPositiveInteger(obj, 'limit', 'conversations.page');
+      const envelopeOverhead =
+        Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id: requestId, result: {} }), 'utf8') +
+        16;
+      return await deps.engine.pageConversations(
+        {
+          ...(filterRaw !== undefined ? { filter: filterRaw as ConversationPageFilter } : {}),
+          ...(query !== undefined ? { query } : {}),
+          ...(cursor !== undefined ? { cursor } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+        },
+        {
+          envelopeBudgetBytes: MAX_PAGE_ENVELOPE_BYTES - envelopeOverhead,
+          stamp: eventBroker.currentStamp(),
+        },
+      );
+    },
     'conversations.create': async (params) => {
       const obj = optionalParamsObject(params, 'conversations.create');
       const title = optionalString(obj, 'title', 'conversations.create');
@@ -638,7 +716,10 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
           ...(anchor !== undefined ? { anchor } : {}),
           ...(limit !== undefined ? { limit } : {}),
         },
-        { envelopeBudgetBytes: MAX_PAGE_ENVELOPE_BYTES - envelopeOverhead },
+        {
+          envelopeBudgetBytes: MAX_PAGE_ENVELOPE_BYTES - envelopeOverhead,
+          stamp: eventBroker.currentStamp(conversationId),
+        },
       );
     },
     'plans.page': async (params, _sensitive, _conn, requestId) => {
@@ -660,7 +741,10 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
           ...(cursor !== undefined ? { cursor } : {}),
           ...(limit !== undefined ? { limit } : {}),
         },
-        { envelopeBudgetBytes: MAX_PAGE_ENVELOPE_BYTES - envelopeOverhead },
+        {
+          envelopeBudgetBytes: MAX_PAGE_ENVELOPE_BYTES - envelopeOverhead,
+          stamp: eventBroker.currentStamp(conversationId),
+        },
       );
     },
     'content.read': async (params) => {
@@ -734,6 +818,29 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
     'tasks.list': async (params) => {
       optionalParamsObject(params, 'tasks.list');
       return await deps.engine.listActiveTasks();
+    },
+    'tasks.page': async (params, _sensitive, _conn, requestId) => {
+      const obj = optionalParamsObject(params, 'tasks.page');
+      const filterRaw = optionalNonEmptyString(obj, 'filter', 'tasks.page');
+      if (filterRaw !== undefined && !ALLOWED_TASK_FILTERS.has(filterRaw as TaskPageFilter)) {
+        throw new InvalidRpcParamsError(`tasks.page invalid "filter": ${filterRaw}`);
+      }
+      const cursor = optionalNonEmptyString(obj, 'cursor', 'tasks.page');
+      const limit = optionalPositiveInteger(obj, 'limit', 'tasks.page');
+      const envelopeOverhead =
+        Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id: requestId, result: {} }), 'utf8') +
+        16;
+      return await deps.engine.pageTasks(
+        {
+          ...(filterRaw !== undefined ? { filter: filterRaw as TaskPageFilter } : {}),
+          ...(cursor !== undefined ? { cursor } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+        },
+        {
+          envelopeBudgetBytes: MAX_PAGE_ENVELOPE_BYTES - envelopeOverhead,
+          stamp: eventBroker.currentStamp(),
+        },
+      );
     },
   };
 
@@ -837,27 +944,54 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
                 'conversationId',
                 'events.subscribe',
               );
+              const since = parseOptionalStamp(obj, 'since', 'events.subscribe');
 
               unsubscribeEvents?.();
-              unsubscribeEvents = deps.engine.subscribe((event) => {
-                if (disposed) {
-                  return;
-                }
-                if (filterConvId !== undefined && !eventMatchesConversation(event, filterConvId)) {
-                  return;
-                }
-                sendSafely({
-                  jsonrpc: '2.0',
-                  method: 'event',
-                  params: event,
-                });
+              const bufferedDuringSubscribe: TildeEvent[] = [];
+              let responseSent = false;
+
+              const sub = eventBroker.subscribe({
+                ...(filterConvId !== undefined ? { conversationId: filterConvId } : {}),
+                ...(since !== undefined ? { since } : {}),
+                onEvent: (event) => {
+                  if (disposed) {
+                    return;
+                  }
+                  if (filterConvId !== undefined && !eventMatchesConversation(event, filterConvId)) {
+                    return;
+                  }
+                  if (!responseSent) {
+                    bufferedDuringSubscribe.push(event);
+                    return;
+                  }
+                  sendSafely({
+                    jsonrpc: '2.0',
+                    method: 'event',
+                    params: event,
+                  });
+                },
               });
+              unsubscribeEvents = sub.unsubscribe;
 
               sendSafely({
                 jsonrpc: '2.0',
                 id: req.id,
-                result: { ok: true, subscribed: true },
+                result: {
+                  ok: true,
+                  subscribed: true,
+                  stamp: sub.stamp,
+                  ...(sub.resyncRequired ? { resyncRequired: true } : {}),
+                  ...(sub.resyncReason ? { resyncReason: sub.resyncReason } : {}),
+                },
               });
+              responseSent = true;
+              for (const queuedEvent of bufferedDuringSubscribe) {
+                sendSafely({
+                  jsonrpc: '2.0',
+                  method: 'event',
+                  params: queuedEvent,
+                });
+              }
             } catch (err) {
               sendSafely(buildErrorResponse(req.id, err));
             }
@@ -922,6 +1056,9 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
           }
         },
       };
+    },
+    dispose(): void {
+      unsubEngine();
     },
   };
 }

@@ -27,7 +27,11 @@ function isDaemonEventForConversation(
   event: TildeEvent,
   conversationId: string,
 ): event is DaemonEvent {
-  if (event.type === 'oauth_completed' || event.type === 'oauth_failed') {
+  if (
+    event.type === 'oauth_completed' ||
+    event.type === 'oauth_failed' ||
+    event.type === 'events_resync'
+  ) {
     return false;
   }
   if (event.type === 'conversation_updated') {

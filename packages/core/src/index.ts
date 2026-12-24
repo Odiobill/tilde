@@ -49,3 +49,14 @@ export {
   readUtf8Chunk,
   truncateUtf8Preview,
 } from './content.js';
+export {
+  INLINE_PREVIEW_BYTES,
+  INLINE_TEXT_MAX_BYTES,
+} from './history.js';
+export {
+  createWorkspaceProjector,
+  deriveTaskFromPlans,
+  type BackfillBatchItem,
+  type BackfillOptions,
+  type WorkspaceProjector,
+} from './projections.js';
