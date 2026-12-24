@@ -1919,4 +1919,66 @@ describe('TildeEngine', () => {
     const doneEvt = await pDone;
     assert.match(doneEvt.message?.content ?? '', /"status":"skipped"/);
   });
+
+  it('reopens multiple conversations with preserved provider/model bindings across SQLite restart', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({
+      defaultProvider: 'faux-reopen',
+      defaultModel: 'faux-reopen-model',
+    });
+    const auth = createAuthManager({ paths, config });
+    const memory = createMemoryStore(paths.memoryPath);
+
+    const models = buildFauxModels('faux-reopen', (ctx) => {
+      return fauxAssistantMessage(`echo: ${lastUserText(ctx)}`);
+    });
+
+    const engine1 = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => models,
+    });
+    enginesToClose.push(engine1);
+    await engine1.start();
+
+    const events1: DaemonEvent[] = [];
+    engine1.subscribe((e) => events1.push(e));
+    const oldest = await engine1.createConversation({ title: 'Oldest Chat' });
+    const newest = await engine1.createConversation({ title: 'Newest Chat' });
+
+    const doneOld = waitForEvent(events1, engine1, (e) => e.conversationId === oldest.id, 'run_completed');
+    const doneNew = waitForEvent(events1, engine1, (e) => e.conversationId === newest.id, 'run_completed');
+    await Promise.all([
+      engine1.sendMessage(oldest.id, 'first message'),
+      engine1.sendMessage(newest.id, 'second message'),
+    ]);
+    await Promise.all([doneOld, doneNew]);
+    await engine1.close();
+
+    const engine2 = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => models,
+    });
+    enginesToClose.push(engine2);
+    await engine2.start();
+
+    const list = await engine2.listConversations();
+    assert.equal(list.length, 2);
+    const reopenedOld = await engine2.getConversation(oldest.id);
+    const reopenedNew = await engine2.getConversation(newest.id);
+    assert.equal(reopenedOld.summary.providerId, 'faux-reopen');
+    assert.equal(reopenedOld.summary.modelId, 'faux-reopen-model');
+    assert.equal(reopenedOld.messages.length, 2);
+    assert.equal(reopenedNew.messages.length, 2);
+    assert.match(reopenedOld.messages[1]!.content, /echo: first message/);
+    assert.match(reopenedNew.messages[1]!.content, /echo: second message/);
+  });
 });

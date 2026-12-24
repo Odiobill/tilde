@@ -1,0 +1,62 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, it } from 'node:test';
+import { captureFixtureBaseline, seedRelease } from './upgrade-fixture.mjs';
+
+const tempDirs = [];
+
+async function makeTempRoot(prefix = 'tilde-upgrade-fixture-') {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe('upgrade fixture seeding', () => {
+  it('seeds a disposable v0.2.0 synthetic fixture with two chats, notes, and completed + interrupted plans', async () => {
+    const root = await makeTempRoot('tilde-v020-');
+    await seedRelease('v0.2.0', root);
+    const baseline = await captureFixtureBaseline(root);
+
+    assert.equal(baseline.version, 'v0.2.0');
+    assert.equal(baseline.conversationCount, 2);
+    assert.equal(baseline.completedPlanIds.length, 1);
+    assert.equal(baseline.interruptedPlanIds.length, 1);
+    assert.equal(baseline.webAccess.present, false);
+    assert.ok(baseline.memoryHash.length === 64);
+    assert.ok(baseline.configHash.length === 64);
+    assert.ok(Object.keys(baseline.fileHashes).length >= 5);
+  });
+
+  it('seeds a disposable v0.2.1 synthetic fixture including web owner, active and revoked sessions', async () => {
+    const root = await makeTempRoot('tilde-v021-');
+    await seedRelease('v0.2.1', root);
+    const baseline = await captureFixtureBaseline(root);
+
+    assert.equal(baseline.version, 'v0.2.1');
+    assert.equal(baseline.conversationCount, 2);
+    assert.equal(baseline.completedPlanIds.length, 1);
+    assert.equal(baseline.interruptedPlanIds.length, 1);
+    assert.equal(baseline.webAccess.present, true);
+    assert.equal(baseline.webAccess.claimed, true);
+    assert.equal(baseline.webAccess.policy.mode, 'proxy');
+    assert.equal(baseline.webAccess.policy.origin, 'https://tilde.example.test');
+    assert.equal(baseline.webAccess.activeSessionCount, 1);
+    assert.equal(baseline.webAccess.revokedSessionCount, 1);
+  });
+
+  it('rejects unsupported release tags without touching the network', async () => {
+    const root = await makeTempRoot('tilde-bad-tag-');
+    await assert.rejects(() => seedRelease('v0.1.0', root), /Unsupported release tag/);
+  });
+});
