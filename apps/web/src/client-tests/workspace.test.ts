@@ -595,6 +595,8 @@ describe('renderConversationView', () => {
 
 it('checks session before connecting and removes private content on expired wake', async () => {
   const doc = createFakeDocument();
+  const head = doc.createElement('head');
+  Object.assign(doc, { head });
   const root = doc.createElement('div');
   root.setAttribute('id', 'app');
   doc.body.appendChild(root);
@@ -764,6 +766,8 @@ it('offers installation only on stable secure origins outside standalone mode', 
 it('sends a preserved draft to the explicitly selected local model after wake', async t => {
   const { mountTildeWebApp } = await import('../client/main.js');
   const doc = createFakeDocument();
+  const head = doc.createElement('head');
+  Object.assign(doc, { head });
   const root = doc.createElement('div');
   root.id = 'app';
   doc.body.appendChild(root);
@@ -811,6 +815,8 @@ it('switch during wake discards stale response and preserves anchor', async t =>
   const { mountTildeWebApp } = await import('../client/main.js');
   const { createPagedThreadController } = await import('../client/pages.js');
   const doc = createFakeDocument();
+  const head = doc.createElement('head');
+  Object.assign(doc, { head });
   const root = doc.createElement('div');
   root.id = 'app';
   doc.body.appendChild(root);
@@ -1056,4 +1062,175 @@ it('web per-chat draft controller debounces 499 vs 500ms, handles reordered save
   controller.setText('c1', 'later edit');
   controller.completeSend('c1', intent.requestId);
   assert.equal(controller.getText('c1'), 'later edit');
+});
+
+it('another sign-in never inherits revoked offline text', async t => {
+  const { mountTildeWebApp } = await import('../client/main.js');
+  const { renderDraftConflictBanner } = await import('../client/views/draft-conflict.js');
+  assert.equal(typeof renderDraftConflictBanner, 'function');
+
+  const doc = createFakeDocument();
+  const head = doc.createElement('head');
+  Object.assign(doc, { head });
+  const root = doc.createElement('div');
+  root.id = 'app';
+  doc.body.appendChild(root);
+
+  const storage = new Map<string, string>();
+  const win = {
+    localStorage: {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        storage.set(k, v);
+      },
+      removeItem: (k: string) => {
+        storage.delete(k);
+      },
+    },
+    location: { protocol: 'https:', host: 'tilde.example' },
+    isSecureContext: true,
+    addEventListener() {},
+    removeEventListener() {},
+  } as unknown as Window;
+
+  let sessionPhase: 'ready' | 'login' = 'ready';
+  let resolveWakeCheck: ((v: { mode: 'proxy'; phase: 'ready' | 'login'; stableUrl: true }) => void) | undefined;
+  let holdNextSessionCheck = false;
+  let statusCb: ((s: string) => void) | undefined;
+  let automaticSends = 0;
+  let savedDraftsAfterRevoke = 0;
+
+  const transport = {
+    async session() {
+      if (holdNextSessionCheck) {
+        holdNextSessionCheck = false;
+        return await new Promise((resolve) => {
+          resolveWakeCheck = resolve;
+        });
+      }
+      return { mode: 'proxy' as const, phase: sessionPhase, stableUrl: true };
+    },
+    async sessionAction() {
+      sessionPhase = 'ready';
+    },
+    async devices() {
+      return { currentId: 'd1', devices: [] };
+    },
+    onEvent: () => () => {},
+    onStatus(cb: (s: string) => void) {
+      statusCb = cb;
+      return () => {};
+    },
+    async connect() {
+      statusCb?.('connected');
+    },
+    close() {},
+    setVisible() {},
+    async call(method: string) {
+      if (method === 'health') {
+        return {
+          ok: true,
+          pid: 1,
+          version: '0.3.0',
+          epoch: 'ep-rev',
+          capabilities: ['history.pages', 'workspace.pages', 'workspace.drafts', 'submissions.idempotent'],
+        };
+      }
+      if (method === 'config.get') return { defaultProvider: 'p1', defaultModel: 'm1' };
+      if (method === 'auth.listProviders') {
+        return [{ providerId: 'p1', name: 'P1', kind: 'builtin', configured: true, models: ['m1'] }];
+      }
+      if (method === 'memory.get') return { content: '' };
+      if (method === 'events.subscribe') return { ok: true, subscribed: true, stamp: { epoch: 'ep-rev', sequence: 1 } };
+      if (method === 'conversations.page') {
+        return {
+          items: [{ id: '1', title: 'Private', status: 'idle', revision: 'pref:1:0', contextRevision: 'ctx:1', createdAt: '2026-12-20T01:00:00Z', updatedAt: '2026-12-20T01:00:00Z' }],
+          revision: 'gen:1',
+          stamp: { epoch: 'ep-rev', sequence: 1 },
+        };
+      }
+      if (method === 'tasks.page') return { items: [], revision: 'gen:1', stamp: { epoch: 'ep-rev', sequence: 1 } };
+      if (method === 'messages.page') return { items: [], revision: 'e0', stamp: { epoch: 'ep-rev', sequence: 1 } };
+      if (method === 'plans.page') return { items: [], revision: 'p0', stamp: { epoch: 'ep-rev', sequence: 1 } };
+      if (method === 'drafts.get') return { draft: null, revision: 'draft:1:0' };
+      if (method === 'drafts.save') {
+        if (sessionPhase === 'login') savedDraftsAfterRevoke += 1;
+        return { conversationId: '1', text: '', revision: 'draft:1:1', contextRevision: 'ctx:1', editedAt: '2026-12-20T01:01:00Z' };
+      }
+      if (method === 'conversations.send') {
+        automaticSends += 1;
+        return { submissionId: 's1' };
+      }
+      return [];
+    },
+  };
+
+  const app = mountTildeWebApp({
+    doc: doc.asDocument(),
+    win,
+    transport: transport as unknown as import('../client/transport.js').TildeTransport,
+  });
+  t.after(() => app.destroy());
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  // Go offline / disconnect and type sensitive offline draft text.
+  statusCb?.('disconnected');
+  const textarea = root.querySelector('.composer-input')!;
+  textarea.value = 'top-secret revoked offline draft';
+  textarea.dispatchEvent(new FakeEvent('input'));
+
+  // Wake up with a revoked session (session() hangs while rechecking, then returns phase: 'login').
+  holdNextSessionCheck = true;
+  Object.assign(doc, { hidden: true });
+  doc.dispatchEvent(new FakeEvent('visibilitychange'));
+  Object.assign(doc, { hidden: false });
+  doc.dispatchEvent(new FakeEvent('visibilitychange'));
+  await new Promise((r) => setImmediate(r));
+
+  const sessionView = root.querySelector('.session-view') as unknown as HTMLElement;
+  const visibleWhileChecking = !sessionView.hidden;
+
+  // Resolve wake check as revoked -> login screen appears.
+  sessionPhase = 'login';
+  resolveWakeCheck?.({ mode: 'proxy', phase: 'login', stableUrl: true });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  // Another sign-in opens a fresh workspace -> must NOT inherit revoked offline text!
+  const passwordInput = root.querySelector('input[type="password"]');
+  assert.ok(passwordInput, 'Expected login screen after revocation');
+  passwordInput.value = 'new-owner-password';
+  root.querySelector('form')!.dispatchEvent(new FakeEvent('submit', { cancelable: true }));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  const reopenedTextarea = root.querySelector('.composer-input');
+  const reopenedText = reopenedTextarea?.value ?? '';
+  const storageContainsPrompt = [...storage.values()].some((v) =>
+    v.includes('top-secret revoked offline draft'),
+  );
+
+  assert.equal(visibleWhileChecking, false);
+  assert.equal(reopenedText, '');
+  assert.equal(storageContainsPrompt, false);
+  assert.equal(automaticSends, 0);
+  assert.equal(savedDraftsAfterRevoke, 0);
+
+  // Also test resolveDraft('copy', saved) leaves both versions available for manual editing without sending.
+  assert.equal(typeof app.resolveDraft, 'function');
+  const currentComposer = root.querySelector('.composer-input')!;
+  currentComposer.value = 'my local edit';
+  currentComposer.dispatchEvent(new FakeEvent('input'));
+  app.resolveDraft('copy', {
+    conversationId: '1',
+    text: 'saved from ssh',
+    revision: 'draft:1:2',
+    contextRevision: 'ctx:1',
+    editedAt: '2026-12-20T01:02:00Z',
+  });
+  assert.match(root.querySelector('.composer-input')!.value, /my local edit/);
+  assert.match(root.querySelector('.composer-input')!.value, /saved from ssh/);
+  assert.equal(automaticSends, 0);
 });

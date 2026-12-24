@@ -110,6 +110,7 @@ export function createWebDraftController(deps: WebDraftControllerDeps): WebDraft
   const clearTimer = deps.clearTimer ?? ((id) => clearTimeout(id));
   const entries = new Map<string, ChatDraftEntry>();
   let provisionalCounter = 0;
+  let sessionEpoch = 0;
 
   const isProvisional = (chatKey: string): boolean => chatKey.startsWith('provisional:');
 
@@ -167,6 +168,7 @@ export function createWebDraftController(deps: WebDraftControllerDeps): WebDraft
     }
 
     const seq = ++entry.saveSeq;
+    const epoch = sessionEpoch;
     const textToSave = entry.text;
     const expectedRevision = entry.serverRevision ?? `draft:${chatKey}:0`;
     const contextRevision = entry.contextRevision ?? `ctx:${chatKey}:0`;
@@ -176,7 +178,7 @@ export function createWebDraftController(deps: WebDraftControllerDeps): WebDraft
       if (textToSave.length === 0 && entry.serverRevision && !entry.serverRevision.includes(':tombstone:') && entry.serverRevision !== `draft:${chatKey}:0`) {
         await deps.discardDraft({ conversationId: chatKey, expectedRevision });
         const latest = await deps.getDraft(chatKey).catch(() => undefined);
-        if (!entries.has(chatKey)) return;
+        if (epoch !== sessionEpoch || !entries.has(chatKey)) return;
         entry.saving = false;
         if (latest) {
           entry.serverRevision = latest.revision;
@@ -197,7 +199,7 @@ export function createWebDraftController(deps: WebDraftControllerDeps): WebDraft
         text: textToSave,
         contextRevision,
       });
-      if (!entries.has(chatKey)) {
+      if (epoch !== sessionEpoch || !entries.has(chatKey)) {
         return;
       }
       entry.saving = false;
@@ -214,13 +216,13 @@ export function createWebDraftController(deps: WebDraftControllerDeps): WebDraft
       }
       notify();
     } catch (err) {
-      if (!entries.has(chatKey)) {
+      if (epoch !== sessionEpoch || !entries.has(chatKey)) {
         return;
       }
       entry.saving = false;
       if (isRevisionConflictError(err)) {
         const latest = await deps.getDraft(chatKey).catch(() => undefined);
-        if (!entries.has(chatKey)) return;
+        if (epoch !== sessionEpoch || !entries.has(chatKey)) return;
         if (latest?.draft) {
           entry.serverRevision = latest.revision;
           entry.conflict = {
@@ -304,6 +306,7 @@ export function createWebDraftController(deps: WebDraftControllerDeps): WebDraft
     },
 
     async loadConversation(conversationId: string, contextRevision?: Revision): Promise<void> {
+      const epoch = sessionEpoch;
       const entry = getOrCreate(conversationId);
       if (contextRevision) {
         entry.contextRevision = contextRevision;
@@ -313,7 +316,7 @@ export function createWebDraftController(deps: WebDraftControllerDeps): WebDraft
       }
       try {
         const res = await deps.getDraft(conversationId);
-        if (!entries.has(conversationId)) return;
+        if (epoch !== sessionEpoch || !entries.has(conversationId)) return;
         const hadLocalEdit = entry.dirty && entry.text.length > 0;
         if (hadLocalEdit && res.draft && res.draft.text !== entry.text && res.revision !== entry.serverRevision) {
           entry.serverRevision = res.revision;
@@ -443,6 +446,7 @@ export function createWebDraftController(deps: WebDraftControllerDeps): WebDraft
       state: 'accepted' | 'unknown' | 'absent' | 'none';
       submissionId?: string;
     }> {
+      const epoch = sessionEpoch;
       const entry = entries.get(conversationId);
       const pending = entry?.pendingSend;
       if (!entry || !pending) {
@@ -450,7 +454,7 @@ export function createWebDraftController(deps: WebDraftControllerDeps): WebDraft
       }
       try {
         const res = await deps.lookupSubmission(conversationId, pending.requestId);
-        if (!entries.has(conversationId)) {
+        if (epoch !== sessionEpoch || !entries.has(conversationId)) {
           return { state: 'none' };
         }
         if (res.state === 'accepted') {
@@ -524,6 +528,7 @@ export function createWebDraftController(deps: WebDraftControllerDeps): WebDraft
     },
 
     clearAll(): void {
+      sessionEpoch += 1;
       for (const entry of entries.values()) {
         cancelEntryTimer(entry);
       }

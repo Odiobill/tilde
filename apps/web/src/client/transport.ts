@@ -176,7 +176,7 @@ export function createWebSocketTransport(deps?: WebSocketTransportDeps): TildeTr
   };
 
   const handleMessage = (rawData: unknown): void => {
-    if (typeof rawData !== 'string') {
+    if (closed || typeof rawData !== 'string') {
       return;
     }
     let parsed: unknown;

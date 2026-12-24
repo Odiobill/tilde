@@ -100,6 +100,7 @@ export function createTuiDraftController(deps: TuiDraftControllerDeps): TuiDraft
   const clearTimer = deps.clearTimer ?? ((id) => clearTimeout(id));
   const entries = new Map<string, Entry>();
   let provCounter = 0;
+  let sessionEpoch = 0;
 
   const isProvisional = (key: string): boolean => key.startsWith('provisional:');
   const persistenceAllowed = (): boolean =>
@@ -135,6 +136,7 @@ export function createTuiDraftController(deps: TuiDraftControllerDeps): TuiDraft
     if (entry.saving) return;
 
     const seq = ++entry.saveSeq;
+    const epoch = sessionEpoch;
     const textToSave = entry.text;
     const expectedRevision = entry.serverRevision ?? `draft:${chatKey}:0`;
     const contextRevision = entry.contextRevision ?? `ctx:${chatKey}:0`;
@@ -147,7 +149,7 @@ export function createTuiDraftController(deps: TuiDraftControllerDeps): TuiDraft
         text: textToSave,
         contextRevision,
       });
-      if (!entries.has(chatKey)) return;
+      if (epoch !== sessionEpoch || !entries.has(chatKey)) return;
       entry.saving = false;
       entry.serverRevision = saved.revision;
       entry.contextRevision = saved.contextRevision;
@@ -160,11 +162,11 @@ export function createTuiDraftController(deps: TuiDraftControllerDeps): TuiDraft
       }
       deps.onChange?.();
     } catch (err) {
-      if (!entries.has(chatKey)) return;
+      if (epoch !== sessionEpoch || !entries.has(chatKey)) return;
       entry.saving = false;
       if (isRevisionConflict(err)) {
         const latest = await deps.getDraft(chatKey).catch(() => undefined);
-        if (!entries.has(chatKey)) return;
+        if (epoch !== sessionEpoch || !entries.has(chatKey)) return;
         if (latest?.draft) {
           entry.serverRevision = latest.revision;
           entry.conflict = {
@@ -232,6 +234,7 @@ export function createTuiDraftController(deps: TuiDraftControllerDeps): TuiDraft
     },
 
     async loadConversation(conversationId: string, contextRevision?: Revision): Promise<void> {
+      const epoch = sessionEpoch;
       const entry = getOrCreate(conversationId);
       if (contextRevision) {
         entry.contextRevision = contextRevision;
@@ -239,7 +242,7 @@ export function createTuiDraftController(deps: TuiDraftControllerDeps): TuiDraft
       if (!deps.supportsDrafts() || !deps.isConnected()) return;
       try {
         const res = await deps.getDraft(conversationId);
-        if (!entries.has(conversationId)) return;
+        if (epoch !== sessionEpoch || !entries.has(conversationId)) return;
         const hadLocal = entry.dirty && entry.text.length > 0;
         if (hadLocal && res.draft && res.draft.text !== entry.text && res.revision !== entry.serverRevision) {
           entry.serverRevision = res.revision;
@@ -434,6 +437,7 @@ export function createTuiDraftController(deps: TuiDraftControllerDeps): TuiDraft
     },
 
     clearAll(): void {
+      sessionEpoch += 1;
       for (const entry of entries.values()) {
         cancelTimer(entry);
       }

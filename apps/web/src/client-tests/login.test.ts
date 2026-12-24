@@ -91,3 +91,35 @@ it('distinguishes replacing an initial claim code from resuming password recover
     assert.match(help, /recovery.*tilde web reset-password/i);
   }
 });
+
+it('renders draft conflict choices (Keep mine, Use saved, Copy both) without auto-merging or submitting', async () => {
+  const { renderDraftConflictBanner } = await import('../client/views/draft-conflict.js');
+  const doc = createFakeDocument();
+  const chosen: string[] = [];
+  const banner = renderDraftConflictBanner(
+    doc.asDocument(),
+    {
+      conversationId: '1',
+      localText: 'edited in browser',
+      saved: {
+        conversationId: '1',
+        text: 'edited in ssh',
+        revision: 'draft:1:3',
+        contextRevision: 'ctx:1',
+        editedAt: '2026-12-20T01:05:00Z',
+      },
+    },
+    {
+      onResolve: (choice) => chosen.push(choice),
+    },
+  ) as unknown as FakeElement;
+
+  assert.match(banner.textContent, /edited in browser/);
+  assert.match(banner.textContent, /edited in ssh/);
+  for (const choice of ['mine', 'saved', 'copy']) {
+    const btn = banner.querySelector(`[data-choice="${choice}"]`);
+    assert.ok(btn, `Expected button for choice ${choice}`);
+    btn.dispatchEvent(new FakeEvent('click'));
+  }
+  assert.deepEqual(chosen, ['mine', 'saved', 'copy']);
+});

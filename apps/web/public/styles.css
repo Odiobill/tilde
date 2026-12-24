@@ -1838,3 +1838,64 @@ dialog.panel::backdrop { background-color: rgba(0, 0, 0, 0.48); }
   font-size: 0.82rem;
   color: var(--color-muted);
 }
+
+/* Draft conflict & cross-device disclosure banners */
+.draft-conflict-banner,
+.draft-disclosure-banner {
+  margin: 0 0 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--color-accent-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.draft-conflict-title {
+  margin: 0;
+  font-size: 0.92rem;
+  color: var(--color-ink);
+}
+
+.draft-conflict-hint,
+.draft-disclosure-text {
+  margin: 0;
+  font-size: 0.84rem;
+  color: var(--color-muted);
+}
+
+.draft-conflict-versions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 8px;
+}
+
+.draft-conflict-pane {
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  padding: 8px;
+  background: var(--color-canvas);
+}
+
+.draft-conflict-label {
+  display: block;
+  font-size: 0.76rem;
+  color: var(--color-muted);
+  margin-bottom: 4px;
+}
+
+.draft-conflict-text {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  color: var(--color-ink);
+}
+
+.draft-conflict-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}

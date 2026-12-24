@@ -55,6 +55,7 @@ async function startTestDaemonServer(paths: RuntimePaths): Promise<TestDaemonSer
     collectedAt: '2026-12-19T07:00:00.000Z',
   };
   const conversations = new Map<string, ConversationSummary>();
+  const drafts = new Map<string, { text: string; revision: string; seq: number; contextRevision: string; editedAt: string }>();
   const plans = new Map<string, PlanCheckPayload>();
 
   const sendEventToSubscribers = (event: TildeEvent): void => {
@@ -145,6 +146,62 @@ async function startTestDaemonServer(paths: RuntimePaths): Promise<TestDaemonSer
           case 'tasks.list':
             result = [];
             break;
+          case 'drafts.get': {
+            const convId = String(p.conversationId ?? '');
+            const existing = drafts.get(convId);
+            result = existing
+              ? {
+                  draft: {
+                    conversationId: convId,
+                    text: existing.text,
+                    revision: existing.revision,
+                    contextRevision: existing.contextRevision,
+                    editedAt: existing.editedAt,
+                  },
+                  revision: existing.revision,
+                }
+              : { draft: null, revision: `draft:${convId}:0` };
+            break;
+          }
+          case 'drafts.save': {
+            const convId = String(p.conversationId ?? '');
+            const expectedRevision = String(p.expectedRevision ?? '');
+            const existing = drafts.get(convId);
+            const currentRev = existing?.revision ?? `draft:${convId}:0`;
+            if (currentRev !== expectedRevision) {
+              socket.write(
+                encodeFrame({
+                  jsonrpc: '2.0',
+                  id: req.id,
+                  error: {
+                    code: -32000,
+                    message: 'REVISION_CONFLICT',
+                    data: { code: 'REVISION_CONFLICT', currentRevision: currentRev },
+                  },
+                }),
+              );
+              return;
+            }
+            const nextSeq = (existing?.seq ?? 0) + 1;
+            const nextRev = `draft:${convId}:${nextSeq}`;
+            const now = new Date().toISOString();
+            const saved = {
+              text: String(p.text ?? ''),
+              revision: nextRev,
+              seq: nextSeq,
+              contextRevision: String(p.contextRevision ?? 'ctx:1'),
+              editedAt: now,
+            };
+            drafts.set(convId, saved);
+            result = {
+              conversationId: convId,
+              text: saved.text,
+              revision: saved.revision,
+              contextRevision: saved.contextRevision,
+              editedAt: saved.editedAt,
+            };
+            break;
+          }
           case 'events.subscribe':
             subscribers.add(socket);
             result = { ok: true, subscribed: true };
@@ -589,6 +646,58 @@ describe('Web Bridge E2E', () => {
       const taskPage = await call(2, 'tasks.page', { filter: 'all' });
       assert.equal(taskPage.error, undefined);
       assert.ok(Array.isArray((taskPage.result as { items?: unknown[] })?.items));
+
+      // Two concurrent WebSocket clients editing drafts on the same conversation detect REVISION_CONFLICT.
+      const ws2 = new WebSocket(`ws://127.0.0.1:${bridge.port}/ws`, {
+        headers: {
+          Host: `127.0.0.1:${bridge.port}`,
+          Origin: bridge.url,
+          'Sec-Fetch-Site': 'same-origin',
+        },
+      } as unknown as string);
+      await new Promise<void>((resolve, reject) => {
+        ws2.addEventListener('open', () => resolve());
+        ws2.addEventListener('error', () => reject(new Error('ws2 failed to open')));
+      });
+      try {
+        const ws2Call = (method: string, params: unknown): Promise<{ result?: unknown; error?: { code: number; data?: Record<string, unknown> } }> =>
+          new Promise((resolve) => {
+            const id = Math.floor(Math.random() * 100000) + 1000;
+            const onMsg = (ev: MessageEvent) => {
+              const parsed = JSON.parse(String(ev.data)) as { id?: number; result?: unknown; error?: { code: number; data?: Record<string, unknown> } };
+              if (parsed.id === id) {
+                ws2.removeEventListener('message', onMsg);
+                resolve(parsed);
+              }
+            };
+            ws2.addEventListener('message', onMsg);
+            ws2.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
+          });
+
+        const createdRes = await call(3, 'conversations.create', { title: 'Draft E2E' });
+        const created = createdRes.result as { id: string; contextRevision?: string };
+        const g1 = (await call(4, 'drafts.get', { conversationId: created.id })).result as { revision: string };
+        const s1 = (
+          await call(5, 'drafts.save', {
+            conversationId: created.id,
+            expectedRevision: g1.revision,
+            text: 'from client 1',
+            contextRevision: created.contextRevision ?? 'ctx:1',
+          })
+        ).result as { revision: string; text: string };
+        assert.equal(s1.text, 'from client 1');
+
+        const s2 = await ws2Call('drafts.save', {
+          conversationId: created.id,
+          expectedRevision: g1.revision,
+          text: 'from client 2',
+          contextRevision: created.contextRevision ?? 'ctx:1',
+        });
+        assert.equal(s2.error?.data?.code, 'REVISION_CONFLICT');
+        assert.equal(s2.error?.data?.currentRevision, s1.revision);
+      } finally {
+        ws2.close();
+      }
     } finally {
       ws.close();
     }

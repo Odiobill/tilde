@@ -3,6 +3,7 @@ import type {
   ConversationPageFilter,
   ConversationSummary,
   CustomProviderConfig,
+  Draft,
   LocalModelCandidate,
   PiAuthStatus,
   TaskSummary,
@@ -18,6 +19,11 @@ import {
 } from './pages.js';
 import { createAppStore, type ThemePreference, type WebAction, type WebAppState } from './state.js';
 import { renderDevices } from './views/devices.js';
+import {
+  renderDraftConflictBanner,
+  renderDraftDisclosureBanner,
+  type DraftConflictChoice,
+} from './views/draft-conflict.js';
 import { renderLogin, warning } from './views/login.js';
 import { createWebSocketTransport, SessionError, type SessionView, type TildeTransport } from './transport.js';
 import {
@@ -42,6 +48,27 @@ export interface MountTildeWebAppDeps {
 }
 
 const THEME_STORAGE_KEY = 'tilde.theme';
+const DRAFTS_ENABLED_KEY = 'tilde.drafts.enabled';
+const DRAFTS_DISCLOSED_KEY = 'tilde.drafts.disclosed';
+
+function readBoolPref(win: Window | undefined, key: string, fallback: boolean): boolean {
+  try {
+    const raw = win?.localStorage?.getItem(key);
+    if (raw === '1') return true;
+    if (raw === '0') return false;
+    return fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeBoolPref(win: Window | undefined, key: string, value: boolean): void {
+  try {
+    win?.localStorage?.setItem(key, value ? '1' : '0');
+  } catch {
+    // Ignore storage restrictions.
+  }
+}
 
 function isThemePreference(value: string | null): value is ThemePreference {
   return value === 'system' || value === 'dark' || value === 'light';
@@ -301,6 +328,7 @@ export interface TildeWebAppHandle {
   destroy(): void;
   openThread(id: string, anchor?: string): Promise<void>;
   loadEarlier(): Promise<void>;
+  resolveDraft(choice: DraftConflictChoice, saved: Draft): void;
   getActiveConversationId(): string | undefined;
   getFirstVisibleMessageId(): string | undefined;
 }
@@ -316,6 +344,7 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): TildeWebAppHandle
       destroy: () => undefined,
       openThread: async () => undefined,
       loadEarlier: async () => undefined,
+      resolveDraft: () => undefined,
       getActiveConversationId: () => undefined,
       getFirstVisibleMessageId: () => undefined,
     };
@@ -326,6 +355,7 @@ export function mountTildeWebApp(deps?: MountTildeWebAppDeps): TildeWebAppHandle
       destroy: () => undefined,
       openThread: async () => undefined,
       loadEarlier: async () => undefined,
+      resolveDraft: () => undefined,
       getActiveConversationId: () => undefined,
       getFirstVisibleMessageId: () => undefined,
     };
@@ -371,7 +401,8 @@ function mountSession(doc: Document, win: Window | undefined, root: HTMLElement,
     clearTimeout(watchdog);
     generation++;
     for (const input of mountRoot.querySelectorAll('input')) input.value = '';
-    workspace?.destroy();
+    for (const area of mountRoot.querySelectorAll('textarea')) area.value = '';
+    workspace?.destroy({ flush: false });
     workspace = undefined;
     previous = undefined;
     clearElement(mountRoot);
@@ -513,6 +544,9 @@ function mountSession(doc: Document, win: Window | undefined, root: HTMLElement,
         await workspace.loadEarlier();
       }
     },
+    resolveDraft: (choice: DraftConflictChoice, saved: Draft) => {
+      workspace?.resolveDraft(choice, saved);
+    },
     getActiveConversationId: () => workspace?.getActiveConversationId(),
     getFirstVisibleMessageId: () => workspace?.getFirstVisibleMessageId(),
     destroy() {
@@ -584,9 +618,14 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
     });
   };
 
+  let draftsPersistenceEnabled = readBoolPref(win, DRAFTS_ENABLED_KEY, true);
+  let draftsDisclosed = readBoolPref(win, DRAFTS_DISCLOSED_KEY, false);
+  let renderDraftNoticeSlotFn: (() => void) | undefined;
+
   const draftController = createWebDraftController({
     isConnected: () => store.getState().transportStatus === 'connected',
     supportsDrafts: () => capabilities.raw.includes('workspace.drafts'),
+    isPersistenceEnabled: () => draftsPersistenceEnabled && draftsDisclosed,
     getDraft: (conversationId) => transport.call('drafts.get', { conversationId }),
     saveDraft: (params) => transport.call('drafts.save', params),
     discardDraft: (params) => transport.call('drafts.discard', params),
@@ -600,6 +639,11 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
         pendingSync: draftController.isPendingSync(key),
         uncertainSend: draftController.hasUncertainSend(key),
       });
+      renderDraftNoticeSlotFn?.();
+    },
+    onConflict: () => {
+      if (destroyed) return;
+      renderDraftNoticeSlotFn?.();
     },
   });
 
@@ -1295,6 +1339,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
   const topbarSlot = el(doc, 'div', { className: 'slot-topbar' });
   const railSlot = el(doc, 'div', { className: 'slot-rail' });
   const bannerSlot = el(doc, 'div', { className: 'slot-banner' });
+  const draftNoticeSlot = el(doc, 'div', { className: 'slot-draft-notice' });
   const scrollRegion = el(doc, 'div', { className: 'conversation-scroll' });
   const persistentComposer = createPersistentComposer(doc, store.getState(), {
     composerDraft: draftController.getText(activeDraftKey()),
@@ -1322,8 +1367,63 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
     { className: 'conversation-view workspace-main' },
     bannerSlot,
     scrollRegion,
+    draftNoticeSlot,
     persistentComposer.element,
   );
+
+  const resolveDraft = (choice: DraftConflictChoice, saved: Draft): void => {
+    const convId = store.getState().activeConversationId ?? saved.conversationId;
+    if (!convId) return;
+    draftController.resolveConflict(convId, choice, saved);
+    syncActiveDraftToComposer();
+    renderDraftNoticeSlot();
+  };
+
+  const renderDraftNoticeSlot = (): void => {
+    clearElement(draftNoticeSlot);
+    const activeId = store.getState().activeConversationId;
+    if (!activeId) return;
+    const conflict = draftController.getConflict(activeId);
+    if (conflict) {
+      draftNoticeSlot.appendChild(
+        renderDraftConflictBanner(doc, conflict, {
+          onResolve: (choice, saved) => resolveDraft(choice, saved),
+        }),
+      );
+      return;
+    }
+    if (
+      capabilities.raw.includes('workspace.drafts') &&
+      draftsPersistenceEnabled &&
+      !draftsDisclosed &&
+      draftController.getText(activeId).trim().length > 0
+    ) {
+      draftNoticeSlot.appendChild(
+        renderDraftDisclosureBanner(doc, {
+          onAccept: () => {
+            draftsDisclosed = true;
+            writeBoolPref(win, DRAFTS_DISCLOSED_KEY, true);
+            void draftController.flush(activeId);
+            renderDraftNoticeSlot();
+          },
+          onDisable: () => {
+            draftsPersistenceEnabled = false;
+            draftsDisclosed = true;
+            writeBoolPref(win, DRAFTS_ENABLED_KEY, false);
+            writeBoolPref(win, DRAFTS_DISCLOSED_KEY, true);
+            renderDraftNoticeSlot();
+          },
+          onDiscard: () => {
+            void draftController.discard(activeId).then(() => {
+              syncActiveDraftToComposer();
+              renderDraftNoticeSlot();
+            });
+          },
+        }),
+      );
+    }
+  };
+  renderDraftNoticeSlotFn = renderDraftNoticeSlot;
   const workspaceEl = el(
     doc,
     'div',
@@ -1623,6 +1723,15 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
             store.dispatch({ type: 'onboarding_set', open: true });
           },
           onSelectTheme: handleSelectTheme,
+          draftsPersistenceEnabled,
+          onToggleDraftsPersistence: (enabled) => {
+            draftsPersistenceEnabled = enabled;
+            draftsDisclosed = true;
+            writeBoolPref(win, DRAFTS_ENABLED_KEY, enabled);
+            writeBoolPref(win, DRAFTS_DISCLOSED_KEY, true);
+            renderSettingsSlot(store.getState());
+            renderDraftNoticeSlot();
+          },
           onEnableNotifications: () => {
             const NotificationCtor = getNotificationCtor(win);
             if (!NotificationCtor || typeof NotificationCtor.requestPermission !== 'function') {
@@ -1986,6 +2095,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
   return {
     openThread,
     loadEarlier,
+    resolveDraft,
     getActiveConversationId: () => store.getState().activeConversationId,
     getFirstVisibleMessageId: () =>
       store.getState().firstVisibleMessageId ?? threadController.getFirstVisibleId(),
@@ -1994,11 +2104,13 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
       if (store.getState().transportStatus !== 'connected') return false;
       return await hydrate() && store.getState().transportStatus === 'connected';
     },
-    destroy(): void {
+    destroy(destroyOptions?: { flush?: boolean }): void {
       if (destroyed) {
         return;
       }
-      void draftController.flushAll();
+      if (destroyOptions?.flush !== false) {
+        void draftController.flushAll();
+      }
       destroyed = true;
       draftController.clearAll();
       threadController.reset();

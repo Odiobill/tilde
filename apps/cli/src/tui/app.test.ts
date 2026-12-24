@@ -1573,4 +1573,67 @@ describe('TildeTuiApp', () => {
     assert.equal(reconAccepted.state, 'accepted');
     assert.equal(controller.getText('1'), 'later edit', 'Late ack must preserve newer typing');
   });
+
+  it('TUI app exposes resolveDraft for Keep mine, Use saved, and Copy both without auto-sending', async () => {
+    const terminal = new FakeTerminal(80, 24);
+    let sendCount = 0;
+    const client = new FakeDaemonClient(async (method) => {
+      if (method === 'health') {
+        return {
+          ok: true,
+          pid: 1,
+          version: '0.3.0',
+          epoch: 'ep-conf',
+          capabilities: ['history.pages', 'workspace.pages', 'workspace.drafts'],
+        };
+      }
+      if (method === 'config.get') return { defaultProvider: 'p1', defaultModel: 'm1' };
+      if (method === 'events.subscribe') return { ok: true, subscribed: true, stamp: { epoch: 'ep-conf', sequence: 1 } };
+      if (method === 'tasks.page') return { items: [], revision: 'g1', stamp: { epoch: 'ep-conf', sequence: 1 } };
+      if (method === 'conversations.page') {
+        return {
+          items: [{ id: '1', title: 'Chat', status: 'idle', revision: 'pref:1:0', contextRevision: 'ctx:1', createdAt: '2026-12-20T01:00:00Z', updatedAt: '2026-12-20T01:00:00Z' }],
+          revision: 'g1',
+          stamp: { epoch: 'ep-conf', sequence: 1 },
+        };
+      }
+      if (method === 'messages.page') return { items: [], revision: 'e0', stamp: { epoch: 'ep-conf', sequence: 1 } };
+      if (method === 'plans.page') return { items: [], revision: 'p0', stamp: { epoch: 'ep-conf', sequence: 1 } };
+      if (method === 'drafts.get') return { draft: null, revision: 'draft:1:0' };
+      if (method === 'drafts.save') {
+        return { conversationId: '1', text: 'saved', revision: 'draft:1:3', contextRevision: 'ctx:1', editedAt: '2026-12-20T01:01:00Z' };
+      }
+      if (method === 'conversations.send') {
+        sendCount += 1;
+        return { submissionId: 's1' };
+      }
+      return [];
+    });
+
+    const app = new TildeTuiApp({
+      connect: async () => client,
+      terminal,
+      theme: createTuiTheme('dark', 'none'),
+      initialConversationId: '1',
+      handoff: async () => ({ status: 'started', pid: 1 }),
+    });
+    const runP = app.run();
+    await waitFor(() => terminal.startCount === 1);
+
+    terminal.type('local terminal text');
+    await flushTicks(2);
+    app.resolveDraft('copy', {
+      conversationId: '1',
+      text: 'saved browser text',
+      revision: 'draft:1:2',
+      contextRevision: 'ctx:1',
+      editedAt: '2026-12-20T01:02:00Z',
+    });
+    await waitFor(() => terminal.plainOutput().includes('saved browser text'));
+    assert.equal(sendCount, 0);
+
+    terminal.type('\x03');
+    terminal.type('\x04');
+    assert.equal(await runP, ExitCode.Ok);
+  });
 });

@@ -16,6 +16,7 @@ import {
 } from '@earendil-works/pi-tui';
 import type {
   ConversationSummary,
+  Draft,
   PlanCheckPayload,
   Stamp,
   TaskSummary,
@@ -380,6 +381,14 @@ export class TildeTuiApp {
       discardDraft: (params) => this.client!.call('drafts.discard', params),
       lookupSubmission: (conversationId, requestId) =>
         this.client!.call('submissions.lookup', { conversationId, requestId }),
+      onConflict: (conflict) => {
+        if (this.state?.summary.id === conflict.conversationId && !this.exiting) {
+          this.footer.setNotice(
+            'Draft conflict detected: use /draft mine, /draft saved, or /draft copy.',
+          );
+          this.requestRender();
+        }
+      },
     });
 
     this.tui.addChild(this.header);
@@ -642,6 +651,26 @@ export class TildeTuiApp {
     }
     if (text === '/unarchive') {
       await this.updateCurrentConversation({ archived: false });
+      return;
+    }
+    if (text === '/draft discard') {
+      const key = this.currentDraftKey();
+      await this.draftController.discard(key);
+      this.editor.setText('');
+      this.footer.setNotice('Draft discarded.');
+      this.requestRender();
+      return;
+    }
+    if (text === '/draft mine' || text === '/draft saved' || text === '/draft copy') {
+      const convId = this.state?.summary.id;
+      const conflict = convId ? this.draftController.getConflict(convId) : undefined;
+      if (!conflict) {
+        this.footer.setNotice('No active draft conflict.');
+        this.requestRender();
+        return;
+      }
+      const choice = text.slice('/draft '.length) as 'mine' | 'saved' | 'copy';
+      this.resolveDraft(choice, conflict.saved);
       return;
     }
     if (text === '/cancel') {
@@ -1041,6 +1070,24 @@ export class TildeTuiApp {
     this.syncView();
     this.syncFocus();
     this.requestRender();
+  }
+
+  resolveDraft(choice: 'mine' | 'saved' | 'copy', saved: Draft): void {
+    const convId = this.state?.summary.id ?? saved.conversationId;
+    if (!convId) return;
+    this.draftController.setText(convId, this.editor.getText());
+    this.draftController.resolveDraft(convId, choice, saved);
+    if (this.state?.summary.id === convId) {
+      this.editor.setText(this.draftController.getText(convId));
+      this.footer.setNotice(
+        choice === 'copy'
+          ? 'Copied both drafts into editor for manual review.'
+          : choice === 'saved'
+            ? 'Loaded saved draft.'
+            : 'Kept local draft.',
+      );
+      this.requestRender();
+    }
   }
 
   async openThread(conversationId: string, anchor?: string): Promise<void> {

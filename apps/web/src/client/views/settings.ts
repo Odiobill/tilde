@@ -24,6 +24,8 @@ export interface SettingsCallbacks extends ProvidersCallbacks {
   onRerunSetup(): void;
   onSelectTheme(theme: ThemePreference): void;
   onEnableNotifications(): void;
+  draftsPersistenceEnabled?: boolean;
+  onToggleDraftsPersistence?(enabled: boolean): void;
   onClose(): void;
 }
 
@@ -278,6 +280,38 @@ export function renderSettingsDrawer(
           })
         : null,
     ),
+    el(doc, 'p', {
+      className: 'settings-hint',
+      text: 'Prompts and drafts are never stored in browser storage.',
+    }),
+    callbacks.onToggleDraftsPersistence
+      ? el(
+          doc,
+          'div',
+          { className: 'settings-row' },
+          el(doc, 'span', {
+            text:
+              callbacks.draftsPersistenceEnabled !== false
+                ? 'Saved drafts across devices: On'
+                : 'Saved drafts across devices: Off',
+          }),
+          el(doc, 'button', {
+            className: 'btn btn-secondary',
+            attrs: { type: 'button' },
+            dataset: { action: 'toggle-drafts' },
+            text:
+              callbacks.draftsPersistenceEnabled !== false
+                ? 'Disable persistent drafts'
+                : 'Enable persistent drafts',
+            on: {
+              click: () =>
+                callbacks.onToggleDraftsPersistence?.(
+                  callbacks.draftsPersistenceEnabled === false,
+                ),
+            },
+          }),
+        )
+      : null,
   );
 
   const sections: Array<[string, HTMLElement]> = [
