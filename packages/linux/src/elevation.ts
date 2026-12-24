@@ -1,9 +1,11 @@
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import { watch as watchFs, type FSWatcher } from 'node:fs';
 import fs from 'node:fs/promises';
 import { StringDecoder } from 'node:string_decoder';
 import type { ElevationHandoff, ElevationMode, PlanCheckPayload } from '@tilde/protocol';
 import { ensurePrivateDir } from '@tilde/protocol';
+import { readHostBootId, readPidStarttime } from './execution-evidence.js';
 import { editFilePatch, writeFileFull } from './files.js';
 import {
   DEFAULT_MAX_OUTPUT_TAIL_BYTES,
@@ -92,10 +94,14 @@ export class ElevationBroker {
       return;
     }
 
+    const pidStarttime = pid !== undefined ? await readPidStarttime(pid) : undefined;
     try {
       await this.planStore.transition(planId, ['awaiting_elevation', 'running'], {
         status: 'running',
         ...(pid !== undefined ? { pid } : {}),
+        ...(pidStarttime !== undefined && current.launch
+          ? { launch: { ...current.launch, pidStarttime } }
+          : {}),
       });
     } catch (err) {
       if (err instanceof PlanAlreadySettledError) {
@@ -238,6 +244,10 @@ export class ElevationBroker {
     options: ExecutePlanOptions,
   ): Promise<PlanCheckPayload> {
     const { logPath, exitPath } = this.getPlanArtifactPaths(plan.planId);
+    const [bootId, pidStarttime] = await Promise.all([
+      readHostBootId(),
+      readPidStarttime(process.pid),
+    ]);
 
     await this.planStore.transition(plan.planId, ['pending', 'awaiting_elevation'], {
       status: 'running',
@@ -246,6 +256,13 @@ export class ElevationBroker {
       pid: process.pid,
       logPath,
       exitPath,
+      launch: {
+        launchId: crypto.randomUUID(),
+        ...(bootId ? { bootId } : {}),
+        ...(pidStarttime ? { pidStarttime } : {}),
+        launchedAt: new Date().toISOString(),
+        wholeLaunchTracked: true,
+      },
     });
 
     let outputTail = '';
@@ -362,6 +379,13 @@ export class ElevationBroker {
     options: ExecutePlanOptions,
   ): Promise<PlanCheckPayload> {
     const { scriptPath, logPath, exitPath } = this.getPlanArtifactPaths(plan.planId);
+    const bootId = await readHostBootId();
+    const initialLaunch = {
+      launchId: crypto.randomUUID(),
+      ...(bootId ? { bootId } : {}),
+      launchedAt: new Date().toISOString(),
+      wholeLaunchTracked: false,
+    };
 
     await this.planStore.transition(plan.planId, ['pending', 'awaiting_elevation'], {
       status: 'running',
@@ -370,6 +394,7 @@ export class ElevationBroker {
       scriptPath,
       logPath,
       exitPath,
+      launch: initialLaunch,
     });
 
     if (options.signal?.aborted) {
@@ -411,7 +436,15 @@ export class ElevationBroker {
 
     child.unref();
     const pid = child.pid!;
-    const running = await this.planStore.transition(plan.planId, 'running', { pid });
+    const pidStarttime = await readPidStarttime(pid);
+    const running = await this.planStore.transition(plan.planId, 'running', {
+      pid,
+      launch: {
+        ...initialLaunch,
+        ...(pidStarttime ? { pidStarttime } : {}),
+        processGroupId: pid,
+      },
+    });
     const abort = () => {
       try {
         process.kill(-pid, 'SIGTERM');
@@ -438,6 +471,7 @@ export class ElevationBroker {
     options: ExecutePlanOptions,
   ): Promise<PlanCheckPayload> {
     const { scriptPath, logPath, exitPath } = this.getPlanArtifactPaths(plan.planId);
+    const bootId = await readHostBootId();
 
     const awaitingPlan = await this.planStore.transition(
       plan.planId,
@@ -449,6 +483,13 @@ export class ElevationBroker {
         scriptPath,
         logPath,
         exitPath,
+        launch: {
+          launchId: crypto.randomUUID(),
+          claimId: crypto.randomUUID(),
+          ...(bootId ? { bootId } : {}),
+          launchedAt: new Date().toISOString(),
+          wholeLaunchTracked: false,
+        },
       },
     );
 
@@ -600,14 +641,27 @@ export class ElevationBroker {
 
       const transitionInterruptedOrResolveTerminal = async (
         errorText: string,
+        cancelled: boolean = false,
       ): Promise<void> => {
         try {
+          const currentPlan = await this.planStore.get(plan.planId).catch(() => undefined);
+          const baseLaunch = currentPlan?.launch ?? plan.launch;
           const interrupted = await this.planStore.transition(
             plan.planId,
             ['awaiting_elevation', 'running'],
             {
               status: 'interrupted',
               exitCode: null,
+              outcomeState: 'unknown',
+              writerState: baseLaunch?.wholeLaunchTracked ? 'gone' : 'unproven',
+              ...(cancelled && baseLaunch
+                ? {
+                    launch: {
+                      ...baseLaunch,
+                      cancelledAt: baseLaunch.cancelledAt ?? new Date().toISOString(),
+                    },
+                  }
+                : {}),
               outputTail,
               error: errorText,
             },
@@ -639,6 +693,8 @@ export class ElevationBroker {
             {
               status: ok ? 'completed' : 'failed',
               exitCode,
+              outcomeState: 'known',
+              writerState: 'gone',
               outputTail,
               ...(ok ? {} : { error: `Elevated plan exited with code ${exitCode}` }),
             },
@@ -670,6 +726,7 @@ export class ElevationBroker {
         flushDecoder();
         await transitionInterruptedOrResolveTerminal(
           'Elevation handoff aborted before exit receipt was recorded',
+          true,
         );
       };
 

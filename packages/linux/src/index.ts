@@ -38,10 +38,23 @@ export {
   PlanNotFoundError,
   PlanStore,
   isPidAlive,
+  readExitReceipt,
   renderPlanShellScript,
   type CreatePlanInput,
   type PlanStoreOptions,
 } from './plans.js';
+export {
+  checkMaintenanceReadiness,
+  collectPlanEvidence,
+  readHostBootId,
+  readPidStarttime,
+  reconcileExecution,
+  type ExecutionEvidence,
+  type ExecutionReconciliation,
+  type MaintenanceBlocker,
+  type MaintenanceBlockerReason,
+  type MaintenanceReadiness,
+} from './execution-evidence.js';
 export {
   ElevationBroker,
   type ElevationBrokerOptions,

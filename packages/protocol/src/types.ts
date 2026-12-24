@@ -108,6 +108,23 @@ export type PlanStatus =
   | 'skipped'
   | 'interrupted';
 
+export type PlanOutcomeCertainty = 'known' | 'unknown' | 'pending';
+
+export type PlanWriterState = 'live' | 'gone' | 'unproven';
+
+export interface PlanLaunchMetadata {
+  launchId: string;
+  bootId?: string;
+  claimId?: string;
+  pidStarttime?: string;
+  processGroupId?: number;
+  launchedAt: string;
+  wholeLaunchTracked?: boolean;
+  cancelledAt?: string;
+  quiescedBootId?: string;
+  quiescedAt?: string;
+}
+
 export interface PlanCheckPayload {
   planId: string;
   conversationId: string;
@@ -129,6 +146,11 @@ export interface PlanCheckPayload {
   scriptPath?: string;
   logPath?: string;
   exitPath?: string;
+  launch?: PlanLaunchMetadata;
+  outcomeState?: PlanOutcomeCertainty;
+  writerState?: PlanWriterState;
+  lateExitCode?: number | null;
+  lateResolvedAt?: string;
 }
 
 export interface ElevationHandoff {

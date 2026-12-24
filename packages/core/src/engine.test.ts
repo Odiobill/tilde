@@ -1981,4 +1981,60 @@ describe('TildeEngine', () => {
     assert.match(reopenedOld.messages[1]!.content, /echo: first message/);
     assert.match(reopenedNew.messages[1]!.content, /echo: second message/);
   });
+
+  it('reconciles a late exit receipt on restart after a previously interrupted elevated plan without re-launching', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({
+      defaultProvider: 'faux-late',
+      defaultModel: 'faux-late-model',
+    });
+    const auth = createAuthManager({ paths, config });
+    const memory = createMemoryStore(paths.memoryPath);
+    const models = buildFauxModels('faux-late', () => fauxAssistantMessage('ok'));
+
+    const planStore = new PlanStore(paths.runsDir);
+    const plan = await planStore.create({
+      conversationId: '1',
+      summary: 'Delayed elevated command',
+      requiresRoot: true,
+      steps: [{ kind: 'shell', command: 'echo delayed' }],
+    });
+    const exitPath = planStore.getExitPath(plan.planId);
+    const logPath = planStore.getLogPath(plan.planId);
+    await fs.writeFile(logPath, 'delayed output\n', { mode: 0o600 });
+    await planStore.transition(plan.planId, 'pending', {
+      status: 'awaiting_elevation',
+      decision: 'proceed',
+      elevationMode: 'tty_sudo',
+      logPath,
+      exitPath,
+    });
+    await fs.rename(`${exitPath}.ready`, `${exitPath}.claimed`);
+    await planStore.transition(plan.planId, 'awaiting_elevation', {
+      status: 'interrupted',
+      exitCode: null,
+    });
+
+    // Late receipt arrives before next daemon start.
+    await fs.writeFile(exitPath, '0\n', { mode: 0o600 });
+
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => models,
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    const plans = await engine.listPlans();
+    const resolved = plans.find((p) => p.planId === plan.planId);
+    assert.ok(resolved);
+    assert.equal(resolved.status, 'completed');
+    assert.equal(resolved.exitCode, 0);
+    assert.match(resolved.outputTail ?? '', /delayed output/);
+  });
 });

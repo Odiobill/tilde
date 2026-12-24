@@ -2076,6 +2076,7 @@ export async function createTildeEngine(
               scriptPath: handoff.scriptPath,
               logPath: handoff.logPath,
               exitPath: handoff.exitPath,
+              outcomeState: 'pending',
               updatedAt: handoffAt,
             };
             emit({

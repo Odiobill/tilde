@@ -638,5 +638,22 @@ describe(
       assert.equal(exitContent, '0\n');
       assert.equal(await fs.readFile(targetFile, 'utf8'), 'mode=new\nkeep=true\n');
     });
+
+    it('rejects a second launch when .claimed already exists without invoking sudo', async () => {
+      const fixture = await createFixture([{ kind: 'shell', command: 'echo once' }]);
+      await fs.writeFile(`${fixture.request.exitPath}.claimed`, 'claimed\n', { mode: 0o600 });
+
+      const result = await runSudoHandoff(fixture.request, {
+        runsDir: fixture.runsDir,
+        env: process.env,
+        sudoBin: fixture.sudoBin,
+        setsidBin: realSetsid!,
+        uid: currentUid,
+        hasTty: true,
+      });
+
+      assert.equal(result.status, 'rejected');
+      assert.equal(await pathExists(fixture.argvLogPath), false);
+    });
   },
 );

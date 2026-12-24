@@ -8,6 +8,10 @@ import { afterEach, describe, it } from 'node:test';
 import { promisify } from 'node:util';
 import type { PlanStep } from '@tilde/protocol';
 import {
+  checkMaintenanceReadiness,
+  reconcileExecution,
+} from './execution-evidence.js';
+import {
   PlanAlreadySettledError,
   PlanNotFoundError,
   PlanStore,
@@ -503,5 +507,149 @@ describe('renderPlanShellScript', () => {
     await fs.writeFile(scriptPath, first, { mode: 0o700 });
     await execFileAsync('/bin/sh', [scriptPath], { cwd: root });
     assert.equal(await fs.readFile(targetPath, 'utf8'), content);
+  });
+
+  it('unknown exit stays unknown after boot and a late receipt wins', async () => {
+    const root = await makeTempDir();
+    const runsDir = path.join(root, 'runs');
+    const store = new PlanStore(runsDir);
+
+    const plan = await store.create({
+      conversationId: 'conv-uncertain',
+      summary: 'Restart privileged service',
+      requiresRoot: true,
+      steps: [{ kind: 'shell', command: 'echo done' }],
+    });
+    const exitPath = store.getExitPath(plan.planId);
+    const logPath = store.getLogPath(plan.planId);
+    await fs.writeFile(logPath, 'starting...\n', { mode: 0o600 });
+
+    const awaiting = await store.transition(plan.planId, 'pending', {
+      status: 'awaiting_elevation',
+      decision: 'proceed',
+      elevationMode: 'tty_sudo',
+      logPath,
+      exitPath,
+      launch: {
+        launchId: 'launch-1',
+        bootId: 'boot-old-111',
+        claimId: 'claim-1',
+        launchedAt: '2026-12-20T00:00:00.000Z',
+        wholeLaunchTracked: false,
+      },
+    });
+    // Claim permit (simulating handoff claimed without PID or exit receipt).
+    await fs.rename(`${exitPath}.ready`, `${exitPath}.claimed`);
+    const interrupted = await store.transition(awaiting.planId, 'awaiting_elevation', {
+      status: 'interrupted',
+      exitCode: null,
+      launch: {
+        ...awaiting.launch!,
+        cancelledAt: '2026-12-20T00:01:00.000Z',
+      },
+    });
+
+    // 1. Same boot, no PID, no exit receipt, even if acknowledged -> unproven writer & unknown outcome.
+    const noPid = reconcileExecution(interrupted, {
+      currentBootId: 'boot-old-111',
+      hasReadyPermit: false,
+      hasClaimedMarker: true,
+      acknowledged: true,
+    });
+    assert.equal(noPid.writer, 'unproven');
+    assert.equal(noPid.outcome, 'unknown');
+
+    // Maintenance readiness is non-mutating and blocks on unproven writer.
+    const blockedReadiness = await checkMaintenanceReadiness(store, {
+      currentBootId: 'boot-old-111',
+    });
+    assert.equal(blockedReadiness.ready, false);
+    assert.equal(blockedReadiness.blockers[0]?.planId, plan.planId);
+    assert.equal(blockedReadiness.blockers[0]?.reason, 'unproven_writer');
+
+    // 2. After verified boot change -> writer is gone, outcome STAYS unknown.
+    const afterBoot = reconcileExecution(interrupted, {
+      currentBootId: 'boot-new-222',
+      hasReadyPermit: false,
+      hasClaimedMarker: true,
+    });
+    assert.deepEqual(afterBoot, { outcome: 'unknown', writer: 'gone' });
+
+    const readyAfterBoot = await checkMaintenanceReadiness(store, {
+      currentBootId: 'boot-new-222',
+    });
+    assert.equal(readyAfterBoot.ready, true);
+
+    // 3. Refuses a second permit on a claimed/interrupted plan.
+    let secondLaunchCount = 0;
+    await assert.rejects(
+      async () => {
+        await store.transition(interrupted.planId, 'interrupted', {
+          status: 'awaiting_elevation',
+          elevationMode: 'tty_sudo',
+        });
+        secondLaunchCount += 1;
+      },
+      PlanAlreadySettledError,
+    );
+    assert.equal(secondLaunchCount, 0);
+
+    // 4. Late validated receipt wins and keeps cancellation separate.
+    await fs.writeFile(logPath, 'starting...\nfinished ok\n', { mode: 0o600 });
+    await fs.writeFile(exitPath, '0\n', { mode: 0o600 });
+    const reconciled = await store.reconcileInterrupted({ currentBootId: 'boot-new-222' });
+    const late = reconciled.find((p) => p.planId === plan.planId);
+    assert.ok(late, 'Expected late receipt to reconcile');
+    assert.equal(late.exitCode, 0);
+    assert.equal(late.status, 'completed');
+    assert.equal(late.launch?.cancelledAt, '2026-12-20T00:01:00.000Z');
+  });
+
+  it('legacy plan without bootId requires quiesced boot checkpoint and verified boot change', async () => {
+    const root = await makeTempDir();
+    const runsDir = path.join(root, 'runs');
+    const store = new PlanStore(runsDir);
+
+    const legacy = await store.create({
+      conversationId: 'conv-legacy',
+      summary: 'Legacy 0.2.x interrupted root command',
+      requiresRoot: true,
+      steps: [{ kind: 'shell', command: 'echo legacy' }],
+    });
+    const exitPath = store.getExitPath(legacy.planId);
+    await store.transition(legacy.planId, 'pending', {
+      status: 'awaiting_elevation',
+      decision: 'proceed',
+      elevationMode: 'tty_sudo',
+      exitPath,
+    });
+    await fs.rename(`${exitPath}.ready`, `${exitPath}.claimed`);
+    await store.transition(legacy.planId, 'awaiting_elevation', {
+      status: 'interrupted',
+      exitCode: null,
+    });
+
+    // Without bootId, still unproven on current boot.
+    const beforeCheckpoint = await checkMaintenanceReadiness(store, {
+      currentBootId: 'boot-A',
+    });
+    assert.equal(beforeCheckpoint.ready, false);
+    assert.equal(beforeCheckpoint.blockers[0]?.needsBootCheckpoint, true);
+
+    // Persisting quiesced boot checkpoint on boot-A still blocks on boot-A.
+    await store.recordQuiescedBootCheckpoint(legacy.planId, 'boot-A');
+    const sameBoot = await checkMaintenanceReadiness(store, {
+      currentBootId: 'boot-A',
+    });
+    assert.equal(sameBoot.ready, false);
+
+    // After verified boot change to boot-B, readiness unblocks while outcome stays unknown.
+    const nextBoot = await checkMaintenanceReadiness(store, {
+      currentBootId: 'boot-B',
+    });
+    assert.equal(nextBoot.ready, true);
+    const updated = await store.get(legacy.planId);
+    assert.equal(updated?.status, 'interrupted');
+    assert.equal(updated?.exitCode, null);
   });
 });

@@ -625,4 +625,42 @@ describe('ElevationBroker', () => {
       spawnedPids.push(detachedPkexec.pid);
     }
   });
+
+  it('records bootId and launchId before launch and preserves cancelledAt when aborted', async () => {
+    const root = await makeTempDir();
+    const runsDir = path.join(root, 'runs');
+    const store = new PlanStore(runsDir);
+    const broker = new ElevationBroker(store, { pollIntervalMs: 25 });
+
+    const plan = await store.create({
+      conversationId: 'conv-evidence',
+      summary: 'Check bootId and claimId recording',
+      requiresRoot: true,
+      steps: [{ kind: 'shell', command: 'echo ok' }],
+    });
+
+    let handoffReceived: ElevationHandoff | undefined;
+    const abortCtrl = new AbortController();
+    const execPromise = broker.executePlan(plan.planId, {
+      mode: 'tty_sudo',
+      signal: abortCtrl.signal,
+      onElevationHandoff: (h) => {
+        handoffReceived = h;
+      },
+    });
+
+    while (!handoffReceived) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    const mid = await store.get(plan.planId);
+    assert.ok(mid?.launch?.launchId, 'Expected launchId recorded before handoff');
+    assert.ok(mid?.launch?.claimId, 'Expected claimId recorded before handoff');
+    assert.ok(mid?.launch?.bootId, 'Expected bootId recorded before handoff on Linux');
+
+    abortCtrl.abort();
+    const aborted = await execPromise;
+    assert.equal(aborted.status, 'interrupted');
+    assert.ok(aborted.launch?.cancelledAt, 'Expected cancelledAt preserved on abort');
+  });
 });

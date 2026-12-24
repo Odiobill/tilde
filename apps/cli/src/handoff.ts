@@ -209,6 +209,8 @@ export async function verifyHandoffArtifacts(
   await assertNotSymlinkIfPresent(request.logPath, 'log path');
   await assertNotSymlinkIfPresent(request.exitPath, 'exit path');
   await assertNotSymlinkIfPresent(`${request.exitPath}.tmp`, 'temporary exit receipt path');
+  await assertNotSymlinkIfPresent(`${request.exitPath}.ready`, 'handoff permit path');
+  await assertNotSymlinkIfPresent(`${request.exitPath}.claimed`, 'handoff claim marker path');
   await assertNotSymlinkIfPresent(pidPath, 'pid path');
 
   const expectedContent = renderPlanShellScript(request.steps);
@@ -370,6 +372,10 @@ export async function runSudoHandoff(
   }
 
   const pidPath = getPidPath(request);
+  const alreadyClaimed = await fs.lstat(`${request.exitPath}.claimed`).catch(() => undefined);
+  if (alreadyClaimed) {
+    return { status: 'rejected', reason: 'Plan was already claimed or launched.' };
+  }
   const permit = await fs.lstat(`${request.exitPath}.ready`).catch(() => undefined);
   if (!permit?.isFile() || permit.uid !== uid) {
     return { status: 'rejected', reason: 'Plan is no longer available for launch.' };

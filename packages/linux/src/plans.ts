@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { PlanCheckPayload, PlanStatus, PlanStep } from '@tilde/protocol';
 import { ensurePrivateDir } from '@tilde/protocol';
+import { collectPlanEvidence, reconcileExecution } from './execution-evidence.js';
 
 export const DEFAULT_MAX_OUTPUT_TAIL_BYTES = 32 * 1024;
 const VALID_PLAN_ID_RE = /^[A-Za-z0-9._-]+$/;
@@ -167,7 +168,7 @@ async function readLogTail(logPath: string, maxBytes: number): Promise<string | 
   }
 }
 
-async function readExitReceipt(exitPath: string): Promise<number | undefined> {
+export async function readExitReceipt(exitPath: string): Promise<number | undefined> {
   try {
     const raw = await fs.readFile(exitPath, 'utf8');
     const trimmed = raw.trim();
@@ -451,8 +452,27 @@ export class PlanStore {
 
     const exit = this.getExitPath(current.planId);
     const ready = `${exit}.ready`;
+    const claimed = `${exit}.claimed`;
     if (isWaiting) {
-      await fs.writeFile(ready, '', { flag: 'wx', mode: 0o600 });
+      // Never issue a second launch permit once a claim marker already exists.
+      const alreadyClaimed = await fs
+        .lstat(claimed)
+        .then(() => true)
+        .catch((err: NodeJS.ErrnoException) => {
+          if (err.code === 'ENOENT') return false;
+          throw err;
+        });
+      if (alreadyClaimed) {
+        throw new PlanAlreadySettledError(current.planId, 'running', expectedStatus);
+      }
+      const permitBody = updated.launch?.claimId
+        ? `${JSON.stringify({
+            launchId: updated.launch.launchId,
+            claimId: updated.launch.claimId,
+            ...(updated.launch.bootId ? { bootId: updated.launch.bootId } : {}),
+          })}\n`
+        : '';
+      await fs.writeFile(ready, permitBody, { flag: 'wx', mode: 0o600 });
       return;
     }
     try {
@@ -507,6 +527,17 @@ export class PlanStore {
         ...(next.scriptPath !== undefined ? { scriptPath: next.scriptPath } : {}),
         ...(next.logPath !== undefined ? { logPath: next.logPath } : {}),
         ...(next.exitPath !== undefined ? { exitPath: next.exitPath } : {}),
+        ...(next.launch !== undefined
+          ? {
+              launch: current.launch
+                ? { ...current.launch, ...next.launch }
+                : structuredClone(next.launch),
+            }
+          : {}),
+        ...(next.outcomeState !== undefined ? { outcomeState: next.outcomeState } : {}),
+        ...(next.writerState !== undefined ? { writerState: next.writerState } : {}),
+        ...(next.lateExitCode !== undefined ? { lateExitCode: next.lateExitCode } : {}),
+        ...(next.lateResolvedAt !== undefined ? { lateResolvedAt: next.lateResolvedAt } : {}),
         status: targetStatus,
         updatedAt: next.updatedAt ?? now,
       };
@@ -533,24 +564,76 @@ export class PlanStore {
     });
   }
 
-  async reconcileInterrupted(): Promise<PlanCheckPayload[]> {
+  /**
+   * Persists a quiesced boot checkpoint for legacy records that lack a launch boot ID.
+   * Does not alter plan status, outcome certainty, or initiate a reboot.
+   */
+  async recordQuiescedBootCheckpoint(
+    planId: string,
+    bootId: string,
+  ): Promise<PlanCheckPayload> {
+    if (!bootId || bootId.trim().length === 0) {
+      throw new RangeError('bootId must be a non-empty string');
+    }
+    const now = new Date().toISOString();
+    return await this.enqueue(planId, async () => {
+      const current = await this.readPlanFile(planId);
+      if (!current) {
+        throw new PlanNotFoundError(planId);
+      }
+      const existingLaunch = current.launch ?? {
+        launchId: `legacy_${current.planId}`,
+        launchedAt: current.decidedAt ?? current.createdAt,
+        wholeLaunchTracked: false,
+      };
+      const updated: PlanCheckPayload = {
+        ...current,
+        launch: {
+          ...existingLaunch,
+          quiescedBootId: bootId,
+          quiescedAt: now,
+        },
+        updatedAt: now,
+      };
+      await writeFileAtomically(
+        this.getPlanPath(planId),
+        `${JSON.stringify(updated, null, 2)}\n`,
+        0o600,
+      );
+      return structuredClone(updated);
+    });
+  }
+
+  async reconcileInterrupted(options?: { currentBootId?: string }): Promise<PlanCheckPayload[]> {
     const plans = await this.list();
     const reconciled: PlanCheckPayload[] = [];
 
     for (const plan of plans) {
-      if (plan.status !== 'running' && plan.status !== 'awaiting_elevation') {
+      const canReceiveLateReceipt =
+        plan.status === 'running' ||
+        plan.status === 'awaiting_elevation' ||
+        (plan.status === 'interrupted' &&
+          (plan.exitCode === null || plan.exitCode === undefined));
+
+      if (!canReceiveLateReceipt) {
         continue;
       }
 
       const logPath = plan.logPath ?? this.getLogPath(plan.planId);
       const exitPath = plan.exitPath ?? this.getExitPath(plan.planId);
 
+      // Reconcile validated receipts first — even for previously interrupted/cancelled plans.
       const exitCode = await readExitReceipt(exitPath);
       if (exitCode !== undefined) {
         const outputTail = await readLogTail(logPath, this.maxOutputTailBytes);
+        const now = new Date().toISOString();
+        const isLate = plan.status === 'interrupted';
         const settled = await this.transition(plan.planId, plan.status, {
           status: exitCode === 0 ? 'completed' : 'failed',
           exitCode,
+          outcomeState: 'known',
+          writerState: 'gone',
+          ...(isLate ? { lateExitCode: exitCode, lateResolvedAt: now } : {}),
           ...(outputTail !== undefined ? { outputTail } : {}),
           ...(exitCode !== 0
             ? { error: plan.error ?? `Plan exited with code ${exitCode}` }
@@ -564,8 +647,8 @@ export class PlanStore {
         continue;
       }
 
-      const alive = plan.pid !== undefined ? await isPidAlive(plan.pid) : false;
-      if (alive) {
+      const evidence = await collectPlanEvidence(this, plan, options);
+      if (evidence.pidAlive === true) {
         continue;
       }
 
@@ -577,6 +660,8 @@ export class PlanStore {
         const settled = await this.transition(plan.planId, 'running', {
           status: racedExitCode === 0 ? 'completed' : 'failed',
           exitCode: racedExitCode,
+          outcomeState: 'known',
+          writerState: 'gone',
           ...(outputTail !== undefined ? { outputTail } : {}),
           ...(racedExitCode !== 0
             ? { error: plan.error ?? `Plan exited with code ${racedExitCode}` }
@@ -586,9 +671,12 @@ export class PlanStore {
         continue;
       }
 
+      const rec = reconcileExecution(plan, evidence);
       const interrupted = await this.transition(plan.planId, 'running', {
         status: 'interrupted',
         exitCode: null,
+        outcomeState: rec.outcome,
+        writerState: rec.writer,
         ...(outputTail !== undefined ? { outputTail } : {}),
         error:
           plan.error ??
