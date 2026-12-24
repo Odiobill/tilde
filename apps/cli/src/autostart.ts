@@ -2,8 +2,9 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import { inspectDaemonLock } from '@tilde/daemon';
 import { isPidAlive } from '@tilde/linux';
-import { ensurePrivateDir, type RuntimePaths } from '@tilde/protocol';
+import { assertAvailable, ensurePrivateDir, type RuntimePaths } from '@tilde/protocol';
 import { connectDaemon, DaemonUnavailableError } from './client.js';
 import { findExecutable, probeSystemdUser, runCommand, SYSTEMD_UNIT } from './system.js';
 
@@ -351,6 +352,8 @@ export async function ensureDaemon(options: {
   const { paths, env } = options;
   const timeoutMs = options.timeoutMs ?? DEFAULT_START_TIMEOUT_MS;
 
+  await assertAvailable(paths);
+
   const existing = await probeHealth(paths.socketPath, HEALTH_PROBE_TIMEOUT_MS);
   if (existing) {
     return { ...(await buildRunningStatus(paths, env, existing)), started: false };
@@ -419,7 +422,13 @@ export async function stopDaemon(options: {
   const timeoutMs = options.timeoutMs ?? DEFAULT_STOP_TIMEOUT_MS;
 
   const health = await probeHealth(paths.socketPath, HEALTH_PROBE_TIMEOUT_MS);
-  if (!health) {
+  const lockInfo = health ? undefined : await inspectDaemonLock(paths);
+  const targetPid =
+    health?.pid ?? (lockInfo && lockInfo.status === 'live' ? lockInfo.pid : undefined);
+  const targetStarttime =
+    lockInfo && lockInfo.status === 'live' ? lockInfo.starttime : undefined;
+
+  if (targetPid === undefined) {
     return { wasRunning: false };
   }
 
@@ -444,11 +453,22 @@ export async function stopDaemon(options: {
   }
 
   if (!stoppedViaSystemd) {
-    try {
-      process.kill(health.pid, 'SIGTERM');
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'ESRCH') {
-        throw err;
+    // Re-verify lock starttime before signaling a PID discovered via the data-root lock.
+    let safeToSignal = true;
+    if (targetStarttime !== undefined) {
+      const recheck = await inspectDaemonLock(paths);
+      safeToSignal =
+        recheck.status === 'live' &&
+        recheck.pid === targetPid &&
+        recheck.starttime === targetStarttime;
+    }
+    if (safeToSignal) {
+      try {
+        process.kill(targetPid, 'SIGTERM');
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ESRCH') {
+          throw err;
+        }
       }
     }
   }
@@ -456,15 +476,21 @@ export async function stopDaemon(options: {
   const deadline = Date.now() + timeoutMs;
   while (true) {
     const stillHealthy = await probeHealth(paths.socketPath, 200);
+    const lockNow = await inspectDaemonLock(paths);
+    const lockStillLive =
+      lockNow.status === 'live' &&
+      lockNow.pid === targetPid &&
+      (targetStarttime === undefined || lockNow.starttime === targetStarttime);
     const stillAlive =
       stillHealthy !== undefined ||
-      (health.pid !== process.pid && (await isPidAlive(health.pid)));
+      lockStillLive ||
+      (targetPid !== process.pid && (await isPidAlive(targetPid)));
     if (!stillAlive) {
       return { wasRunning: true };
     }
     if (Date.now() >= deadline) {
       throw new Error(
-        `Timed out waiting for tilde-agentd (pid ${health.pid}) to stop after ${timeoutMs} ms`,
+        `Timed out waiting for tilde-agentd (pid ${targetPid}) to stop after ${timeoutMs} ms`,
       );
     }
     await sleep(Math.min(POLL_INTERVAL_MS, Math.max(1, deadline - Date.now())));

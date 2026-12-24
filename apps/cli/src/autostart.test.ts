@@ -2,13 +2,19 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
-import type { RuntimePaths } from '@tilde/protocol';
+import {
+  acquireMaintenance,
+  resolveRuntimePaths,
+  type RuntimePaths,
+} from '@tilde/protocol';
+import { withStoppedWebStore } from '@tilde/web';
 import {
   ensureDaemon,
   getDaemonStatus,
   resolveDaemonEntry,
   stopDaemon,
 } from './autostart.js';
+import { runWebCommand } from './commands/web.js';
 import { connectDaemon, DaemonUnavailableError } from './client.js';
 import { createCliContext } from './context.js';
 import { findExecutable, probeSystemdUser, runCommand, SYSTEMD_UNIT } from './system.js';
@@ -528,6 +534,105 @@ esac
       assert.equal(health.ok, true);
     } finally {
       client.close();
+    }
+  });
+
+  it('one data root blocks two runtime directories during maintenance', async () => {
+    const { root, paths: pathsA, env: envA } = await setupEnv({
+      systemctlScript: '#!/bin/sh\nexit 1\n',
+    });
+    const spawnLog = path.join(root, 'spawned.log');
+    const spyEntry = path.join(root, 'spy-daemon.mjs');
+    await fs.writeFile(
+      spyEntry,
+      `import fs from 'node:fs'; fs.appendFileSync(${JSON.stringify(spawnLog)}, 'spawn\\n'); process.exit(0);\n`,
+      'utf8',
+    );
+
+    const runtimeB = path.join(root, 'runtime-other');
+    const envB: NodeJS.ProcessEnv = {
+      ...envA,
+      XDG_RUNTIME_DIR: runtimeB,
+      TILDE_AGENTD_ENTRY: spyEntry,
+    };
+    const pathsB = resolveRuntimePaths(envB);
+
+    const maint = await acquireMaintenance(pathsA, { reason: 'backup' });
+    try {
+      const startWithOtherRuntime = () => ensureDaemon({ paths: pathsB, env: envB });
+      await assert.rejects(startWithOtherRuntime(), { code: 'MAINTENANCE' });
+      const spawned = await fs
+        .readFile(spawnLog, 'utf8')
+        .then((raw) => raw.trim().split('\n').filter(Boolean))
+        .catch(() => [] as string[]);
+      assert.equal(spawned.length, 0);
+    } finally {
+      await maint.release();
+    }
+  });
+
+  it('maintenance drain path stops a running daemon owned via another runtime directory', async () => {
+    const { root, paths: pathsA, env: envA } = await setupEnv({
+      systemctlScript: '#!/bin/sh\nexit 1\n',
+    });
+
+    const started = await ensureDaemon({ paths: pathsA, env: envA });
+    assert.equal(started.running, true);
+
+    const runtimeB = path.join(root, 'runtime-maint');
+    const envB: NodeJS.ProcessEnv = {
+      ...envA,
+      XDG_RUNTIME_DIR: runtimeB,
+    };
+    const pathsB = resolveRuntimePaths(envB);
+
+    const maint = await acquireMaintenance(pathsB, { reason: 'drain-test' });
+    try {
+      const stopped = await stopDaemon({ paths: pathsB, env: envB });
+      assert.equal(stopped.wasRunning, true);
+      const statusA = await getDaemonStatus(pathsA, envA);
+      assert.equal(statusA.running, false);
+    } finally {
+      await maint.release();
+    }
+  });
+
+  it('blocks web startup and web store lock across runtime directories during maintenance', async () => {
+    const { root, paths: pathsA, env: envA } = await setupEnv({
+      systemctlScript: '#!/bin/sh\nexit 1\n',
+    });
+    const envB: NodeJS.ProcessEnv = {
+      ...envA,
+      XDG_RUNTIME_DIR: path.join(root, 'runtime-web-other'),
+    };
+    const pathsB = resolveRuntimePaths(envB);
+
+    const maint = await acquireMaintenance(pathsA, { reason: 'web-fence-test' });
+    try {
+      await assert.rejects(
+        () => withStoppedWebStore(pathsB, () => 'should-not-run'),
+        { code: 'MAINTENANCE' },
+      );
+
+      let daemonCalls = 0;
+      const ctx = createCliContext({ env: envB, paths: pathsB });
+      await assert.rejects(
+        () =>
+          runWebCommand(
+            ctx,
+            { kind: 'web', action: 'start', foreground: false, json: false, local: false, allowInsecureHttp: false },
+            {
+              ensureDaemonFn: async () => {
+                daemonCalls += 1;
+                throw new Error('should not be called');
+              },
+            },
+          ),
+        { code: 'MAINTENANCE' },
+      );
+      assert.equal(daemonCalls, 0);
+    } finally {
+      await maint.release();
     }
   });
 });

@@ -4,7 +4,13 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
-import { resolveRuntimePaths, type RuntimePaths } from '@tilde/protocol';
+import {
+  acquireMaintenance,
+  assertAvailable,
+  recoverStaleMaintenance,
+  resolveRuntimePaths,
+  type RuntimePaths,
+} from '@tilde/protocol';
 import { acquireDaemonLock, parseProcStatStarttime } from './lock.js';
 import { DaemonAlreadyRunningError } from './index.js';
 
@@ -270,6 +276,130 @@ describe('acquireDaemonLock', () => {
     } finally {
       fs.link = origLink;
       Date.now = origNow;
+    }
+  });
+
+  it('rejects daemon lock acquisition with MAINTENANCE across different runtime directories', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'tilde-maint-lock-'));
+    tempDirs.push(root);
+    const sharedData = path.join(root, 'data');
+    const sharedConfig = path.join(root, 'config');
+    const pathsA = resolveRuntimePaths({
+      HOME: path.join(root, 'home'),
+      XDG_DATA_HOME: sharedData,
+      XDG_CONFIG_HOME: sharedConfig,
+      XDG_RUNTIME_DIR: path.join(root, 'runtime-a'),
+    });
+    const pathsB = resolveRuntimePaths({
+      HOME: path.join(root, 'home'),
+      XDG_DATA_HOME: sharedData,
+      XDG_CONFIG_HOME: sharedConfig,
+      XDG_RUNTIME_DIR: path.join(root, 'runtime-b'),
+    });
+
+    const maint = await acquireMaintenance(pathsA, { reason: 'test-backup' });
+    try {
+      await assert.rejects(() => assertAvailable(pathsB), { code: 'MAINTENANCE' });
+      await assert.rejects(() => acquireDaemonLock(pathsB), { code: 'MAINTENANCE' });
+
+      const stat = await fs.lstat(pathsA.maintenancePath);
+      assert.equal(stat.mode & 0o777, 0o600);
+
+      // Maintenance owner itself can acquire the daemon writer lock using its operationId.
+      const heldForMaintenance = await acquireDaemonLock(pathsB, {
+        maintenanceOperationId: maint.operationId,
+      });
+      await heldForMaintenance.release();
+    } finally {
+      await maint.release();
+    }
+
+    const normalLock = await acquireDaemonLock(pathsB);
+    await normalLock.release();
+  });
+
+  it('never breaks a live maintenance lock by age alone and requires explicit recovery for stale phases', async () => {
+    const paths = await makePaths();
+    const maint = await acquireMaintenance(paths, { reason: 'long-op' });
+    try {
+      // Backdate createdAt/updatedAt and file mtime by 30 days to simulate an old live lock.
+      const raw = JSON.parse(await fs.readFile(paths.maintenancePath, 'utf8')) as Record<string, unknown>;
+      raw.createdAt = '2020-01-01T00:00:00.000Z';
+      raw.updatedAt = '2020-01-01T00:00:00.000Z';
+      await fs.writeFile(paths.maintenancePath, JSON.stringify(raw), { mode: 0o600 });
+      const oldDate = new Date('2020-01-01T00:00:00.000Z');
+      await fs.utimes(paths.maintenancePath, oldDate, oldDate);
+
+      await assert.rejects(() => acquireMaintenance(paths, { reason: 'contender' }), {
+        code: 'MAINTENANCE',
+      });
+      await assert.rejects(() => recoverStaleMaintenance(paths), {
+        code: 'MAINTENANCE',
+      });
+    } finally {
+      await maint.release();
+    }
+
+    // Simulate a crashed maintenance marker in a mutating phase from an exited PID.
+    const deadPid = await spawnExitedChildPid();
+    await fs.mkdir(paths.dataDir, { recursive: true, mode: 0o700 });
+    await fs.writeFile(
+      paths.maintenancePath,
+      JSON.stringify({
+        version: 1,
+        operationId: 'op-crashed-active',
+        reason: 'restore',
+        phase: 'active',
+        pid: deadPid,
+        starttime: '1',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      }),
+      { mode: 0o600 },
+    );
+
+    // Ordinary startup and non-forced recovery stay fenced.
+    await assert.rejects(() => assertAvailable(paths), { code: 'MAINTENANCE' });
+    await assert.rejects(() => acquireDaemonLock(paths), { code: 'MAINTENANCE' });
+    await assert.rejects(() => recoverStaleMaintenance(paths), { code: 'MAINTENANCE' });
+
+    // Explicit dirty-phase recovery clears the stale fence.
+    const recovered = await recoverStaleMaintenance(paths, { allowDirtyPhase: true });
+    assert.equal(recovered.recovered, true);
+    assert.equal(recovered.previous?.operationId, 'op-crashed-active');
+    await assertAvailable(paths);
+  });
+
+  it('simultaneous daemon lock and maintenance acquisitions never allow both to run unguarded', async () => {
+    const paths = await makePaths();
+    for (let i = 0; i < 6; i += 1) {
+      const [daemonResult, maintResult] = await Promise.allSettled([
+        acquireDaemonLock(paths),
+        acquireMaintenance(paths, { reason: `race-${i}` }),
+      ]);
+
+      if (daemonResult.status === 'fulfilled' && maintResult.status === 'fulfilled') {
+        // If daemon won the lock before maintenance was written, maintenance has not yet acquired
+        // the daemon lock — acquiring daemon lock for maintenance MUST fail with DAEMON_ALREADY_RUNNING
+        // until daemon releases.
+        await assert.rejects(
+          () => acquireDaemonLock(paths, { maintenanceOperationId: maintResult.value.operationId }),
+          { code: 'DAEMON_ALREADY_RUNNING' },
+        );
+        await daemonResult.value.release();
+        const drainedLock = await acquireDaemonLock(paths, {
+          maintenanceOperationId: maintResult.value.operationId,
+        });
+        await drainedLock.release();
+        await maintResult.value.release();
+      } else if (daemonResult.status === 'rejected' && maintResult.status === 'fulfilled') {
+        assert.equal((daemonResult.reason as { code?: string }).code, 'MAINTENANCE');
+        await maintResult.value.release();
+      } else {
+        assert.fail(
+          `Unexpected race outcome: daemon=${daemonResult.status} maint=${maintResult.status}`,
+        );
+      }
     }
   });
 });

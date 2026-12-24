@@ -6,7 +6,7 @@ import {
   type TildeEngine,
 } from '@tilde/core';
 import { createMemoryStore } from '@tilde/linux';
-import { resolveRuntimePaths } from '@tilde/protocol';
+import { assertAvailable, resolveRuntimePaths } from '@tilde/protocol';
 import { acquireDaemonLock, type DaemonLock } from './lock.js';
 import { DAEMON_VERSION } from './rpc.js';
 import {
@@ -65,6 +65,7 @@ async function main(): Promise<void> {
   }
 
   const paths = resolveRuntimePaths(process.env);
+  await assertAvailable(paths);
 
   let lock: DaemonLock;
   try {
@@ -106,6 +107,7 @@ async function main(): Promise<void> {
   process.on('SIGTERM', onSignal);
 
   try {
+    await assertAvailable(paths);
     await assertDaemonSocketAvailable(paths);
 
     const config = createConfigStore(paths);

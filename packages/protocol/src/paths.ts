@@ -17,6 +17,7 @@ export interface RuntimePaths {
   webAccessPath: string;
   webAccessMarkerPath: string;
   webLockPath: string;
+  maintenancePath: string;
 }
 
 export class UnsafePrivateDirError extends Error {
@@ -76,6 +77,7 @@ export function resolveRuntimePaths(
     webAccessPath: path.join(dataDir, 'web-access.sqlite'),
     webAccessMarkerPath: path.join(configDir, 'web-access.json'),
     webLockPath: path.join(socketDir, 'web.lock'),
+    maintenancePath: path.join(dataDir, 'maintenance.lock'),
   };
 }
 

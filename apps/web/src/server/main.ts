@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { validateWebPolicy, type WebPolicy } from './access-policy.js';
-import { resolveRuntimePaths } from '@tilde/protocol';
+import { assertAvailable, resolveRuntimePaths } from '@tilde/protocol';
 import { createWebBridgeServer, type WebBridgeServer } from './server.js';
 
 interface CliOptions {
@@ -90,6 +90,7 @@ async function main(): Promise<void> {
   }
 
   const paths = resolveRuntimePaths(process.env);
+  await assertAvailable(paths);
   const server: WebBridgeServer = createWebBridgeServer({
     paths,
     port: options.port,

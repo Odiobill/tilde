@@ -1,8 +1,10 @@
 export {
   acquireDaemonLock,
+  inspectDaemonLock,
   parseProcStatStarttime,
   type AcquireDaemonLockOptions,
   type DaemonLock,
+  type DaemonLockInspection,
 } from './lock.js';
 export {
   DAEMON_VERSION,

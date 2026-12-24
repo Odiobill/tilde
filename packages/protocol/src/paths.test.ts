@@ -48,6 +48,7 @@ describe('resolveRuntimePaths', () => {
       webAccessPath: '/var/lib/custom-data/tilde/web-access.sqlite',
       webAccessMarkerPath: '/etc/custom-config/tilde/web-access.json',
       webLockPath: '/run/user/1234/tilde/web.lock',
+      maintenancePath: '/var/lib/custom-data/tilde/maintenance.lock',
     });
   });
 

@@ -11,6 +11,22 @@ export {
   encodeFrame,
 } from './framing.js';
 export {
+  MaintenanceError,
+  acquireMaintenance,
+  assertAvailable,
+  isMaintenanceError,
+  readMaintenanceMarker,
+  recoverStaleMaintenance,
+  type AcquireMaintenanceOptions,
+  type AssertAvailableOptions,
+  type MaintenanceInspection,
+  type MaintenanceLease,
+  type MaintenanceMarker,
+  type MaintenancePhase,
+  type MaintenanceRecoveryResult,
+  type RecoverMaintenanceOptions,
+} from './maintenance.js';
+export {
   UnsafePrivateDirError,
   ensurePrivateDir,
   resolveRuntimePaths,

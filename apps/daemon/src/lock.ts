@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { isPidAlive } from '@tilde/linux';
 import {
+  assertAvailable,
   ensurePrivateDir,
   UnsafePrivateDirError,
   type RuntimePaths,
@@ -16,7 +17,13 @@ export interface DaemonLock {
 
 export interface AcquireDaemonLockOptions {
   pid?: number;
+  maintenanceOperationId?: string;
 }
+
+export type DaemonLockInspection =
+  | { status: 'missing' }
+  | { status: 'live'; pid: number; starttime: string }
+  | { status: 'stale' };
 
 interface LockFilePayload {
   pid: number;
@@ -150,11 +157,7 @@ async function tryCreateLock(targetPath: string, content: string): Promise<boole
 
 async function inspectLockFile(
   filePath: string,
-): Promise<
-  | { status: 'missing' }
-  | { status: 'live'; pid: number }
-  | { status: 'stale' }
-> {
+): Promise<DaemonLockInspection> {
   let stats;
   try {
     stats = await fs.lstat(filePath);
@@ -194,10 +197,17 @@ async function inspectLockFile(
 
   const currentStarttime = await readProcStarttime(payload.pid);
   if (currentStarttime !== undefined && payload.starttime === currentStarttime) {
-    return { status: 'live', pid: payload.pid };
+    return { status: 'live', pid: payload.pid, starttime: payload.starttime };
   }
 
   return { status: 'stale' };
+}
+
+/**
+ * Inspects the persistent data-root daemon lock without modifying it.
+ */
+export async function inspectDaemonLock(paths: RuntimePaths): Promise<DaemonLockInspection> {
+  return await inspectLockFile(path.join(paths.dataDir, LOCK_FILENAME));
 }
 
 function buildLockHandle(
@@ -258,13 +268,29 @@ export async function acquireDaemonLock(
     throw new RangeError(`Invalid daemon lock pid: ${pid}`);
   }
 
+  const maintenanceCheck = options?.maintenanceOperationId
+    ? { expectedOperationId: options.maintenanceOperationId }
+    : undefined;
+  await assertAvailable(paths, maintenanceCheck);
+
   await ensurePrivateDir(paths.dataDir);
   const lockPath = path.join(paths.dataDir, LOCK_FILENAME);
   const starttime = (await readProcStarttime(pid)) ?? '';
   const payloadText = JSON.stringify({ pid, starttime });
 
+  const finalizeLock = async (): Promise<DaemonLock> => {
+    const handle = buildLockHandle(lockPath, pid, starttime);
+    try {
+      await assertAvailable(paths, maintenanceCheck);
+      return handle;
+    } catch (err) {
+      await handle.release().catch(() => undefined);
+      throw err;
+    }
+  };
+
   if (await tryCreateLock(lockPath, payloadText)) {
-    return buildLockHandle(lockPath, pid, starttime);
+    return await finalizeLock();
   }
 
   const initialStatus = await inspectLockFile(lockPath);
@@ -275,7 +301,7 @@ export async function acquireDaemonLock(
   // If the previous lock vanished between open/link and inspection, retry directly once.
   if (initialStatus.status === 'missing') {
     if (await tryCreateLock(lockPath, payloadText)) {
-      return buildLockHandle(lockPath, pid, starttime);
+      return await finalizeLock();
     }
     const rechecked = await inspectLockFile(lockPath);
     if (rechecked.status === 'live') {
@@ -303,7 +329,7 @@ export async function acquireDaemonLock(
           await unlinkIfExists(lockPath);
         }
         if (await tryCreateLock(lockPath, payloadText)) {
-          return buildLockHandle(lockPath, pid, starttime);
+          return await finalizeLock();
         }
         const after = await inspectLockFile(lockPath);
         if (after.status === 'live') {
@@ -326,7 +352,7 @@ export async function acquireDaemonLock(
 
     if (reapStatus.status === 'missing') {
       if (await tryCreateLock(lockPath, payloadText)) {
-        return buildLockHandle(lockPath, pid, starttime);
+        return await finalizeLock();
       }
       const after = await inspectLockFile(lockPath);
       if (after.status === 'live') {

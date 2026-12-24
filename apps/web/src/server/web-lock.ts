@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import { connect, createServer } from 'node:net';
-import { ensurePrivateDir, type RuntimePaths } from '@tilde/protocol';
+import { assertAvailable, ensurePrivateDir, type RuntimePaths } from '@tilde/protocol';
 import { readWebState, removeWebState } from './state-file.js';
 import type { AccessStore } from './access-store.js';
 
@@ -59,7 +59,18 @@ async function clearStaleState(paths: RuntimePaths): Promise<void> {
   await removeWebState(paths, state.pid);
 }
 
-export async function acquireWebLock(paths: RuntimePaths): Promise<() => Promise<void>> {
+export interface AcquireWebLockOptions {
+  maintenanceOperationId?: string;
+}
+
+export async function acquireWebLock(
+  paths: RuntimePaths,
+  options?: AcquireWebLockOptions,
+): Promise<() => Promise<void>> {
+  const maintenanceCheck = options?.maintenanceOperationId
+    ? { expectedOperationId: options.maintenanceOperationId }
+    : undefined;
+  await assertAvailable(paths, maintenanceCheck);
   await ensurePrivateDir(paths.socketDir);
   await ensurePrivateDir(paths.dataDir);
   // A Linux abstract socket serializes stale-file replacement and also covers
@@ -68,6 +79,7 @@ export async function acquireWebLock(paths: RuntimePaths): Promise<() => Promise
   const guards: ReturnType<typeof createServer>[] = [];
   const closeGuards = () => { for (const guard of guards) guard.close(); };
   const file = paths.webLockPath;
+  let wrotePayload: string | undefined;
   try {
     const names = new Set<string>();
     for (const dir of [paths.dataDir, paths.socketDir]) {
@@ -99,7 +111,9 @@ export async function acquireWebLock(paths: RuntimePaths): Promise<() => Promise
     try {
       await fs.writeFile(temp, payload, { flag: 'wx', mode: 0o600 });
       await fs.rename(temp, file);
+      wrotePayload = payload;
     } finally { await fs.unlink(temp).catch(() => undefined); }
+    await assertAvailable(paths, maintenanceCheck);
     let released = false;
     return async () => {
       if (released) return;
@@ -109,6 +123,11 @@ export async function acquireWebLock(paths: RuntimePaths): Promise<() => Promise
       } finally { closeGuards(); }
     };
   } catch (error) {
+    if (wrotePayload !== undefined) {
+      try {
+        if (await inspect(file) === wrotePayload) await fs.unlink(file);
+      } catch { /* preserve original error */ }
+    }
     closeGuards();
     throw error;
   }

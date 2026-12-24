@@ -5,7 +5,7 @@ import http from 'node:http';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { isPidAlive } from '@tilde/linux';
-import { ensurePrivateDir, type RuntimePaths } from '@tilde/protocol';
+import { assertAvailable, ensurePrivateDir, type RuntimePaths } from '@tilde/protocol';
 import {
   createWebBridgeServer,
   resolveWebPolicy,
@@ -620,6 +620,10 @@ export async function runWebCommand(
 
   if (cmd.action === 'status') {
     return await runStatus(ctx, cmd.json);
+  }
+
+  if (cmd.action !== 'stop' && cmd.action !== 'disable') {
+    await assertAvailable(ctx.paths);
   }
 
   if (cmd.action === 'setup-code' || cmd.action === 'reset-password') {
