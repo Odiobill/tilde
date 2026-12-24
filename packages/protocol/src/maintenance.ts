@@ -303,7 +303,15 @@ async function atomicReplace(targetPath: string, content: string): Promise<void>
   }
 }
 
-async function inspectMaintenanceFile(filePath: string): Promise<MaintenanceInspection> {
+export interface InspectMaintenanceOptions {
+  isProcessAlive?: (pid: number) => boolean;
+  readProcessStarttime?: (pid: number) => Promise<string | undefined>;
+}
+
+async function inspectMaintenanceFile(
+  filePath: string,
+  options?: InspectMaintenanceOptions,
+): Promise<MaintenanceInspection> {
   let stats;
   try {
     stats = await fs.lstat(filePath);
@@ -355,12 +363,23 @@ async function inspectMaintenanceFile(filePath: string): Promise<MaintenanceInsp
     return { status: 'stale', marker, reason: 'boot_changed' };
   }
 
-  if (!isProcessAlive(marker.pid)) {
+  const checkAlive = options?.isProcessAlive ?? isProcessAlive;
+  const readStart = options?.readProcessStarttime ?? readProcessStarttime;
+
+  if (!checkAlive(marker.pid)) {
     return { status: 'stale', marker, reason: 'pid_exited' };
   }
 
-  const currentStarttime = await readProcessStarttime(marker.pid);
-  if (currentStarttime !== undefined && currentStarttime === marker.starttime) {
+  const currentStarttime = await readStart(marker.pid);
+  if (currentStarttime === undefined) {
+    // Re-check liveness: if the PID is still alive (e.g., restricted /proc or EPERM),
+    // fail closed as live rather than misclassifying as stale.
+    if (checkAlive(marker.pid)) {
+      return { status: 'live', marker };
+    }
+    return { status: 'stale', marker, reason: 'pid_exited' };
+  }
+  if (currentStarttime === marker.starttime) {
     // Live owner confirmed by PID + kernel starttime (never broken by age).
     return { status: 'live', marker };
   }
@@ -371,8 +390,11 @@ async function inspectMaintenanceFile(filePath: string): Promise<MaintenanceInsp
 /**
  * Inspects the persistent data-root maintenance marker without mutating it.
  */
-export async function readMaintenanceMarker(paths: RuntimePaths): Promise<MaintenanceInspection> {
-  return await inspectMaintenanceFile(paths.maintenancePath);
+export async function readMaintenanceMarker(
+  paths: RuntimePaths,
+  options?: InspectMaintenanceOptions,
+): Promise<MaintenanceInspection> {
+  return await inspectMaintenanceFile(paths.maintenancePath, options);
 }
 
 /**

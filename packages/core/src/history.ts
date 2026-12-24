@@ -83,6 +83,7 @@ interface LogicalMessageUnit {
   endEntryId: number;
   row: MessageRow;
   rawTextEntryId?: number;
+  rawTextExtraEntryIds?: number[];
   rawContentText: string;
   rawActivityOutputs: Map<string, { entryId: number; text: string }>;
 }
@@ -222,6 +223,7 @@ function buildLogicalUnitsFromEntries(
   let pendingTimestamp: string | undefined;
   let pendingAssistantId: number | undefined;
   let pendingCommentary = '';
+  let pendingCommentaryEntryIds: number[] = [];
 
   const maybeExternalizeContent = (
     text: string,
@@ -229,6 +231,7 @@ function buildLogicalUnitsFromEntries(
     source: 'entry_text' | 'entry_tool_result',
     maxInlineBytes: number = INLINE_TEXT_MAX_BYTES,
     previewBytes: number = INLINE_PREVIEW_BYTES,
+    extraEntryIds?: readonly number[],
   ): { text: string; ref?: ReturnType<typeof buildContentRef> } => {
     if (!needsExternalization(text, maxInlineBytes)) {
       return { text };
@@ -239,6 +242,9 @@ function buildLogicalUnitsFromEntries(
       conversationId,
       source,
       sourceId: String(entryId),
+      ...(extraEntryIds && extraEntryIds.length > 0
+        ? { extraSourceIds: extraEntryIds.map(String) }
+        : {}),
       revision,
       totalBytes,
     });
@@ -254,8 +260,22 @@ function buildLogicalUnitsFromEntries(
     }
     const endId = pendingEndId ?? pendingAssistantId ?? pendingStartId ?? 0;
     const startId = pendingStartId ?? endId;
-    const contentSourceId = pendingAssistantId ?? endId;
-    const externalized = maybeExternalizeContent(pendingCommentary, contentSourceId, 'entry_text');
+    const contentSourceId =
+      pendingCommentaryEntryIds.length > 0
+        ? pendingCommentaryEntryIds[pendingCommentaryEntryIds.length - 1]!
+        : (pendingAssistantId ?? endId);
+    const extraIds =
+      pendingCommentaryEntryIds.length > 1
+        ? pendingCommentaryEntryIds.slice(0, -1)
+        : undefined;
+    const externalized = maybeExternalizeContent(
+      pendingCommentary,
+      contentSourceId,
+      'entry_text',
+      INLINE_TEXT_MAX_BYTES,
+      INLINE_PREVIEW_BYTES,
+      extraIds,
+    );
     const rawActivityOutputs = new Map<string, { entryId: number; text: string }>();
     for (const act of pendingActivities) {
       const raw = activityRawByCallId.get(act.id);
@@ -268,6 +288,7 @@ function buildLogicalUnitsFromEntries(
       startEntryId: startId,
       endEntryId: endId,
       rawTextEntryId: contentSourceId,
+      ...(extraIds && extraIds.length > 0 ? { rawTextExtraEntryIds: extraIds } : {}),
       rawContentText: pendingCommentary,
       rawActivityOutputs,
       row: {
@@ -290,6 +311,7 @@ function buildLogicalUnitsFromEntries(
     pendingTimestamp = undefined;
     pendingAssistantId = undefined;
     pendingCommentary = '';
+    pendingCommentaryEntryIds = [];
   };
 
   for (const entry of entriesAsc) {
@@ -339,6 +361,7 @@ function buildLogicalUnitsFromEntries(
         pendingTimestamp = createdAt;
         if (text.length > 0) {
           pendingCommentary = pendingCommentary ? `${pendingCommentary}\n${text}` : text;
+          pendingCommentaryEntryIds.push(entryNum);
         }
         for (const call of toolCalls) {
           const activity: ActivityRow = {
@@ -369,8 +392,23 @@ function buildLogicalUnitsFromEntries(
         pendingCommentary && content
           ? `${pendingCommentary}\n${content}`
           : content || pendingCommentary;
-      // When commentary wasn't combined with a separate entry, entryNum holds the full content verbatim.
-      const externalized = maybeExternalizeContent(fullContent, entryNum, 'entry_text');
+      // Record every contributing commentary entry ID so `content.read` reproduces fullContent verbatim.
+      const primarySourceId =
+        content.length > 0
+          ? entryNum
+          : (pendingCommentaryEntryIds[pendingCommentaryEntryIds.length - 1] ?? entryNum);
+      const extraSourceIds =
+        content.length > 0
+          ? [...pendingCommentaryEntryIds]
+          : pendingCommentaryEntryIds.slice(0, -1);
+      const externalized = maybeExternalizeContent(
+        fullContent,
+        primarySourceId,
+        'entry_text',
+        INLINE_TEXT_MAX_BYTES,
+        INLINE_PREVIEW_BYTES,
+        extraSourceIds,
+      );
 
       const rawActivityOutputs = new Map<string, { entryId: number; text: string }>();
       for (const act of pendingActivities) {
@@ -383,7 +421,8 @@ function buildLogicalUnitsFromEntries(
       units.push({
         startEntryId: startId,
         endEntryId: entryNum,
-        rawTextEntryId: entryNum,
+        rawTextEntryId: primarySourceId,
+        ...(extraSourceIds.length > 0 ? { rawTextExtraEntryIds: extraSourceIds } : {}),
         rawContentText: fullContent,
         rawActivityOutputs,
         row: {
@@ -406,6 +445,7 @@ function buildLogicalUnitsFromEntries(
       pendingTimestamp = undefined;
       pendingAssistantId = undefined;
       pendingCommentary = '';
+      pendingCommentaryEntryIds = [];
       continue;
     }
 
@@ -486,6 +526,7 @@ function buildLogicalUnitsFromEntries(
 function compactMessageRow(
   unit: LogicalMessageUnit,
   codec: OpaqueTokenCodec,
+  maxBytes?: number,
 ): MessageRow {
   const row: MessageRow = {
     ...unit.row,
@@ -502,6 +543,9 @@ function compactMessageRow(
           conversationId: row.conversationId,
           source: 'entry_text',
           sourceId: String(unit.rawTextEntryId),
+          ...(unit.rawTextExtraEntryIds && unit.rawTextExtraEntryIds.length > 0
+            ? { extraSourceIds: unit.rawTextExtraEntryIds.map(String) }
+            : {}),
           revision: computeEntryRevision(row.conversationId, unit.rawTextEntryId),
           totalBytes,
         });
@@ -525,6 +569,19 @@ function compactMessageRow(
               totalBytes,
             });
         }
+      }
+    }
+    if (maxBytes !== undefined && Buffer.byteLength(JSON.stringify(row), 'utf8') > maxBytes) {
+      for (const act of row.activities) {
+        if (act.output && act.output.length > 120) {
+          act.output = truncateUtf8Preview(act.output, 120, 240);
+        }
+        if (act.title.length > 160) {
+          act.title = truncateUtf8Preview(act.title, 160, 320);
+        }
+      }
+      while (row.activities.length > 1 && Buffer.byteLength(JSON.stringify(row), 'utf8') > maxBytes) {
+        row.activities.pop();
       }
     }
   }
@@ -796,7 +853,7 @@ export async function pageConversationMessages(
           break;
         }
         // First item alone exceeds budget: compact previews so page ALWAYS makes forward progress.
-        candidate = compactMessageRow(unit, deps.codec);
+        candidate = compactMessageRow(unit, deps.codec, Math.max(1024, budgetBytes - usedBytes));
         itemBytes = Buffer.byteLength(JSON.stringify(candidate), 'utf8') + 1;
       }
 
@@ -821,7 +878,7 @@ export async function pageConversationMessages(
           droppedNewer = true;
           break;
         }
-        candidate = compactMessageRow(unit, deps.codec);
+        candidate = compactMessageRow(unit, deps.codec, Math.max(1024, budgetBytes - usedBytes));
         itemBytes = Buffer.byteLength(JSON.stringify(candidate), 'utf8') + 1;
       }
 
@@ -1054,6 +1111,27 @@ export function pageConversationPlans(
       }
       row = buildBoundedPlanRow(plan, deps.codec, true);
       rowBytes = Buffer.byteLength(JSON.stringify(row), 'utf8') + 1;
+      const remainingBudget = Math.max(1024, budgetBytes - usedBytes);
+      if (rowBytes > remainingBudget && row.steps.length > 0) {
+        const shrunkSteps = row.steps.map((s) => {
+          if (s.kind === 'shell') {
+            return { ...s, command: truncateUtf8Preview(s.command, 120, 240) };
+          }
+          if (s.kind === 'write_file') {
+            return { ...s, content: truncateUtf8Preview(s.content, 120, 240) };
+          }
+          return {
+            ...s,
+            oldText: truncateUtf8Preview(s.oldText, 80, 160),
+            newText: truncateUtf8Preview(s.newText, 80, 160),
+          };
+        });
+        row = { ...row, steps: shrunkSteps };
+        while (row.steps.length > 1 && Buffer.byteLength(JSON.stringify(row), 'utf8') + 1 > remainingBudget) {
+          row = { ...row, steps: row.steps.slice(0, Math.max(1, Math.floor(row.steps.length / 2))) };
+        }
+        rowBytes = Buffer.byteLength(JSON.stringify(row), 'utf8') + 1;
+      }
     }
     items.push(row);
     usedBytes += rowBytes;

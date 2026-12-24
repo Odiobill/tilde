@@ -1630,6 +1630,8 @@ export async function createTildeEngine(
     tracked.catch(() => undefined);
   }
 
+  let backgroundBackfillPromise: Promise<void> | undefined;
+
   async function runProjectionBackfill(
     activeHarness: Harness,
     backfillOptions?: BackfillOptions & { reset?: boolean },
@@ -1637,17 +1639,30 @@ export async function createTildeEngine(
     if (!projector) {
       return { processed: 0 };
     }
-    const groupedPlans = await groupPlans();
     return await projector.backfill(
       async (cursorRaw, limit) => {
+        if (closing) {
+          return { items: [] };
+        }
         const piCursor = cursorRaw ? JSON.parse(cursorRaw) : undefined;
         const page = await activeHarness.commit(
           async (tx) => await tx.scanConversations({}, limit, piCursor),
           BACKGROUND_CONTEXT,
         );
+        const batchIds = new Set(page.items.map((rec) => String(rec.id)));
+        const batchPlans =
+          batchIds.size > 0
+            ? (await planStore.list()).filter((p) => batchIds.has(p.conversationId))
+            : [];
+        const plansByConv = new Map<string, PlanCheckPayload[]>();
+        for (const p of batchPlans) {
+          const list = plansByConv.get(p.conversationId);
+          if (list) list.push(p);
+          else plansByConv.set(p.conversationId, [p]);
+        }
         const items = await Promise.all(
           page.items.map(async (rec) => {
-            const plans = groupedPlans.get(String(rec.id)) ?? [];
+            const plans = plansByConv.get(String(rec.id)) ?? [];
             const summary = await buildSummary(activeHarness, rec.id, plans);
             return { summary, plans };
           }),
@@ -1942,10 +1957,21 @@ export async function createTildeEngine(
           }
         }
 
-        // Synchronize derived workspace projections (read-only over Pi Durable + PlanStore).
+        // Synchronize derived workspace projections: run first bounded batch synchronously so
+        // ordinary histories are immediately ready, and continue large histories asynchronously
+        // without blocking startup (with `indexing: true` exposed until complete).
         const cp = workspace?.getCheckpoint('workspace_projections');
         if (!cp || cp.status !== 'complete') {
-          await runProjectionBackfill(openedHarness, { reset: !cp });
+          await runProjectionBackfill(openedHarness, { reset: !cp, batchSize: 100, maxBatches: 1 });
+          if (projector?.indexing && !closing) {
+            backgroundBackfillPromise = (async () => {
+              while (projector?.indexing && !closing) {
+                await new Promise<void>((resolve) => setImmediate(resolve));
+                if (closing) break;
+                await runProjectionBackfill(openedHarness, { batchSize: 100, maxBatches: 1 });
+              }
+            })().catch(() => undefined);
+          }
         }
       } catch (err) {
         await engine.close().catch(() => undefined);
@@ -1973,6 +1999,11 @@ export async function createTildeEngine(
           state.observation?.detach();
         }
         observedConversations.clear();
+
+        if (backgroundBackfillPromise) {
+          await backgroundBackfillPromise.catch(() => undefined);
+          backgroundBackfillPromise = undefined;
+        }
 
         if (harness) {
           await harness.close(BACKGROUND_CONTEXT).catch(() => undefined);
@@ -2227,13 +2258,33 @@ export async function createTildeEngine(
         if (!/^\d+$/.test(token.sourceId)) {
           throw new InvalidContentRefError('Invalid entry reference ID');
         }
+        const extraIds = token.extraSourceIds ?? [];
+        for (const extraId of extraIds) {
+          if (!/^\d+$/.test(extraId)) {
+            throw new InvalidContentRefError('Invalid extra entry reference ID');
+          }
+        }
         const entryNum = Number(token.sourceId);
         const expectedRevision = computeEntryRevision(params.conversationId, entryNum);
         if (expectedRevision !== token.revision) {
           throw new InvalidContentRefError('Entry reference revision mismatch');
         }
-        const cacheKey = `${params.conversationId}:${token.source}:${token.sourceId}:${token.revision}`;
+        const cacheKey = `${params.conversationId}:${token.source}:${extraIds.join(',')}:${token.sourceId}:${token.revision}`;
         const buf = await getCachedOrLoad(cacheKey, async () => {
+          if (token.source === 'entry_text' && extraIds.length > 0) {
+            const parts: string[] = [];
+            for (const idStr of [...extraIds, token.sourceId]) {
+              const e = await readSingleEntry(conversation, Number(idStr) as EntryId);
+              if (!e) {
+                throw new InvalidContentRefError('Referenced entry no longer exists');
+              }
+              const t = extractEntryTextForRef(e, 'entry_text', historyHelpers);
+              if (t.length > 0) {
+                parts.push(t);
+              }
+            }
+            return parts.join('\n');
+          }
           const entry = await readSingleEntry(conversation, entryNum as EntryId);
           if (!entry) {
             throw new InvalidContentRefError('Referenced entry no longer exists');
@@ -2372,12 +2423,14 @@ export async function createTildeEngine(
         );
 
         const requestId = sendOptions?.requestId;
+        // Hash only explicit caller inputs so changing global/conversation defaults after commit
+        // never triggers a false REQUEST_CONFLICT on retry.
         const fingerprint =
           requestId !== undefined
             ? computeRequestFingerprint({
                 content,
-                providerId,
-                modelId,
+                providerId: sendOptions?.providerId,
+                modelId: sendOptions?.modelId,
                 contextRevision: sendOptions?.contextRevision,
               })
             : undefined;
@@ -2385,10 +2438,19 @@ export async function createTildeEngine(
         // Recover already-accepted submissions BEFORE any metadata or model mutations.
         if (requestId !== undefined && fingerprint !== undefined) {
           const existingRecord = submissions!.getRecord(conversationId, requestId);
-          if (existingRecord && existingRecord.fingerprint !== '' && existingRecord.fingerprint !== fingerprint) {
-            throw new RequestConflictError(
-              `Request ID "${requestId}" was already used with different content or destination`,
-            );
+          if (existingRecord) {
+            if (existingRecord.fingerprint === '') {
+              // Lookup-recovered row with unknown original payload: fail closed on sendMessage retries
+              // unless verified, preventing silent collision with a different payload.
+              throw new RequestConflictError(
+                `Request ID "${requestId}" was already accepted with an unverified original payload; use submissions.lookup to inspect`,
+              );
+            }
+            if (existingRecord.fingerprint !== fingerprint) {
+              throw new RequestConflictError(
+                `Request ID "${requestId}" was already used with different content or destination`,
+              );
+            }
           }
 
           const existingPiSub = storage

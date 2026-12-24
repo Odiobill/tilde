@@ -49,6 +49,8 @@ export interface ContentTokenPayload {
   conversationId: string;
   source: ContentSourceKind;
   sourceId: string;
+  /** Ordered earlier entry IDs whose commentary text precedes `sourceId` (joined with '\n'). */
+  extraSourceIds?: string[];
   stepIndex?: number;
   field?: PlanStepField;
   revision: Revision;
@@ -153,6 +155,7 @@ export function buildContentRef(
     conversationId: string;
     source: ContentSourceKind;
     sourceId: string;
+    extraSourceIds?: string[];
     stepIndex?: number;
     field?: PlanStepField;
     revision: Revision;
@@ -164,6 +167,9 @@ export function buildContentRef(
     conversationId: descriptor.conversationId,
     source: descriptor.source,
     sourceId: descriptor.sourceId,
+    ...(descriptor.extraSourceIds && descriptor.extraSourceIds.length > 0
+      ? { extraSourceIds: descriptor.extraSourceIds }
+      : {}),
     ...(descriptor.stepIndex !== undefined ? { stepIndex: descriptor.stepIndex } : {}),
     ...(descriptor.field !== undefined ? { field: descriptor.field } : {}),
     revision: descriptor.revision,

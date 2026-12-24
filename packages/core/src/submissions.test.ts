@@ -279,4 +279,91 @@ describe('Submission deduplication and acknowledgement recovery', () => {
     );
     assert.equal(providerCalls, 0);
   });
+
+  it('recovers a committed requestId even after the default model changes and rejects conflicting payload after lookup recovery', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({ defaultProvider: 'faux-m', defaultModel: 'faux-m-1' });
+    const auth = createAuthManager({ paths, config });
+    const memory = createMemoryStore(paths.memoryPath);
+
+    let providerCalls = 0;
+    const faux = fauxProvider({
+      provider: 'faux-m',
+      models: [
+        { id: 'faux-m-1', name: 'Model 1' },
+        { id: 'faux-m-2', name: 'Model 2' },
+      ],
+    });
+    const next = (): AssistantMessage => {
+      providerCalls += 1;
+      faux.appendResponses([next]);
+      return fauxAssistantMessage('done');
+    };
+    faux.setResponses([next]);
+    const models = createModels();
+    models.setProvider(faux.provider);
+
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => models,
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    const conv = await engine.createConversation({ title: 'Model Switch Retry' });
+    const done = waitForRunCompleted(engine, conv.id);
+    const first = await engine.sendMessage(conv.id, 'keep same text', {
+      requestId: 'req-model-retry',
+    });
+    await done;
+    assert.equal(providerCalls, 1);
+
+    // Change global default model after commit; retrying the same requestId without explicit model
+    // must still resolve to the original submissionId (no false REQUEST_CONFLICT).
+    await config.update({ defaultModel: 'faux-m-2' });
+    const retried = await engine.sendMessage(conv.id, 'keep same text', {
+      requestId: 'req-model-retry',
+    });
+    assert.equal(retried.submissionId, first.submissionId);
+    assert.equal(providerCalls, 1);
+
+    // Simulate missing workspace submission_requests row -> lookupSubmission recovers from Pi with
+    // empty fingerprint -> subsequent sendMessage with a different payload must reject (REQUEST_CONFLICT).
+    await engine.close();
+    const { openWorkspace } = await import('./workspace.js');
+    const ws = openWorkspace(paths);
+    ws.transaction((db) => {
+      db.prepare('DELETE FROM submission_requests WHERE request_id = ?').run('req-model-retry');
+    });
+    ws.close();
+
+    const engine2 = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => models,
+    });
+    enginesToClose.push(engine2);
+    await engine2.start();
+
+    const looked = await engine2.lookupSubmission(conv.id, 'req-model-retry');
+    assert.equal(looked.state, 'accepted');
+    assert.equal(looked.submissionId, first.submissionId);
+
+    await assert.rejects(
+      () =>
+        engine2.sendMessage(conv.id, 'COMPLETELY DIFFERENT PAYLOAD', {
+          requestId: 'req-model-retry',
+        }),
+      (err: unknown) => err instanceof RequestConflictError && err.code === 'REQUEST_CONFLICT',
+    );
+    assert.equal(providerCalls, 1);
+  });
 });

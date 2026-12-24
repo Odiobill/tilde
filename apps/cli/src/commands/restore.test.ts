@@ -87,4 +87,84 @@ describe('tilde restore command', () => {
     assert.notEqual(webCode, ExitCode.Ok);
     assert.match(s4.readErr(), /restore|claim|reconfigure/i);
   });
+
+  it('recovers an interrupted restore, dirty maintenance lock, and legacy plan boot checkpoint via CLI', async () => {
+    const { root, paths, env: baseEnv } = await makeTempPaths();
+    const binDir = path.join(root, 'bin');
+    await fs.mkdir(binDir, { recursive: true });
+    await fs.writeFile(path.join(binDir, 'systemctl'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    const env = { ...baseEnv, PATH: `${binDir}:${process.env.PATH ?? '/usr/bin:/bin'}` };
+
+    cleanups.push(async () => {
+      await stopDaemon({ paths, env, timeoutMs: 3000 }).catch(() => undefined);
+      await fs.rm(root, { recursive: true, force: true });
+    });
+
+    await fs.mkdir(paths.dataDir, { recursive: true, mode: 0o700 });
+    await fs.mkdir(paths.configDir, { recursive: true, mode: 0o700 });
+    await fs.writeFile(paths.memoryPath, '# Old memory\n', { mode: 0o600 });
+
+    const { captureSnapshot, restoreSnapshot, PlanStore } = await import('@tilde/linux');
+    const snap = path.join(root, 'snap-rec');
+    await captureSnapshot(paths, snap, 'backup');
+
+    // 1. Trigger crash between data and config roots, then recover via `tilde restore --recover`.
+    await assert.rejects(
+      () =>
+        restoreSnapshot(snap, paths, {
+          onCrashBetweenDataAndConfig: () => {
+            throw new Error('SIMULATED_CLI_CRASH');
+          },
+        }),
+      /SIMULATED_CLI_CRASH/,
+    );
+    const sRec = makeMemoryStreams();
+    const recCode = await runCli(
+      ['restore', '--recover'],
+      createCliContext({ env, paths, stdout: sRec.stdout, stderr: sRec.stderr }),
+    );
+    assert.equal(recCode, ExitCode.Ok, sRec.readErr());
+    assert.equal(await fs.readFile(paths.memoryPath, 'utf8'), '# Old memory\n');
+
+    // 2. Write a stale dirty maintenance lock, then clear via `tilde restore --recover --allow-dirty`.
+    await fs.writeFile(
+      paths.maintenancePath,
+      JSON.stringify({
+        version: 1,
+        operationId: 'op-cli-dirty',
+        reason: 'backup',
+        phase: 'active',
+        pid: 999999,
+        starttime: '1',
+        createdAt: '2026-12-20T00:00:00.000Z',
+        updatedAt: '2026-12-20T00:00:00.000Z',
+      }),
+      { mode: 0o600 },
+    );
+    const sMaint = makeMemoryStreams();
+    const maintCode = await runCli(
+      ['restore', '--recover', '--allow-dirty'],
+      createCliContext({ env, paths, stdout: sMaint.stdout, stderr: sMaint.stderr }),
+    );
+    assert.equal(maintCode, ExitCode.Ok, sMaint.readErr());
+
+    // 3. Record quiesced boot checkpoint for an interrupted legacy plan via `tilde backup --checkpoint-plan <id>`.
+    const planStore = new PlanStore(paths.runsDir);
+    const created = await planStore.create({
+      conversationId: '2',
+      summary: 'Legacy interrupted plan',
+      requiresRoot: true,
+      steps: [{ kind: 'shell', command: 'echo hi' }],
+    });
+    await planStore.transition(created.planId, 'pending', { status: 'interrupted', decision: 'proceed' });
+
+    const sCp = makeMemoryStreams();
+    const cpCode = await runCli(
+      ['backup', '--checkpoint-plan', created.planId],
+      createCliContext({ env, paths, stdout: sCp.stdout, stderr: sCp.stderr }),
+    );
+    assert.equal(cpCode, ExitCode.Ok, sCp.readErr());
+    const reloaded = await planStore.get(created.planId);
+    assert.ok(reloaded?.launch?.quiescedBootId, 'Expected quiescedBootId recorded by CLI');
+  });
 });

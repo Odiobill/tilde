@@ -289,5 +289,19 @@ describe('checkSnapshot and restoreSnapshot', () => {
     await assert.rejects(() => recoverInterruptedRestore(dstPaths), RestoreInterruptedError);
     // Journal must remain in place so startup stays fenced.
     await assert.rejects(() => assertRestoreNotPending(dstPaths), RestoreInterruptedError);
+
+    // Tampered journal dataManaged containing traversal path must be rejected before deleting outside root.
+    const outsideSentinel = path.join(path.dirname(dstPaths.dataDir), 'outside-sentinel.txt');
+    await fs.writeFile(outsideSentinel, 'do-not-delete', { mode: 0o600 });
+    const tamperedJournal = JSON.parse(await fs.readFile(restoreJournalPath(dstPaths), 'utf8')) as {
+      dataManaged: string[];
+      dataPrevDir: string;
+    };
+    await fs.mkdir(tamperedJournal.dataPrevDir, { recursive: true, mode: 0o700 });
+    tamperedJournal.dataManaged = ['../outside-sentinel.txt'];
+    await fs.writeFile(restoreJournalPath(dstPaths), JSON.stringify(tamperedJournal), { mode: 0o600 });
+
+    await assert.rejects(() => recoverInterruptedRestore(dstPaths), RestoreInterruptedError);
+    assert.equal(await fs.readFile(outsideSentinel, 'utf8'), 'do-not-delete');
   });
 });

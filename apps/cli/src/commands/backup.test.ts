@@ -118,4 +118,35 @@ describe('tilde backup command', () => {
     assert.equal(statusAfter.pid, originalPid);
     await assert.rejects(() => fs.lstat(targetDir), { code: 'ENOENT' });
   });
+
+  it('refuses existing backup destination without stopping a running daemon', async () => {
+    const { root, paths, env: baseEnv } = await makeTempPaths();
+    const binDir = path.join(root, 'bin');
+    await fs.mkdir(binDir, { recursive: true });
+    await fs.writeFile(path.join(binDir, 'systemctl'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    const env = { ...baseEnv, PATH: `${binDir}:${process.env.PATH ?? '/usr/bin:/bin'}` };
+
+    cleanups.push(async () => {
+      await stopDaemon({ paths, env, timeoutMs: 3000 }).catch(() => undefined);
+      await fs.rm(root, { recursive: true, force: true });
+    });
+
+    const started = await ensureDaemon({ paths, env });
+    const originalPid = started.pid;
+
+    const existingDir = path.join(root, 'already-exists');
+    await fs.mkdir(existingDir, { recursive: true, mode: 0o700 });
+
+    const streams = makeMemoryStreams();
+    const code = await runCli(
+      ['backup', existingDir],
+      createCliContext({ env, paths, stdout: streams.stdout, stderr: streams.stderr }),
+    );
+    assert.notEqual(code, ExitCode.Ok);
+    assert.match(streams.readErr(), /existing destination/i);
+
+    const statusAfter = await getDaemonStatus(paths, env);
+    assert.equal(statusAfter.running, true);
+    assert.equal(statusAfter.pid, originalPid);
+  });
 });

@@ -103,12 +103,12 @@ describe('upgrade fixture seeding', () => {
       await restoreSnapshot(target, restoredPaths, { currentBootId: 'boot-2' });
 
       const cfg = createConfigStore(restoredPaths);
+      // Restoring a verified 0.2.x backup must allow normal daemon/engine startup WITHOUT manual legacyPreflightVerified override!
       const eng = await createTildeEngine({
         paths: restoredPaths,
         config: cfg,
         auth: createAuthManager({ paths: restoredPaths, config: cfg }),
         memory: createMemoryStore(restoredPaths.memoryPath),
-        legacyPreflightVerified: true,
       });
       try {
         await eng.start();

@@ -46,9 +46,94 @@ function eventConversationId(event: DaemonEvent): string | undefined {
   return event.conversationId;
 }
 
+function exceedsLiveBound(text: string): boolean {
+  if (Buffer.byteLength(text, 'utf8') > INLINE_TEXT_MAX_BYTES) {
+    return true;
+  }
+  return Buffer.byteLength(JSON.stringify(text), 'utf8') > INLINE_TEXT_MAX_BYTES * 2;
+}
+
+function boundLiveString(text: string, maxRaw = INLINE_PREVIEW_BYTES): string {
+  if (!exceedsLiveBound(text) && Buffer.byteLength(text, 'utf8') <= maxRaw) {
+    return text;
+  }
+  return truncateUtf8Preview(text, maxRaw, maxRaw * 2);
+}
+
+const MAX_LIVE_PLAN_STEPS = 50;
+const LIVE_PLAN_STEP_FIELD_BYTES = 2048;
+
+function boundPlanForLiveEvent(
+  plan: Extract<DaemonEvent, { type: 'plan_pending' | 'plan_updated' }>['plan'],
+): Extract<DaemonEvent, { type: 'plan_pending' | 'plan_updated' }>['plan'] {
+  let changed = false;
+  let outputTail = plan.outputTail;
+  if (outputTail && exceedsLiveBound(outputTail)) {
+    outputTail = truncateUtf8Preview(outputTail, INLINE_PREVIEW_BYTES, INLINE_PREVIEW_BYTES * 2);
+    changed = true;
+  }
+  let summary = plan.summary;
+  if (exceedsLiveBound(summary)) {
+    summary = boundLiveString(summary, LIVE_PLAN_STEP_FIELD_BYTES);
+    changed = true;
+  }
+  let error = plan.error;
+  if (error && exceedsLiveBound(error)) {
+    error = boundLiveString(error, LIVE_PLAN_STEP_FIELD_BYTES);
+    changed = true;
+  }
+  const sourceSteps =
+    plan.steps.length > MAX_LIVE_PLAN_STEPS
+      ? ((changed = true), plan.steps.slice(0, MAX_LIVE_PLAN_STEPS))
+      : plan.steps;
+  const boundedSteps = sourceSteps.map((step) => {
+    if (step.kind === 'shell') {
+      if (Buffer.byteLength(step.command, 'utf8') > LIVE_PLAN_STEP_FIELD_BYTES || exceedsLiveBound(step.command)) {
+        changed = true;
+        return { ...step, command: boundLiveString(step.command, LIVE_PLAN_STEP_FIELD_BYTES) };
+      }
+      return step;
+    }
+    if (step.kind === 'write_file') {
+      if (Buffer.byteLength(step.content, 'utf8') > LIVE_PLAN_STEP_FIELD_BYTES || exceedsLiveBound(step.content)) {
+        changed = true;
+        return { ...step, content: boundLiveString(step.content, LIVE_PLAN_STEP_FIELD_BYTES) };
+      }
+      return step;
+    }
+    if (step.kind === 'edit_file') {
+      const oldOver =
+        Buffer.byteLength(step.oldText, 'utf8') > LIVE_PLAN_STEP_FIELD_BYTES || exceedsLiveBound(step.oldText);
+      const newOver =
+        Buffer.byteLength(step.newText, 'utf8') > LIVE_PLAN_STEP_FIELD_BYTES || exceedsLiveBound(step.newText);
+      if (oldOver || newOver) {
+        changed = true;
+        return {
+          ...step,
+          oldText: oldOver ? boundLiveString(step.oldText, LIVE_PLAN_STEP_FIELD_BYTES) : step.oldText,
+          newText: newOver ? boundLiveString(step.newText, LIVE_PLAN_STEP_FIELD_BYTES) : step.newText,
+        };
+      }
+      return step;
+    }
+    return step;
+  });
+
+  if (!changed) {
+    return plan;
+  }
+  return {
+    ...plan,
+    summary,
+    ...(outputTail !== undefined ? { outputTail } : {}),
+    ...(error !== undefined ? { error } : {}),
+    steps: boundedSteps,
+  };
+}
+
 function boundEventContent(event: DaemonEvent): DaemonEvent {
   if (event.type === 'text_delta') {
-    if (Buffer.byteLength(event.delta, 'utf8') > INLINE_TEXT_MAX_BYTES) {
+    if (exceedsLiveBound(event.delta)) {
       return {
         ...event,
         delta: truncateUtf8Preview(event.delta, INLINE_PREVIEW_BYTES, INLINE_PREVIEW_BYTES * 2),
@@ -57,7 +142,7 @@ function boundEventContent(event: DaemonEvent): DaemonEvent {
     return event;
   }
   if (event.type === 'activity_output') {
-    if (Buffer.byteLength(event.chunk, 'utf8') > INLINE_TEXT_MAX_BYTES) {
+    if (exceedsLiveBound(event.chunk)) {
       return {
         ...event,
         chunk: truncateUtf8Preview(event.chunk, INLINE_PREVIEW_BYTES, INLINE_PREVIEW_BYTES * 2),
@@ -66,7 +151,7 @@ function boundEventContent(event: DaemonEvent): DaemonEvent {
     return event;
   }
   if (event.type === 'activity_completed' && event.activity.output) {
-    if (Buffer.byteLength(event.activity.output, 'utf8') > INLINE_TEXT_MAX_BYTES) {
+    if (exceedsLiveBound(event.activity.output)) {
       return {
         ...event,
         activity: {
@@ -81,21 +166,28 @@ function boundEventContent(event: DaemonEvent): DaemonEvent {
     }
     return event;
   }
-  if (event.type === 'plan_pending' || event.type === 'plan_updated') {
-    if (
-      event.plan.outputTail &&
-      Buffer.byteLength(event.plan.outputTail, 'utf8') > INLINE_TEXT_MAX_BYTES
-    ) {
+  if (event.type === 'run_completed' && event.message) {
+    if (exceedsLiveBound(event.message.content)) {
       return {
         ...event,
-        plan: {
-          ...event.plan,
-          outputTail: truncateUtf8Preview(
-            event.plan.outputTail,
+        message: {
+          ...event.message,
+          content: truncateUtf8Preview(
+            event.message.content,
             INLINE_PREVIEW_BYTES,
             INLINE_PREVIEW_BYTES * 2,
           ),
         },
+      };
+    }
+    return event;
+  }
+  if (event.type === 'plan_pending' || event.type === 'plan_updated') {
+    const boundedPlan = boundPlanForLiveEvent(event.plan);
+    if (boundedPlan !== event.plan) {
+      return {
+        ...event,
+        plan: boundedPlan,
       };
     }
     return event;

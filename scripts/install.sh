@@ -130,15 +130,23 @@ if [ "$PRINT_UNIT" -eq 1 ]; then
 fi
 
 # Refuse bypassing offline backup on populated legacy 0.2.x installations.
-if [ -n "${HOME:-}" ]; then
-  TILDE_DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/tilde"
-  TILDE_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/tilde"
-  if [ -e "$TILDE_DATA_DIR/state.sqlite" ] && [ ! -e "$TILDE_CONFIG_DIR/workspace-manifest.json" ] && [ "${TILDE_BACKUP_VERIFIED:-0}" != "1" ]; then
-    printf 'install.sh: found an existing Tilde 0.2.x data root at %s without a 0.3.0 workspace manifest.\n' "$TILDE_DATA_DIR" >&2
-    printf 'Create and verify an offline backup first (for example: tilde backup <dir> && tilde restore --check <dir>),\n' >&2
-    printf 'then re-run with TILDE_BACKUP_VERIFIED=1 once your backup is confirmed.\n' >&2
-    exit 1
-  fi
+TILDE_DATA_DIR=""
+TILDE_CONFIG_DIR=""
+if [ -n "${XDG_DATA_HOME:-}" ]; then
+  TILDE_DATA_DIR="$XDG_DATA_HOME/tilde"
+elif [ -n "${HOME:-}" ]; then
+  TILDE_DATA_DIR="$HOME/.local/share/tilde"
+fi
+if [ -n "${XDG_CONFIG_HOME:-}" ]; then
+  TILDE_CONFIG_DIR="$XDG_CONFIG_HOME/tilde"
+elif [ -n "${HOME:-}" ]; then
+  TILDE_CONFIG_DIR="$HOME/.config/tilde"
+fi
+if [ -n "$TILDE_DATA_DIR" ] && [ -e "$TILDE_DATA_DIR/state.sqlite" ] && [ -n "$TILDE_CONFIG_DIR" ] && [ ! -e "$TILDE_CONFIG_DIR/workspace-manifest.json" ] && [ "${TILDE_BACKUP_VERIFIED:-0}" != "1" ]; then
+  printf 'install.sh: found an existing Tilde 0.2.x data root at %s without a 0.3.0 workspace manifest.\n' "$TILDE_DATA_DIR" >&2
+  printf 'Create and verify an offline backup first (for example: tilde backup <dir> && tilde restore --check <dir>),\n' >&2
+  printf 'then re-run with TILDE_BACKUP_VERIFIED=1 once your backup is confirmed.\n' >&2
+  exit 1
 fi
 
 print_node_hints() {

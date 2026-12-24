@@ -183,5 +183,12 @@ describe('captureSnapshot', () => {
         (f) => f.root === 'config' && f.relativePath === 'web-access.json',
       ),
     );
+
+    // 5. Corrupt web-access.sqlite fails closed in backup mode instead of silently dropping webPolicySummary.
+    await fs.writeFile(paths.webAccessPath, 'not-a-valid-sqlite-file', { mode: 0o600 });
+    await assert.rejects(
+      () => captureSnapshot(paths, path.join(root, 'corrupt-web-backup'), 'backup'),
+      /SNAPSHOT_INTEGRITY_FAILED/,
+    );
   });
 });

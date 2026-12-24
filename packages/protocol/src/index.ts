@@ -19,6 +19,7 @@ export {
   recoverStaleMaintenance,
   type AcquireMaintenanceOptions,
   type AssertAvailableOptions,
+  type InspectMaintenanceOptions,
   type MaintenanceInspection,
   type MaintenanceLease,
   type MaintenanceMarker,

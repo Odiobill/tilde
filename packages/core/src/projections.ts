@@ -51,6 +51,7 @@ export interface BackfillBatchItem {
 export interface BackfillOptions {
   batchSize?: number;
   abortAfterBatches?: number;
+  maxBatches?: number;
 }
 
 export interface WorkspaceProjector {
@@ -103,68 +104,72 @@ function deriveConversationFlags(
   return { needsAttention, isActive };
 }
 
+export function deriveTasksFromPlans(
+  summary: ConversationSummary,
+  plans: readonly PlanCheckPayload[],
+): TaskRow[] {
+  if (plans.length === 0) {
+    return [];
+  }
+
+  const allPlanIds = plans.map((p) => p.planId);
+  return plans.map((plan) => {
+    let state: TaskAttentionState;
+    let needsAttention = false;
+
+    if (plan.status === 'pending') {
+      state = 'approval_needed';
+      needsAttention = true;
+    } else if (plan.status === 'awaiting_elevation') {
+      state = 'auth_needed';
+      needsAttention = true;
+    } else if (
+      plan.status === 'interrupted' &&
+      (plan.exitCode === null || plan.exitCode === undefined)
+    ) {
+      state = 'outcome_unknown';
+      needsAttention = true;
+    } else if (plan.status === 'running') {
+      state = 'running';
+    } else if (plan.status === 'failed') {
+      state = 'failed';
+    } else if (plan.status === 'skipped') {
+      state = 'completed_with_warnings';
+    } else {
+      state = 'completed';
+    }
+
+    return {
+      taskKey: `${summary.id}:plan:${plan.planId}`,
+      conversationId: summary.id,
+      title: summary.title,
+      state,
+      needsAttention,
+      activePlanId: plan.planId,
+      planIds: allPlanIds,
+      ...(plan.outcomeState ? { outcomeState: plan.outcomeState } : {}),
+      ...(plan.writerState ? { writerState: plan.writerState } : {}),
+      startedAt: plan.createdAt,
+      updatedAt: plan.updatedAt,
+      ...(plan.completedAt ? { completedAt: plan.completedAt } : {}),
+      latestEvent: plan.summary,
+    };
+  });
+}
+
 export function deriveTaskFromPlans(
   summary: ConversationSummary,
   plans: readonly PlanCheckPayload[],
 ): TaskRow | undefined {
-  if (plans.length === 0) {
-    return undefined;
-  }
-
-  const planIds = plans.map((p) => p.planId);
-  const pendingPlan = plans.findLast((p) => p.status === 'pending');
-  const authPlan = plans.findLast((p) => p.status === 'awaiting_elevation');
-  const runningPlan = plans.findLast((p) => p.status === 'running');
-  const unknownPlan = plans.findLast(
-    (p) => p.status === 'interrupted' && (p.exitCode === null || p.exitCode === undefined),
+  const all = deriveTasksFromPlans(summary, plans);
+  if (all.length === 0) return undefined;
+  return (
+    all.findLast((t) => t.state === 'approval_needed') ??
+    all.findLast((t) => t.state === 'auth_needed') ??
+    all.findLast((t) => t.state === 'outcome_unknown') ??
+    all.findLast((t) => t.state === 'running') ??
+    all[all.length - 1]
   );
-  const latestPlan = plans[plans.length - 1]!;
-
-  let state: TaskAttentionState;
-  let activePlan: PlanCheckPayload | undefined;
-  let needsAttention = false;
-
-  if (pendingPlan) {
-    state = 'approval_needed';
-    activePlan = pendingPlan;
-    needsAttention = true;
-  } else if (authPlan) {
-    state = 'auth_needed';
-    activePlan = authPlan;
-    needsAttention = true;
-  } else if (unknownPlan) {
-    state = 'outcome_unknown';
-    activePlan = unknownPlan;
-    needsAttention = true;
-  } else if (runningPlan) {
-    state = 'running';
-    activePlan = runningPlan;
-  } else if (latestPlan.status === 'failed') {
-    state = 'failed';
-    activePlan = latestPlan;
-  } else if (latestPlan.status === 'skipped') {
-    state = 'completed_with_warnings';
-    activePlan = latestPlan;
-  } else {
-    state = 'completed';
-    activePlan = latestPlan;
-  }
-
-  return {
-    taskKey: `${summary.id}:plan:${activePlan.planId}`,
-    conversationId: summary.id,
-    title: summary.title,
-    state,
-    needsAttention,
-    activePlanId: activePlan.planId,
-    planIds,
-    ...(activePlan.outcomeState ? { outcomeState: activePlan.outcomeState } : {}),
-    ...(activePlan.writerState ? { writerState: activePlan.writerState } : {}),
-    startedAt: activePlan.createdAt,
-    updatedAt: activePlan.updatedAt,
-    ...(activePlan.completedAt ? { completedAt: activePlan.completedAt } : {}),
-    latestEvent: activePlan.summary,
-  };
 }
 
 function isTaskActiveState(state: TaskAttentionState): boolean {
@@ -226,8 +231,19 @@ function upsertConversationRowTx(
     rev,
   );
 
-  const planTask = deriveTaskFromPlans(summary, plans);
-  if (planTask) {
+  // Reconcile every plan row for this conversation so settled plans clear attention immediately
+  // and orphaned plan rows are removed.
+  const planTasks = deriveTasksFromPlans(summary, plans);
+  const activeKeys = new Set(planTasks.map((t) => t.taskKey));
+  const existingPlanRows = db
+    .prepare('SELECT task_key FROM task_projections WHERE conversation_id = ? AND task_key LIKE ?')
+    .all(summary.id, `${summary.id}:plan:%`) as Array<{ task_key: string }>;
+  for (const row of existingPlanRows) {
+    if (!activeKeys.has(row.task_key)) {
+      db.prepare('DELETE FROM task_projections WHERE task_key = ?').run(row.task_key);
+    }
+  }
+  for (const planTask of planTasks) {
     upsertTaskRowTx(db, planTask);
   }
 }
@@ -293,14 +309,12 @@ export function createWorkspaceProjector(
     upsertConversation(summary: ConversationSummary, plans: readonly PlanCheckPayload[]): void {
       workspace.transaction((db) => {
         upsertConversationRowTx(db, summary, plans);
-        bumpGenerationTx(db);
       });
     },
 
     upsertTask(task: TaskRow): void {
       workspace.transaction((db) => {
         upsertTaskRowTx(db, task);
-        bumpGenerationTx(db);
       });
     },
 
@@ -614,6 +628,7 @@ export function createWorkspaceProjector(
       options?: BackfillOptions & { reset?: boolean },
     ): Promise<{ processed: number }> {
       const batchSize = Math.min(Math.max(1, options?.batchSize ?? 25), 100);
+      const maxBatches = options?.maxBatches;
 
       if (options?.reset) {
         workspace.transaction((db) => {
@@ -645,7 +660,6 @@ export function createWorkspaceProjector(
             batch.nextCursor ? 'in_progress' : 'complete',
             now,
           );
-          bumpGenerationTx(db);
         });
 
         processed += batch.items.length;
@@ -657,6 +671,9 @@ export function createWorkspaceProjector(
         }
         if (options?.abortAfterBatches !== undefined && batches >= options.abortAfterBatches) {
           throw new Error('BACKFILL_INTERRUPTED: simulated backfill interruption');
+        }
+        if (maxBatches !== undefined && batches >= maxBatches) {
+          break;
         }
       }
 

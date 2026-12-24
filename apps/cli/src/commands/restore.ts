@@ -1,3 +1,4 @@
+import fs from 'node:fs/promises';
 import path from 'node:path';
 import { acquireDaemonLock, type DaemonLock } from '@tilde/daemon';
 import {
@@ -5,12 +6,14 @@ import {
   checkSnapshot,
   PlanStore,
   readWebRestorePending,
+  recoverInterruptedRestore,
+  restoreJournalPath,
   restoreSnapshot,
   SnapshotBusyError,
   SnapshotValidationError,
 } from '@tilde/linux';
-import { acquireMaintenance } from '@tilde/protocol';
-import { acquireWebLock } from '@tilde/web';
+import { acquireMaintenance, recoverStaleMaintenance } from '@tilde/protocol';
+import { acquireWebLock, WebBusyError } from '@tilde/web';
 import type { CliCommand } from '../args.js';
 import { ensureDaemon, getDaemonStatus, probeHealth, stopDaemon } from '../autostart.js';
 import { connectDaemon } from '../client.js';
@@ -21,36 +24,65 @@ import { inspectExistingBridge, runWebCommand } from './web.js';
 type RestoreCommand = Extract<CliCommand, { kind: 'restore' }>;
 
 async function countActiveDaemonSubmissions(socketPath: string): Promise<number> {
-  let client;
+  const client = await connectDaemon(socketPath, { timeoutMs: 1500 });
   try {
-    client = await connectDaemon(socketPath, { timeoutMs: 500 });
-    const tasks = await client.call('tasks.list', undefined, { timeoutMs: 1000 });
+    const tasks = await client.call('tasks.list', undefined, { timeoutMs: 3000 });
     return tasks.filter(
       (t) =>
         t.status === 'running' ||
         t.status === 'awaiting_plan' ||
         t.status === 'awaiting_elevation',
     ).length;
-  } catch {
-    return 0;
   } finally {
-    client?.close();
+    client.close();
   }
 }
 
+async function hasRestoreJournalFile(filePath: string): Promise<boolean> {
+  return await fs
+    .lstat(filePath)
+    .then(() => true)
+    .catch(() => false);
+}
+
 /**
- * Runs `tilde restore <directory> [--check] [--json]`.
- *
- * - `--check` validates the snapshot without mutating the snapshot or installation.
- * - Full restore validates first, acquires maintenance exclusion and both writer locks,
- *   restores matched `dataDir` + `configDir` generations, and leaves web serving stopped
- *   (requiring explicit host reconfiguration / fresh owner claim when applicable).
+ * Runs `tilde restore <directory> [--check] [--json]` or `tilde restore --recover [--allow-dirty] [--json]`.
  */
 export async function runRestoreCommand(
   ctx: CliContext,
   cmd: RestoreCommand,
 ): Promise<number> {
-  const snapshotDir = path.resolve(cmd.directory);
+  if (cmd.recover) {
+    // 1. Clear stale maintenance lock first if present so interrupted restore recovery can acquire maintenance exclusion.
+    const maintResult = await recoverStaleMaintenance(ctx.paths, {
+      allowDirtyPhase: cmd.allowDirty,
+    });
+    const restoreResult = await recoverInterruptedRestore(ctx.paths);
+
+    if (cmd.json) {
+      ctx.stdout.write(
+        `${JSON.stringify(
+          {
+            ok: true,
+            maintenanceRecovered: maintResult.recovered,
+            restoreRecovered: restoreResult.recovered,
+            restoreAction: restoreResult.action,
+          },
+          null,
+          2,
+        )}\n`,
+      );
+    } else if (maintResult.recovered || restoreResult.recovered) {
+      ctx.stdout.write(
+        `Recovery complete (restore: ${restoreResult.action}, maintenance cleared: ${maintResult.recovered}).\n`,
+      );
+    } else {
+      ctx.stdout.write('No interrupted restore or stale maintenance fence found.\n');
+    }
+    return ExitCode.Ok;
+  }
+
+  const snapshotDir = path.resolve(cmd.directory!);
 
   let manifest;
   try {
@@ -92,15 +124,27 @@ export async function runRestoreCommand(
   const preReadiness = await checkMaintenanceReadiness(planStore);
   if (!preReadiness.ready) {
     const first = preReadiness.blockers[0]!;
+    const hint = first.needsBootCheckpoint
+      ? ` Run 'tilde backup --checkpoint-plan ${first.planId}' and reboot first.`
+      : '';
     ctx.stderr.write(
-      `${ctx.errStyle.accent('tilde:')} cannot restore while plan ${first.planId} needs attention (${first.reason})\n`,
+      `${ctx.errStyle.accent('tilde:')} cannot restore while plan ${first.planId} needs attention (${first.reason}).${hint}\n`,
     );
     return ExitCode.Error;
   }
 
   const daemonHealthBefore = await probeHealth(ctx.paths.socketPath);
   if (daemonHealthBefore) {
-    const activeSubmissions = await countActiveDaemonSubmissions(ctx.paths.socketPath);
+    let activeSubmissions: number;
+    try {
+      activeSubmissions = await countActiveDaemonSubmissions(ctx.paths.socketPath);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      ctx.stderr.write(
+        `${ctx.errStyle.accent('tilde:')} cannot verify active daemon tasks before restore (failing closed): ${msg}\n`,
+      );
+      return ExitCode.Error;
+    }
     if (activeSubmissions > 0) {
       ctx.stderr.write(
         `${ctx.errStyle.accent('tilde:')} cannot restore while ${activeSubmissions} active task(s) are running or awaiting approval\n`,
@@ -123,10 +167,24 @@ export async function runRestoreCommand(
 
   let daemonLock: DaemonLock | undefined;
   let releaseWebLock: (() => Promise<void>) | undefined;
+  let stoppedAnyService = false;
+  let restoreSucceeded = false;
 
   try {
+    // Re-check active tasks under the maintenance fence before stopping daemon.
+    if (await probeHealth(ctx.paths.socketPath)) {
+      const activeLocked = await countActiveDaemonSubmissions(ctx.paths.socketPath);
+      if (activeLocked > 0) {
+        ctx.stderr.write(
+          `${ctx.errStyle.accent('tilde:')} cannot restore while ${activeLocked} active task(s) are running or awaiting approval\n`,
+        );
+        return ExitCode.Error;
+      }
+    }
+
     // 2. Drain running web gateway and daemon cleanly.
     if (webWasRunning) {
+      stoppedAnyService = true;
       if (webWasSystemd) {
         await manageWebService(ctx.env, 'stop');
       } else {
@@ -141,21 +199,35 @@ export async function runRestoreCommand(
       }
     }
 
+    if (daemonWasRunning) {
+      stoppedAnyService = true;
+    }
     await stopDaemon({ paths: ctx.paths, env: ctx.env });
 
     // 3. Acquire both writer locks under our maintenance operation ID.
     daemonLock = await acquireDaemonLock(ctx.paths, {
       maintenanceOperationId: maint.operationId,
     });
-    releaseWebLock = await acquireWebLock(ctx.paths, {
-      maintenanceOperationId: maint.operationId,
-    });
+    try {
+      releaseWebLock = await acquireWebLock(ctx.paths, {
+        maintenanceOperationId: maint.operationId,
+      });
+    } catch (err) {
+      if (err instanceof WebBusyError) {
+        ctx.stderr.write(
+          `${ctx.errStyle.accent('tilde:')} ${err.message} (If tilde-web was started under a different XDG_RUNTIME_DIR, stop it there first.)\n`,
+        );
+        return ExitCode.Error;
+      }
+      throw err;
+    }
 
     await maint.setPhase('active');
 
     await restoreSnapshot(snapshotDir, ctx.paths, {
       maintenanceOperationId: maint.operationId,
     });
+    restoreSucceeded = true;
   } catch (err) {
     if (err instanceof SnapshotBusyError || err instanceof SnapshotValidationError) {
       ctx.stderr.write(`${ctx.errStyle.accent('tilde:')} ${err.message}\n`);
@@ -166,6 +238,27 @@ export async function runRestoreCommand(
     await releaseWebLock?.().catch(() => undefined);
     await daemonLock?.release().catch(() => undefined);
     await maint.release().catch(() => undefined);
+
+    // On pre-mutation failure (no restore journal pending), resume previously running services.
+    if (!restoreSucceeded && stoppedAnyService && !(await hasRestoreJournalFile(restoreJournalPath(ctx.paths)))) {
+      if (daemonWasRunning) {
+        await ensureDaemon({ paths: ctx.paths, env: ctx.env }).catch(() => undefined);
+      }
+      if (webWasRunning) {
+        if (webWasSystemd) {
+          await manageWebService(ctx.env, 'start').catch(() => undefined);
+        } else {
+          await runWebCommand(ctx, {
+            kind: 'web',
+            action: 'start',
+            foreground: false,
+            json: false,
+            local: false,
+            allowInsecureHttp: false,
+          }).catch(() => undefined);
+        }
+      }
+    }
   }
 
   // 4. Explicit restore ALWAYS leaves web serving stopped; restart daemon only if it was running.

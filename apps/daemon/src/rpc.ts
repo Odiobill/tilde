@@ -158,8 +158,13 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+const MAX_REQUEST_ID_BYTES = 1024;
+
 function isValidRequestId(value: unknown): value is string | number {
-  return typeof value === 'string' || (typeof value === 'number' && Number.isFinite(value));
+  if (typeof value === 'string') {
+    return Buffer.byteLength(value, 'utf8') <= MAX_REQUEST_ID_BYTES;
+  }
+  return typeof value === 'number' && Number.isFinite(value);
 }
 
 function optionalParamsObject(params: unknown, method: string): Record<string, unknown> {

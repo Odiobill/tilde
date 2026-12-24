@@ -18,8 +18,8 @@ export type CliCommand =
       foreground: boolean;
       json: boolean;
     })
-  | { kind: 'backup'; directory: string; json: boolean }
-  | { kind: 'restore'; directory: string; check: boolean; json: boolean }
+  | { kind: 'backup'; directory?: string; checkpointPlanId?: string; json: boolean }
+  | { kind: 'restore'; directory?: string; check: boolean; recover: boolean; allowDirty: boolean; json: boolean }
   | { kind: 'help'; topic?: string }
   | { kind: 'version' };
 
@@ -374,6 +374,7 @@ function parseBackup(args: string[]): CliCommand {
   const { values, positionals } = runParseArgs(
     args,
     {
+      'checkpoint-plan': { type: 'string' },
       json: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
@@ -381,6 +382,20 @@ function parseBackup(args: string[]): CliCommand {
   );
   if (values.help) {
     return { kind: 'help', topic: 'backup' };
+  }
+  const checkpointPlanId = values['checkpoint-plan'];
+  if (checkpointPlanId !== undefined) {
+    if (checkpointPlanId.trim().length === 0) {
+      throw new UsageError('backup --checkpoint-plan requires a non-empty plan id');
+    }
+    if (positionals.length > 0) {
+      throw new UsageError('Cannot combine --checkpoint-plan with a target directory');
+    }
+    return {
+      kind: 'backup',
+      checkpointPlanId: checkpointPlanId.trim(),
+      json: Boolean(values.json),
+    };
   }
   if (positionals.length === 0) {
     throw new UsageError('backup requires a target directory');
@@ -400,6 +415,8 @@ function parseRestore(args: string[]): CliCommand {
     args,
     {
       check: { type: 'boolean' },
+      recover: { type: 'boolean' },
+      'allow-dirty': { type: 'boolean' },
       json: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
@@ -408,8 +425,26 @@ function parseRestore(args: string[]): CliCommand {
   if (values.help) {
     return { kind: 'help', topic: 'restore' };
   }
+  if (values.recover) {
+    if (values.check) {
+      throw new UsageError('Cannot combine --recover and --check');
+    }
+    if (positionals.length > 0) {
+      throw new UsageError('Cannot combine --recover with a snapshot directory');
+    }
+    return {
+      kind: 'restore',
+      check: false,
+      recover: true,
+      allowDirty: Boolean(values['allow-dirty']),
+      json: Boolean(values.json),
+    };
+  }
+  if (values['allow-dirty']) {
+    throw new UsageError('--allow-dirty requires --recover');
+  }
   if (positionals.length === 0) {
-    throw new UsageError('restore requires a snapshot directory');
+    throw new UsageError('restore requires a snapshot directory (or --recover)');
   }
   if (positionals.length > 1) {
     throw new UsageError(`Unexpected argument "${positionals[1]}" for restore`);
@@ -418,6 +453,8 @@ function parseRestore(args: string[]): CliCommand {
     kind: 'restore',
     directory: positionals[0]!,
     check: Boolean(values.check),
+    recover: false,
+    allowDirty: false,
     json: Boolean(values.json),
   };
 }
@@ -601,22 +638,27 @@ const TOPIC_HELP: Record<string, string> = {
   ].join('\n'),
   backup: [
     'Usage: tilde backup [options] <directory>',
+    '       tilde backup --checkpoint-plan <plan-id> [--json]',
     '',
     'Create a verified offline backup of Tilde conversations, notes, config, and plan evidence.',
     'Excludes credentials, web login state, locks, and executable launch permits.',
     '',
     'Options:',
-    '      --json               Emit JSON output',
-    '  -h, --help               Show this help',
+    '      --checkpoint-plan <id>  Record a quiesced boot checkpoint for an interrupted legacy plan',
+    '      --json                  Emit JSON output',
+    '  -h, --help                  Show this help',
   ].join('\n'),
   restore: [
     'Usage: tilde restore [options] <directory>',
+    '       tilde restore --recover [--allow-dirty] [--json]',
     '',
     'Check or restore a verified Tilde snapshot across data and config roots.',
     'Explicit restore leaves web serving stopped and requires fresh host claim for network access.',
     '',
     'Options:',
     '      --check              Validate snapshot integrity without modifying anything',
+    '      --recover            Recover an interrupted restore journal or stale maintenance fence',
+    '      --allow-dirty        Allow clearing a stale dirty maintenance lock during --recover',
     '      --json               Emit JSON output',
     '  -h, --help               Show this help',
   ].join('\n'),

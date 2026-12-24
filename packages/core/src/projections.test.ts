@@ -156,7 +156,7 @@ describe('WorkspaceProjector and bounded workspace pages', () => {
     );
     assert.equal(activePage.items.length, 5);
 
-    // Mutation bumps generation and invalidates stale cursor with STALE_CURSOR.
+    // Unrelated live update does NOT invalidate active pagination cursor (keyset pagination continues).
     projector.upsertConversation(
       {
         id: '1',
@@ -168,11 +168,19 @@ describe('WorkspaceProjector and bounded workspace pages', () => {
       },
       [],
     );
+    const secondAfterLiveUpdate = projector.pageConversations(
+      { filter: 'all', cursor: first.later },
+      { epoch: 'epoch-proj-1', sequence: 11 },
+    );
+    assert.ok(secondAfterLiveUpdate.items.length > 0);
+
+    // Rebuilding projections resets generation and invalidates old cursor with STALE_CURSOR.
+    await projector.backfill(async () => ({ items: [] }), { reset: true });
     assert.throws(
       () =>
         projector.pageConversations(
           { filter: 'all', cursor: first.later },
-          { epoch: 'epoch-proj-1', sequence: 11 },
+          { epoch: 'epoch-proj-1', sequence: 12 },
         ),
       { code: 'STALE_CURSOR' },
     );
@@ -242,5 +250,68 @@ describe('WorkspaceProjector and bounded workspace pages', () => {
     assert.equal(attentionTasks.items.length, 1);
     assert.equal(attentionTasks.items[0]?.state, 'approval_needed');
     assert.equal(oversizedFrames, 0);
+  });
+
+  it('clears stale approval_needed rows in task_projections when a plan settles while another plan is pending', async () => {
+    const { paths } = await makeTestEnv();
+    const workspace = openWorkspace(paths);
+    const codec = createOpaqueTokenCodec('epoch-plan-clear');
+    const projector = createWorkspaceProjector(workspace, codec);
+
+    const summary = {
+      id: '2',
+      title: 'Multi-plan chat',
+      status: 'awaiting_plan' as const,
+      createdAt: '2026-12-20T10:00:00.000Z',
+      updatedAt: '2026-12-20T10:01:00.000Z',
+    };
+    const plan1 = {
+      planId: 'plan-1',
+      conversationId: '2',
+      summary: 'First plan',
+      requiresRoot: false,
+      status: 'pending' as const,
+      createdAt: '2026-12-20T10:00:10.000Z',
+      updatedAt: '2026-12-20T10:00:10.000Z',
+      steps: [{ kind: 'shell' as const, command: 'echo 1' }],
+    };
+    const plan2 = {
+      planId: 'plan-2',
+      conversationId: '2',
+      summary: 'Second plan',
+      requiresRoot: false,
+      status: 'pending' as const,
+      createdAt: '2026-12-20T10:00:20.000Z',
+      updatedAt: '2026-12-20T10:00:20.000Z',
+      steps: [{ kind: 'shell' as const, command: 'echo 2' }],
+    };
+
+    projector.upsertConversation(summary, [plan1]);
+    assert.equal(
+      projector.pageTasks({ filter: 'attention' }, { epoch: 'epoch-plan-clear', sequence: 1 }).items
+        .length,
+      1,
+    );
+
+    // Now plan1 settles (completed) while plan2 is pending -> attention must show ONLY plan2!
+    const settledPlan1 = { ...plan1, status: 'completed' as const, updatedAt: '2026-12-20T10:00:30.000Z' };
+    projector.upsertConversation(summary, [settledPlan1, plan2]);
+    const attAfterPlan1 = projector.pageTasks(
+      { filter: 'attention' },
+      { epoch: 'epoch-plan-clear', sequence: 2 },
+    );
+    assert.equal(attAfterPlan1.items.length, 1);
+    assert.equal(attAfterPlan1.items[0]?.activePlanId, 'plan-2');
+
+    // Now plan2 also settles -> attention must be completely empty!
+    const settledPlan2 = { ...plan2, status: 'completed' as const, updatedAt: '2026-12-20T10:00:40.000Z' };
+    projector.upsertConversation({ ...summary, status: 'idle' }, [settledPlan1, settledPlan2]);
+    const attAfterAll = projector.pageTasks(
+      { filter: 'attention' },
+      { epoch: 'epoch-plan-clear', sequence: 3 },
+    );
+    assert.equal(attAfterAll.items.length, 0);
+
+    workspace.close();
   });
 });

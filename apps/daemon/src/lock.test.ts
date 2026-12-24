@@ -402,4 +402,30 @@ describe('acquireDaemonLock', () => {
       }
     }
   });
+
+  it('treats a live maintenance owner with unreadable /proc/<pid>/stat as live (fail closed), never stale', async () => {
+    const paths = await makePaths();
+    await fs.mkdir(paths.dataDir, { recursive: true, mode: 0o700 });
+    await fs.writeFile(
+      paths.maintenancePath,
+      JSON.stringify({
+        version: 1,
+        operationId: 'op-unreadable-proc',
+        reason: 'backup',
+        phase: 'active',
+        pid: process.pid,
+        starttime: '999999999',
+        createdAt: '2026-12-20T00:00:00.000Z',
+        updatedAt: '2026-12-20T00:00:00.000Z',
+      }),
+      { mode: 0o600 },
+    );
+
+    const { readMaintenanceMarker } = await import('@tilde/protocol');
+    const inspected = await readMaintenanceMarker(paths, {
+      isProcessAlive: () => true,
+      readProcessStarttime: async () => undefined,
+    });
+    assert.equal(inspected.status, 'live');
+  });
 });

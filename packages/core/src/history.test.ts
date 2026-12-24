@@ -330,4 +330,105 @@ describe('History paging and content chunking', () => {
     // Offset inside continuation byte throws INVALID_OFFSET.
     assert.throws(() => readUtf8Chunk(sample, 2, 10), { code: 'INVALID_OFFSET' });
   });
+
+  it('preserves pendingCommentary byte-for-byte when reassembling externalized multi-entry assistant turns via content.read', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({ defaultProvider: 'faux-comm', defaultModel: 'faux-comm-model' });
+    const auth = createAuthManager({ paths, config });
+    const memory = createMemoryStore(paths.memoryPath);
+
+    const commentary = `Commentary prefix: ${'C'.repeat(20_000)}`;
+    const finalAnswer = `Final answer suffix: ${'F'.repeat(20_000)}`;
+
+    const models = buildModels('faux-comm', (ctx) => {
+      const last = ctx.messages[ctx.messages.length - 1];
+      if (last?.role === 'user') {
+        return fauxAssistantMessage(
+          [
+            { type: 'text', text: commentary },
+            fauxToolCall('memory_read', {}),
+          ],
+          { stopReason: 'toolUse' },
+        );
+      }
+      return fauxAssistantMessage(finalAnswer);
+    });
+
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => models,
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    const conv = await engine.createConversation({ title: 'Commentary Externalize' });
+    const done = waitForRunCompleted(engine, conv.id);
+    await engine.sendMessage(conv.id, 'trigger commentary + tool + final');
+    await done;
+
+    const page = await engine.pageMessages({ conversationId: conv.id, limit: 10 });
+    const assistantMsg = page.items.find((m) => m.role === 'assistant');
+    assert.ok(assistantMsg?.contentRef, 'Expected combined assistant text to be externalized');
+
+    const expectedFull = `${commentary}\n${finalAnswer}`;
+    assert.equal(assistantMsg.contentRef.totalBytes, Buffer.byteLength(expectedFull, 'utf8'));
+
+    const chunks: string[] = [];
+    let offset = 0;
+    while (true) {
+      const res = await engine.readContent({
+        conversationId: conv.id,
+        ref: assistantMsg.contentRef.ref,
+        offset,
+        limit: MAX_CONTENT_CHUNK_BYTES,
+      });
+      chunks.push(res.text);
+      offset = res.nextOffset;
+      if (res.eof) break;
+    }
+    assert.equal(chunks.join(''), expectedFull);
+  });
+
+  it('bounds a plan with hundreds of steps inside MAX_PAGE_ENVELOPE_BYTES', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    const auth = createAuthManager({ paths, config });
+    const memory = createMemoryStore(paths.memoryPath);
+
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => buildModels('p2', () => fauxAssistantMessage('ok')),
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    const planStore = new PlanStore(paths.runsDir);
+    const manySteps = Array.from({ length: 1500 }, (_, i) => ({
+      kind: 'shell' as const,
+      command: `echo step-${i}-` + 'x'.repeat(2000),
+    }));
+    await planStore.create({
+      conversationId: '2',
+      summary: 'Many steps plan',
+      requiresRoot: false,
+      steps: manySteps,
+    });
+
+    const page = await engine.pagePlans({ conversationId: '2' });
+    assert.equal(page.items.length, 1);
+    const bytes = Buffer.byteLength(JSON.stringify(page), 'utf8');
+    assert.ok(
+      bytes <= MAX_PAGE_ENVELOPE_BYTES,
+      `Expected plans.page with 400 steps to fit within ${MAX_PAGE_ENVELOPE_BYTES}, got ${bytes}`,
+    );
+  });
 });

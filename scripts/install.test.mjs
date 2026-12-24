@@ -403,5 +403,12 @@ test('install.sh refuses to bypass backup on a populated legacy 0.2.x data root'
     const result = runInstall(['--prefix', prefixDir, '--no-systemd'], env);
     assert.notEqual(result.status, 0, 'Expected installer to refuse upgrading populated legacy root without verified backup');
     assert.match(result.stderr, /backup/i);
+
+    // Also refuses when HOME is unset but XDG_DATA_HOME is explicitly provided.
+    const envNoHome = { ...env };
+    delete envNoHome.HOME;
+    const resultNoHome = runInstall(['--prefix', prefixDir, '--no-systemd'], envNoHome);
+    assert.notEqual(resultNoHome.status, 0, 'Expected installer to refuse legacy root even when HOME is unset');
+    assert.match(resultNoHome.stderr, /backup/i);
   });
 });

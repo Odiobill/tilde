@@ -25,6 +25,7 @@ import {
 
 export const RESTORE_JOURNAL_FILENAME = 'restore-journal.json';
 export const WEB_RESTORE_PENDING_FILENAME = 'web-restore-pending.json';
+export const LEGACY_PREFLIGHT_VERIFIED_FILENAME = 'legacy-preflight-verified.json';
 export const SUPPORTED_WORKSPACE_SCHEMA = 1;
 
 export type RestoreJournalPhase =
@@ -125,6 +126,7 @@ const FORBIDDEN_BASENAMES = new Set([
   'maintenance.lock',
   RESTORE_JOURNAL_FILENAME,
   WEB_RESTORE_PENDING_FILENAME,
+  LEGACY_PREFLIGHT_VERIFIED_FILENAME,
 ]);
 
 const MANAGED_DATA_ENTRIES = [
@@ -150,6 +152,9 @@ const MANAGED_CONFIG_ENTRIES = [
   'skills',
   'web-access.json',
 ] as const;
+
+const MANAGED_DATA_SET: ReadonlySet<string> = new Set(MANAGED_DATA_ENTRIES);
+const MANAGED_CONFIG_SET: ReadonlySet<string> = new Set(MANAGED_CONFIG_ENTRIES);
 
 function currentUid(): number {
   return typeof process.getuid === 'function' ? process.getuid() : os.userInfo().uid;
@@ -265,10 +270,10 @@ function toImmutableSqliteUri(filePath: string): string {
   return `file:${encoded}?immutable=1`;
 }
 
-function verifySqliteReadOnly(filePath: string, label: string): void {
+function verifySqliteReadOnly(filePath: string, label: string, immutable = true): void {
   let db: DatabaseSync | undefined;
   try {
-    db = new DatabaseSync(toImmutableSqliteUri(filePath), { readOnly: true });
+    db = new DatabaseSync(immutable ? toImmutableSqliteUri(filePath) : filePath, { readOnly: true });
     db.exec('PRAGMA trusted_schema = OFF;');
     const row = db.prepare('PRAGMA quick_check').get() as { quick_check?: unknown } | undefined;
     if (row?.quick_check !== 'ok') {
@@ -285,10 +290,15 @@ function verifySqliteReadOnly(filePath: string, label: string): void {
   }
 }
 
-function readWebPolicySummarySafe(webAccessPath: string): SnapshotWebPolicySummary | undefined {
+function readWebPolicySummarySafe(
+  webAccessPath: string,
+  immutable = false,
+): SnapshotWebPolicySummary | undefined {
   let db: DatabaseSync | undefined;
   try {
-    db = new DatabaseSync(toImmutableSqliteUri(webAccessPath), { readOnly: true });
+    db = new DatabaseSync(immutable ? toImmutableSqliteUri(webAccessPath) : webAccessPath, {
+      readOnly: true,
+    });
     const row = db.prepare('SELECT json FROM access WHERE id = 1').get() as
       | { json?: unknown }
       | undefined;
@@ -636,7 +646,7 @@ export async function assertRestoreNotPending(paths: RuntimePaths): Promise<void
     throw err;
   }
   throw new RestoreInterruptedError(
-    `An interrupted restore journal exists at ${jPath}. Run recovery before starting Tilde.`,
+    `An interrupted restore journal exists at ${jPath}. Run 'tilde restore --recover' before starting Tilde.`,
   );
 }
 
@@ -931,6 +941,22 @@ export async function restoreSnapshot(
       await writeAtomicJsonFile(webRestorePendingPath(paths), pendingRecord);
     }
 
+    // If restoring a verified legacy 0.2.x snapshot (state.sqlite present, workspace-manifest.json absent),
+    // record a private preflight-verified marker so `openWorkspace` allows clean v1 workspace creation on startup.
+    const restoredStateExists = manifest.files.some(
+      (f) => f.root === 'data' && f.relativePath === 'state.sqlite',
+    );
+    const restoredManifestExists = manifest.files.some(
+      (f) => f.root === 'config' && f.relativePath === 'workspace-manifest.json',
+    );
+    if (restoredStateExists && !restoredManifestExists) {
+      await writeAtomicJsonFile(path.join(paths.configDir, LEGACY_PREFLIGHT_VERIFIED_FILENAME), {
+        verifiedAt: new Date().toISOString(),
+        sourceVersion: manifest.sourceVersion,
+        snapshotMode: manifest.mode,
+      });
+    }
+
     await options?.onCrashBeforeCommit?.();
 
     // 8. Commit and clean up staging, previous generation, and journal.
@@ -1073,18 +1099,34 @@ export async function recoverInterruptedRestore(
       : [...MANAGED_CONFIG_ENTRIES];
 
     for (const name of managedData) {
+      if (typeof name !== 'string' || !MANAGED_DATA_SET.has(name)) {
+        throw new RestoreInterruptedError(
+          `Restore journal contains disallowed dataManaged entry "${String(name)}"; remaining fenced`,
+        );
+      }
+    }
+    for (const name of managedConfig) {
+      if (typeof name !== 'string' || !MANAGED_CONFIG_SET.has(name)) {
+        throw new RestoreInterruptedError(
+          `Restore journal contains disallowed configManaged entry "${String(name)}"; remaining fenced`,
+        );
+      }
+    }
+
+    for (const name of managedData) {
       await fs.rm(path.join(paths.dataDir, name), { recursive: true, force: true });
     }
     for (const name of managedConfig) {
       await fs.rm(path.join(paths.configDir, name), { recursive: true, force: true });
     }
-    // Clear any uncommitted post-restore web claim marker created during 'reconciling'.
+    // Clear any uncommitted post-restore markers created during 'reconciling'.
     await fs.unlink(webRestorePendingPath(paths)).catch(() => undefined);
+    await fs.unlink(path.join(paths.configDir, LEGACY_PREFLIGHT_VERIFIED_FILENAME)).catch(() => undefined);
 
     await moveTopLevelChildren(dataPrevDir, paths.dataDir);
     await moveTopLevelChildren(configPrevDir, paths.configDir);
 
-    // Verify rolled-back SQLite databases are intact before lifting the restore fence.
+    // Verify rolled-back SQLite databases (non-immutable so any WAL sidecars are validated too).
     for (const dbPath of [paths.stateDbPath, paths.workspaceDbPath, paths.webAccessPath]) {
       const exists = await fs
         .lstat(dbPath)
@@ -1092,7 +1134,7 @@ export async function recoverInterruptedRestore(
         .catch(() => false);
       if (exists) {
         try {
-          verifySqliteReadOnly(dbPath, `rolled-back ${path.basename(dbPath)}`);
+          verifySqliteReadOnly(dbPath, `rolled-back ${path.basename(dbPath)}`, false);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           throw new RestoreInterruptedError(

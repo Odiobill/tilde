@@ -443,11 +443,16 @@ export function openWorkspace(
   options?: OpenWorkspaceOptions,
 ): WorkspaceStore {
   assertNotMaintenanceFencedSync(paths, options?.maintenanceOperationId);
+  assertPrivateDirSync(paths.dataDir);
+  assertPrivateDirSync(paths.configDir);
 
   const manifestExists = inspectPrivateFileSync(paths.workspaceManifestPath, 'workspace manifest');
   const dbExists = inspectPrivateFileSync(paths.workspaceDbPath, 'workspace database');
   // state.sqlite is created by Pi Durable inside the 0700 dataDir with process umask.
   const stateExists = inspectPrivateFileSync(paths.stateDbPath, 'state database', false);
+  const preflightMarkerPath = path.join(paths.configDir, 'legacy-preflight-verified.json');
+  const preflightMarkerExists = inspectPrivateFileSync(preflightMarkerPath, 'legacy preflight marker');
+  const preflightVerified = Boolean(options?.legacyPreflightVerified || preflightMarkerExists);
 
   let manifest: WorkspaceManifest | undefined;
   if (manifestExists) {
@@ -475,7 +480,7 @@ export function openWorkspace(
       'WORKSPACE_INCOMPLETE',
       `Workspace database exists at ${paths.workspaceDbPath} without a committed manifest at ${paths.workspaceManifestPath}`,
     );
-  } else if (stateExists && !options?.legacyPreflightVerified) {
+  } else if (stateExists && !preflightVerified) {
     throw new WorkspaceError(
       'LEGACY_PREFLIGHT_REQUIRED',
       `Populated 0.2.x installation detected at ${paths.stateDbPath}; complete verified preflight backup before migrating to workspace schema v${WORKSPACE_SCHEMA_VERSION}`,
@@ -499,7 +504,7 @@ export function openWorkspace(
       operationId,
       createdAt: now,
       updatedAt: now,
-      ...(options?.legacyPreflightVerified ? { legacyPreflightVerified: true } : {}),
+      ...(preflightVerified ? { legacyPreflightVerified: true } : {}),
     };
     writeManifestAtomicallySync(paths.workspaceManifestPath, creatingManifest);
 
@@ -544,6 +549,13 @@ export function openWorkspace(
         updatedAt: new Date().toISOString(),
       };
       writeManifestAtomicallySync(paths.workspaceManifestPath, activeManifest);
+      if (preflightMarkerExists) {
+        try {
+          fs.unlinkSync(preflightMarkerPath);
+        } catch {
+          // Best-effort cleanup once workspace manifest is committed.
+        }
+      }
     } catch (err) {
       db.close();
       throw err;

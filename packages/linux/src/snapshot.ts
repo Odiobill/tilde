@@ -178,8 +178,9 @@ async function assertSafeSourceFile(
 }
 
 function checkpointAndVerifySqlite(dbPath: string, label: string): void {
-  const db = new DatabaseSync(dbPath);
+  let db: DatabaseSync | undefined;
   try {
+    db = new DatabaseSync(dbPath);
     db.exec('PRAGMA busy_timeout = 5000; PRAGMA trusted_schema = OFF;');
     try {
       db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
@@ -190,8 +191,14 @@ function checkpointAndVerifySqlite(dbPath: string, label: string): void {
     if (check?.quick_check !== 'ok') {
       throw new SnapshotIntegrityError(`${label} failed SQLite PRAGMA quick_check`);
     }
+  } catch (err) {
+    if (err instanceof SnapshotIntegrityError) {
+      throw err;
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new SnapshotIntegrityError(`${label} is not a valid SQLite database: ${msg}`);
   } finally {
-    db.close();
+    db?.close();
   }
 }
 
@@ -423,10 +430,9 @@ export async function captureSnapshot(
     const sqlitesToVerify: Array<{ filePath: string; label: string }> = [
       { filePath: paths.stateDbPath, label: 'state.sqlite' },
       { filePath: paths.workspaceDbPath, label: 'workspace.sqlite' },
+      // Always verify web-access.sqlite when present so backup cannot silently drop non-local policy summary.
+      { filePath: paths.webAccessPath, label: 'web-access.sqlite' },
     ];
-    if (mode === 'rollback') {
-      sqlitesToVerify.push({ filePath: paths.webAccessPath, label: 'web-access.sqlite' });
-    }
     for (const item of sqlitesToVerify) {
       const st = await assertSafeSourceFile(item.filePath, expectedUid);
       if (st) {
@@ -527,9 +533,15 @@ export async function captureSnapshot(
       });
     }
 
-    const webPolicySummary = hasWebAccessDb
-      ? readWebPolicySummarySafe(paths.webAccessPath)
-      : undefined;
+    let webPolicySummary: SnapshotWebPolicySummary | undefined;
+    if (hasWebAccessDb) {
+      webPolicySummary = readWebPolicySummarySafe(paths.webAccessPath);
+      if (!webPolicySummary) {
+        throw new SnapshotIntegrityError(
+          'web-access.sqlite exists but its access policy could not be read; refusing fail-open backup',
+        );
+      }
+    }
     const workspaceSchema = await readWorkspaceSchemaSafe(paths.workspaceManifestPath);
     const machineId = await readMachineId();
     const sourceVersion = options?.sourceVersion ?? (await readOwnPackageVersion());
