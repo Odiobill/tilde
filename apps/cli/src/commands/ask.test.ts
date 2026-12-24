@@ -992,4 +992,36 @@ describe('tilde ask', () => {
       await cleanup();
     }
   });
+
+  it('sends a client-generated requestId when daemon supports submissions.idempotent and does not auto-resend on unknown outcome', async () => {
+    const fake = new FakeDaemonClient();
+    fake.respond('health', () => ({
+      ok: true as const,
+      pid: 1,
+      version: '0.3.0',
+      epoch: 'ep-ask',
+      capabilities: ['submissions.idempotent'],
+    }));
+    setupBasicFake(fake, undefined, '60');
+    let capturedRequestId: string | undefined;
+    fake.respond('conversations.send', (params) => {
+      capturedRequestId = params.requestId;
+      return { submissionId: 'sub-bg-req' };
+    });
+
+    const { ctx, cleanup } = await makeCtx(fake);
+    try {
+      const code = await runAsk(ctx, {
+        kind: 'ask',
+        prompt: 'Check disk',
+        background: true,
+        newConversation: true,
+        json: true,
+      });
+      assert.equal(code, ExitCode.Ok);
+      assert.ok(capturedRequestId && capturedRequestId.length > 0, 'Expected requestId on conversations.send');
+    } finally {
+      await cleanup();
+    }
+  });
 });

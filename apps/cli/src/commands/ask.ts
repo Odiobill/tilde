@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {
@@ -21,6 +22,7 @@ import {
   type HandoffRequest,
   type HandoffResult,
 } from '../handoff.js';
+import { detectCliCapabilities } from '../pages.js';
 import { runLinePlanCheck } from '../plan-prompt.js';
 import type { PromptIO } from '../prompts.js';
 
@@ -258,6 +260,10 @@ export async function runAsk(
       return ExitCode.Error;
     }
 
+    const capabilities = await detectCliCapabilities(client);
+    const supportsIdempotent = capabilities.raw.includes('submissions.idempotent');
+    const requestId = supportsIdempotent ? `ask-${crypto.randomUUID()}` : undefined;
+
     const conversationId = await selectConversationId(
       client,
       ctx.paths.dataDir,
@@ -269,6 +275,7 @@ export async function runAsk(
       const { submissionId } = await client.call('conversations.send', {
         conversationId,
         content,
+        ...(requestId !== undefined ? { requestId } : {}),
       });
       if (cmd.json) {
         ctx.stdout.write(`${JSON.stringify({ conversationId, submissionId })}\n`);
@@ -544,6 +551,7 @@ export async function runAsk(
     const sendResult = await client.call('conversations.send', {
       conversationId,
       content,
+      ...(requestId !== undefined ? { requestId } : {}),
     });
     ourSubmissionId = sendResult.submissionId;
 

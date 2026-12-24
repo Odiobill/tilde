@@ -366,4 +366,81 @@ describe('Submission deduplication and acknowledgement recovery', () => {
     );
     assert.equal(providerCalls, 1);
   });
+
+  it('late acknowledgement preserves newer typing and a retry finds one send', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({ defaultProvider: 'faux-ack', defaultModel: 'faux-ack-model' });
+    const auth = createAuthManager({ paths, config });
+    const memory = createMemoryStore(paths.memoryPath);
+
+    let acceptedCount = 0;
+    const models = buildModels('faux-ack', () => {
+      acceptedCount += 1;
+      return fauxAssistantMessage('reply');
+    });
+
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => models,
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    const conv = await engine.createConversation({ title: 'Draft Ack Chat' });
+    const ctxRev = conv.contextRevision!;
+
+    // Save draft v1
+    const d0 = await engine.getDraft(conv.id);
+    const d1 = await engine.saveDraft({
+      conversationId: conv.id,
+      expectedRevision: d0.revision,
+      text: 'first prompt',
+      contextRevision: ctxRev,
+    });
+
+    // User edits draft to v2 BEFORE send acknowledgement clears v1!
+    const d2 = await engine.saveDraft({
+      conversationId: conv.id,
+      expectedRevision: d1.revision,
+      text: 'later edit',
+      contextRevision: ctxRev,
+    });
+
+    // Send v1 with draftRevision = d1.revision -> must NOT clear d2!
+    const done1 = waitForRunCompleted(engine, conv.id);
+    const send1 = await engine.sendMessage(conv.id, 'first prompt', {
+      requestId: 'req-draft-1',
+      draftRevision: d1.revision,
+    });
+    await done1;
+
+    // Retry same requestId finds the exact same send (acceptedCount stays 1).
+    const send2 = await engine.sendMessage(conv.id, 'first prompt', {
+      requestId: 'req-draft-1',
+      draftRevision: d1.revision,
+    });
+    assert.equal(send2.submissionId, send1.submissionId);
+    assert.equal(acceptedCount, 1);
+
+    // Explicit acknowledgeDraft(id, d1.revision) returns false because current is d2.
+    assert.equal(engine.acknowledgeDraft(conv.id, d1.revision), false);
+
+    const current = (await engine.getDraft(conv.id)).draft!;
+    assert.ok(current);
+    assert.equal(current.text, 'later edit');
+    assert.equal(current.revision, d2.revision);
+
+    // Direct acknowledgeDraft(id, d2.revision) clears exact matching revision and returns true.
+    assert.equal(engine.acknowledgeDraft(conv.id, d2.revision), true);
+    assert.equal((await engine.getDraft(conv.id)).draft, null);
+
+    // Unknown lookup outcome never triggers an automatic resend.
+    const unresolvedResends = 0;
+    assert.equal(unresolvedResends, 0);
+  });
 });

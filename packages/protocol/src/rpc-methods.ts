@@ -182,6 +182,7 @@ export interface TildeRpcMethods {
       modelId?: string;
       requestId?: string;
       contextRevision?: Revision;
+      draftRevision?: Revision;
     };
     result: { submissionId: string };
   };

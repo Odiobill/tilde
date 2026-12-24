@@ -21,6 +21,7 @@ export interface ConversationCallbacks {
   onToggleActivity?(activityId: string): void;
   composerDraft?: string;
   onComposerDraftChange?(value: string): void;
+  deferClearOnSubmit?: boolean;
 }
 
 function formatActivityStatus(activity: ActivityItem): string {
@@ -380,7 +381,12 @@ export function createPersistentComposer(
   initialState: WebAppState,
   callbacks: Pick<
     ConversationCallbacks,
-    'onSendMessage' | 'onCancelRun' | 'onSelectModel' | 'composerDraft' | 'onComposerDraftChange'
+    | 'onSendMessage'
+    | 'onCancelRun'
+    | 'onSelectModel'
+    | 'composerDraft'
+    | 'onComposerDraftChange'
+    | 'deferClearOnSubmit'
   >,
 ): PersistentComposerHandle {
   let latestState = initialState;
@@ -405,9 +411,11 @@ export function createPersistentComposer(
       return;
     }
     callbacks.onSendMessage(trimmed);
-    textarea.value = '';
-    callbacks.onComposerDraftChange?.('');
-    resizeTextarea(textarea);
+    if (!callbacks.deferClearOnSubmit) {
+      textarea.value = '';
+      callbacks.onComposerDraftChange?.('');
+      resizeTextarea(textarea);
+    }
   };
 
   textarea.addEventListener('input', () => {
@@ -451,6 +459,10 @@ export function createPersistentComposer(
   });
 
   const actionsContainer = el(doc, 'div', { className: 'composer-actions' }, sendButton);
+  const draftStatusNotice = el(doc, 'p', {
+    className: 'composer-draft-status',
+    attrs: { role: 'status', hidden: true },
+  });
   const archivedNotice = el(doc, 'p', {
     className: 'composer-archived-notice',
     attrs: { role: 'status', hidden: true },
@@ -470,6 +482,7 @@ export function createPersistentComposer(
       },
     },
     archivedNotice,
+    draftStatusNotice,
     textarea,
     el(doc, 'div', { className: 'composer-toolbar' }, modelSelect, actionsContainer),
   );
@@ -485,6 +498,18 @@ export function createPersistentComposer(
       archivedNotice.removeAttribute('hidden');
     } else {
       archivedNotice.setAttribute('hidden', '');
+    }
+
+    if (state.draftUncertainSend) {
+      draftStatusNotice.textContent =
+        'Previous send outcome is unknown — inspect this conversation before sending again.';
+      draftStatusNotice.removeAttribute('hidden');
+    } else if (state.draftPendingSync) {
+      draftStatusNotice.textContent = 'Draft changes pending sync while disconnected.';
+      draftStatusNotice.removeAttribute('hidden');
+    } else {
+      draftStatusNotice.textContent = '';
+      draftStatusNotice.setAttribute('hidden', '');
     }
 
     if (running || archived) {

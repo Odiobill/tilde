@@ -42,6 +42,7 @@ import {
   type CliDaemonCapabilities,
 } from '../pages.js';
 import { ConversationView } from './conversation-view.js';
+import { createTuiDraftController, type TuiDraftController } from './drafts.js';
 import {
   initConversationState,
   prependConversationMessages,
@@ -299,6 +300,8 @@ export class TildeTuiApp {
   private readonly taskBar: TaskBar;
   private readonly editor: Editor;
   private readonly footer: FooterLine;
+  private readonly draftController: TuiDraftController;
+  private activeProvisionalKey: string | undefined;
   private readonly reconnectIntervalMs: number;
   private readonly reconnectTimeoutMs: number;
   private readonly taskRefreshDebounceMs: number;
@@ -365,7 +368,19 @@ export class TildeTuiApp {
     this.editor.onSubmit = (text) => {
       void this.handleSubmit(text);
     };
+    this.editor.onChange = (text) => {
+      this.draftController.setText(this.currentDraftKey(), text);
+    };
     this.footer = new FooterLine(this.theme);
+    this.draftController = createTuiDraftController({
+      isConnected: () => Boolean(this.client) && !this.reconnecting && !this.exiting,
+      supportsDrafts: () => this.capabilities.raw.includes('workspace.drafts'),
+      getDraft: (conversationId) => this.client!.call('drafts.get', { conversationId }),
+      saveDraft: (params) => this.client!.call('drafts.save', params),
+      discardDraft: (params) => this.client!.call('drafts.discard', params),
+      lookupSubmission: (conversationId, requestId) =>
+        this.client!.call('submissions.lookup', { conversationId, requestId }),
+    });
 
     this.tui.addChild(this.header);
     this.tui.addChild(this.view);
@@ -582,6 +597,15 @@ export class TildeTuiApp {
     }
   }
 
+  private currentDraftKey(): string {
+    const id = this.state?.summary.id;
+    if (id) return id;
+    if (!this.activeProvisionalKey) {
+      this.activeProvisionalKey = this.draftController.createProvisionalKey();
+    }
+    return this.activeProvisionalKey;
+  }
+
   private async handleSubmit(rawText: string): Promise<void> {
     const text = rawText.trim();
     if (text.length === 0 || this.exiting) {
@@ -643,12 +667,19 @@ export class TildeTuiApp {
 
     this.clearCancelConfirm();
     const token = this.loadToken;
+    const supportsIdempotent = this.capabilities.raw.includes('submissions.idempotent');
+    let conversationId = this.state?.summary.id;
+    let prepared: { requestId: string; draftRevision?: string } | undefined;
     try {
-      let conversationId = this.state?.summary.id;
       if (!conversationId) {
+        const provKey = this.activeProvisionalKey;
         const created = await client.call('conversations.create', undefined);
         if (this.exiting || token !== this.loadToken) {
           return;
+        }
+        if (provKey) {
+          this.draftController.promoteProvisional(provKey, created.id, created.contextRevision);
+          this.activeProvisionalKey = undefined;
         }
         this.state = initConversationState({
           summary: created,
@@ -661,11 +692,28 @@ export class TildeTuiApp {
         this.requestRender();
       }
 
+      prepared = this.draftController.prepareSend(conversationId, text);
       await client.call('conversations.send', {
         conversationId,
         content: text,
+        ...(supportsIdempotent ? { requestId: prepared.requestId } : {}),
+        ...(supportsIdempotent && prepared.draftRevision !== undefined
+          ? { draftRevision: prepared.draftRevision }
+          : {}),
       });
+      this.draftController.completeSend(conversationId, prepared.requestId);
     } catch (err) {
+      if (conversationId && prepared) {
+        if (this.reconnecting) {
+          this.draftController.markSendUncertain(conversationId, prepared.requestId);
+        } else {
+          this.draftController.failSend(conversationId, prepared.requestId);
+        }
+        this.draftController.setText(conversationId, text);
+        if (this.state?.summary.id === conversationId && this.editor.getText().length === 0) {
+          this.editor.setText(text);
+        }
+      }
       if (!this.exiting && !this.reconnecting) {
         this.footer.setNotice(`Could not send message: ${errorMessage(err)}`);
         this.requestRender();
@@ -974,6 +1022,11 @@ export class TildeTuiApp {
   }
 
   private startNewConversation(): void {
+    const prevId = this.state?.summary.id;
+    if (prevId) {
+      this.draftController.setText(prevId, this.editor.getText());
+      void this.draftController.flush(prevId);
+    }
     this.loadToken += 1;
     this.loadingConversation = false;
     this.loadingEarlier = false;
@@ -982,6 +1035,8 @@ export class TildeTuiApp {
     this.deferredKeys.clear();
     this.clearCancelConfirm();
     this.state = undefined;
+    this.activeProvisionalKey = this.draftController.createProvisionalKey();
+    this.editor.setText('');
     this.syncHeader();
     this.syncView();
     this.syncFocus();
@@ -989,7 +1044,22 @@ export class TildeTuiApp {
   }
 
   async openThread(conversationId: string, anchor?: string): Promise<void> {
+    const prevId = this.state?.summary.id;
+    if (prevId && prevId !== conversationId) {
+      this.draftController.setText(prevId, this.editor.getText());
+      await this.draftController.flush(prevId);
+    }
     await this.loadConversation(conversationId, anchor);
+    if (!this.exiting && this.state?.summary.id === conversationId) {
+      await this.draftController.loadConversation(conversationId, this.state.summary.contextRevision);
+      if (!this.exiting && this.state?.summary.id === conversationId) {
+        const savedText = this.draftController.getText(conversationId);
+        if (this.editor.getText() !== savedText) {
+          this.editor.setText(savedText);
+          this.requestRender();
+        }
+      }
+    }
   }
 
   async loadEarlier(): Promise<void> {
@@ -1569,6 +1639,8 @@ export class TildeTuiApp {
       return;
     }
     this.exiting = true;
+    void this.draftController.flushAll();
+    this.draftController.clearAll();
 
     if (this.taskRefreshTimer !== undefined) {
       clearTimeout(this.taskRefreshTimer);

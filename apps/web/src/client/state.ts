@@ -60,6 +60,8 @@ export interface WebAppState {
   capabilities: string[];
   tasks: TaskSummary[];
   activeConversationId?: string;
+  draftPendingSync: boolean;
+  draftUncertainSend: boolean;
   messages: ClientMessage[];
   messagesEarlier?: string;
   loadingEarlier: boolean;
@@ -109,6 +111,7 @@ export type WebAction =
     }
   | { type: 'capabilities_set'; capabilities: string[] }
   | { type: 'loading_earlier_set'; loading: boolean }
+  | { type: 'draft_status_set'; pendingSync: boolean; uncertainSend: boolean }
   | { type: 'conversation_selected'; conversationId: string | undefined }
   | { type: 'message_appended'; message: ConversationMessage }
   | { type: 'run_error_set'; conversationId?: string; error: string | undefined }
@@ -157,6 +160,8 @@ function createDefaultState(initial?: Partial<WebAppState>): WebAppState {
     capabilities: initial?.capabilities ? [...initial.capabilities] : [],
     tasks: initial?.tasks ? [...initial.tasks] : [],
     activeConversationId: initial?.activeConversationId,
+    draftPendingSync: initial?.draftPendingSync ?? false,
+    draftUncertainSend: initial?.draftUncertainSend ?? false,
     messages: initial?.messages ? [...initial.messages] : [],
     messagesEarlier: initial?.messagesEarlier,
     loadingEarlier: initial?.loadingEarlier ?? false,
@@ -767,6 +772,20 @@ export function reduceState(state: WebAppState, action: WebAction): WebAppState 
       return {
         ...state,
         loadingEarlier: action.loading,
+      };
+    }
+
+    case 'draft_status_set': {
+      if (
+        state.draftPendingSync === action.pendingSync &&
+        state.draftUncertainSend === action.uncertainSend
+      ) {
+        return state;
+      }
+      return {
+        ...state,
+        draftPendingSync: action.pendingSync,
+        draftUncertainSend: action.uncertainSend,
       };
     }
 

@@ -877,11 +877,17 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
         'contextRevision',
         'conversations.send',
       );
+      const draftRevision = optionalNonEmptyString(
+        obj,
+        'draftRevision',
+        'conversations.send',
+      );
       return await deps.engine.sendMessage(conversationId, content, {
         ...(providerId !== undefined ? { providerId } : {}),
         ...(modelId !== undefined ? { modelId } : {}),
         ...(requestId !== undefined ? { requestId } : {}),
         ...(contextRevision !== undefined ? { contextRevision } : {}),
+        ...(draftRevision !== undefined ? { draftRevision } : {}),
       });
     },
     'submissions.lookup': async (params) => {

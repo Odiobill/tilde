@@ -213,6 +213,7 @@ export interface TildeEngine {
   getDraft(conversationId: string): Promise<DraftGetResult>;
   saveDraft(params: DraftSaveParams): Promise<Draft>;
   discardDraft(params: DraftDiscardParams): Promise<{ ok: true }>;
+  acknowledgeDraft(conversationId: string, submittedRevision: string): boolean;
   pageTasks(
     params?: TasksPageParams,
     options?: { envelopeBudgetBytes?: number; stamp?: Stamp },
@@ -228,6 +229,7 @@ export interface TildeEngine {
       modelId?: string;
       requestId?: string;
       contextRevision?: string;
+      draftRevision?: string;
     },
   ): Promise<{ submissionId: string }>;
   lookupSubmission(conversationId: string, requestId: string): Promise<SubmissionLookupResult>;
@@ -2533,6 +2535,25 @@ export async function createTildeEngine(
       };
     },
 
+    acknowledgeDraft(conversationId: string, submittedRevision: string): boolean {
+      assertStarted();
+      if (!drafts) {
+        throw new Error('DraftStore is not initialized');
+      }
+      const res = drafts.acknowledgeDraftWithMeta(conversationId, submittedRevision);
+      if (res.cleared && res.revision && res.editedAt) {
+        emit({
+          type: 'draft_updated',
+          conversationId,
+          revision: res.revision,
+          hasDraft: false,
+          editedAt: res.editedAt,
+          timestamp: nowIso(),
+        });
+      }
+      return res.cleared;
+    },
+
     async lookupSubmission(
       conversationId: string,
       requestId: string,
@@ -2576,6 +2597,7 @@ export async function createTildeEngine(
         modelId?: string;
         requestId?: string;
         contextRevision?: string;
+        draftRevision?: string;
       },
     ): Promise<{ submissionId: string }> {
       const activeHarness = assertStarted();
@@ -2650,10 +2672,36 @@ export async function createTildeEngine(
           if (existingPiSub) {
             const subId = String(existingPiSub.id);
             submissions!.markAccepted(conversationId, requestId, fingerprint, subId);
+            if (sendOptions?.draftRevision && drafts) {
+              const ack = drafts.acknowledgeDraftWithMeta(conversationId, sendOptions.draftRevision);
+              if (ack.cleared && ack.revision && ack.editedAt) {
+                emit({
+                  type: 'draft_updated',
+                  conversationId,
+                  revision: ack.revision,
+                  hasDraft: false,
+                  editedAt: ack.editedAt,
+                  timestamp: nowIso(),
+                });
+              }
+            }
             return { submissionId: subId };
           }
 
           if (existingRecord?.state === 'accepted' && existingRecord.submissionId) {
+            if (sendOptions?.draftRevision && drafts) {
+              const ack = drafts.acknowledgeDraftWithMeta(conversationId, sendOptions.draftRevision);
+              if (ack.cleared && ack.revision && ack.editedAt) {
+                emit({
+                  type: 'draft_updated',
+                  conversationId,
+                  revision: ack.revision,
+                  hasDraft: false,
+                  editedAt: ack.editedAt,
+                  timestamp: nowIso(),
+                });
+              }
+            }
             return { submissionId: existingRecord.submissionId };
           }
         }
@@ -2727,6 +2775,20 @@ export async function createTildeEngine(
 
         if (requestId !== undefined && fingerprint !== undefined) {
           submissions!.markAccepted(conversationId, requestId, fingerprint, submissionId);
+        }
+
+        if (sendOptions?.draftRevision && drafts) {
+          const ack = drafts.acknowledgeDraftWithMeta(conversationId, sendOptions.draftRevision);
+          if (ack.cleared && ack.revision && ack.editedAt) {
+            emit({
+              type: 'draft_updated',
+              conversationId,
+              revision: ack.revision,
+              hasDraft: false,
+              editedAt: ack.editedAt,
+              timestamp: nowIso(),
+            });
+          }
         }
 
         const now = nowIso();

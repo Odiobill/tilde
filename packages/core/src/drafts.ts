@@ -77,7 +77,8 @@ export interface DraftStore {
     conversationId: string;
     expectedRevision: Revision;
   }): { revision: Revision; editedAt: string };
-  acknowledgeDraft(conversationId: string, submittedRevision: Revision): {
+  acknowledgeDraft(conversationId: string, submittedRevision: Revision): boolean;
+  acknowledgeDraftWithMeta(conversationId: string, submittedRevision: Revision): {
     cleared: boolean;
     revision?: Revision;
     editedAt?: string;
@@ -212,7 +213,12 @@ export function createDraftStore(workspace: WorkspaceStore): DraftStore {
       });
     },
 
-    acknowledgeDraft(
+    acknowledgeDraft(conversationId: string, submittedRevision: Revision): boolean {
+      const res = this.acknowledgeDraftWithMeta(conversationId, submittedRevision);
+      return res.cleared;
+    },
+
+    acknowledgeDraftWithMeta(
       conversationId: string,
       submittedRevision: Revision,
     ): { cleared: boolean; revision?: Revision; editedAt?: string } {

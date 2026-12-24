@@ -1,0 +1,444 @@
+import crypto from 'node:crypto';
+import type {
+  Draft,
+  DraftDiscardParams,
+  DraftGetResult,
+  DraftSaveParams,
+  Revision,
+} from '@tilde/protocol';
+
+export const TUI_DRAFT_DEBOUNCE_MS = 500;
+
+export interface TuiDraftConflict {
+  conversationId: string;
+  localText: string;
+  saved: Draft;
+}
+
+export interface TuiDraftControllerDeps {
+  debounceMs?: number;
+  setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  clearTimer?: (id: ReturnType<typeof setTimeout>) => void;
+  isConnected(): boolean;
+  supportsDrafts(): boolean;
+  isPersistenceEnabled?(): boolean;
+  getDraft(conversationId: string): Promise<DraftGetResult>;
+  saveDraft(params: DraftSaveParams): Promise<Draft>;
+  discardDraft(params: DraftDiscardParams): Promise<{ ok: true }>;
+  lookupSubmission(
+    conversationId: string,
+    requestId: string,
+  ): Promise<{ state: 'accepted' | 'unknown' | 'absent'; submissionId?: string }>;
+  onChange?(): void;
+  onConflict?(conflict: TuiDraftConflict): void;
+}
+
+interface Entry {
+  text: string;
+  serverRevision?: Revision;
+  contextRevision?: Revision;
+  dirty: boolean;
+  pendingSync: boolean;
+  saving: boolean;
+  saveSeq: number;
+  timer?: ReturnType<typeof setTimeout>;
+  pendingSend?: {
+    requestId: string;
+    text: string;
+    draftRevision?: Revision;
+    state: 'sending' | 'unknown';
+  };
+  conflict?: TuiDraftConflict;
+}
+
+export interface TuiDraftController {
+  createProvisionalKey(): string;
+  isProvisional(chatKey: string): boolean;
+  getText(chatKey: string): string;
+  setText(chatKey: string, text: string): void;
+  isPendingSync(chatKey: string): boolean;
+  getConflict(chatKey: string): TuiDraftConflict | undefined;
+  loadConversation(conversationId: string, contextRevision?: Revision): Promise<void>;
+  flush(chatKey: string): Promise<void>;
+  flushAll(): Promise<void>;
+  promoteProvisional(
+    provisionalKey: string,
+    conversationId: string,
+    contextRevision?: Revision,
+  ): void;
+  prepareSend(
+    chatKey: string,
+    text: string,
+  ): { requestId: string; draftRevision?: Revision };
+  completeSend(chatKey: string, requestId: string): void;
+  markSendUncertain(chatKey: string, requestId: string): void;
+  failSend(chatKey: string, requestId: string): void;
+  reconcilePendingSend(conversationId: string): Promise<{
+    state: 'accepted' | 'unknown' | 'absent' | 'none';
+    submissionId?: string;
+  }>;
+  discard(chatKey: string): Promise<void>;
+  resolveDraft(
+    conversationId: string,
+    choice: 'mine' | 'saved' | 'copy',
+    saved: Draft,
+  ): void;
+  clearAll(): void;
+}
+
+function isRevisionConflict(err: unknown): boolean {
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    (err as { code?: unknown }).code === 'REVISION_CONFLICT'
+  );
+}
+
+export function createTuiDraftController(deps: TuiDraftControllerDeps): TuiDraftController {
+  const debounceMs = deps.debounceMs ?? TUI_DRAFT_DEBOUNCE_MS;
+  const setTimer = deps.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
+  const clearTimer = deps.clearTimer ?? ((id) => clearTimeout(id));
+  const entries = new Map<string, Entry>();
+  let provCounter = 0;
+
+  const isProvisional = (key: string): boolean => key.startsWith('provisional:');
+  const persistenceAllowed = (): boolean =>
+    deps.supportsDrafts() && (deps.isPersistenceEnabled ? deps.isPersistenceEnabled() : true);
+
+  const getOrCreate = (key: string): Entry => {
+    let e = entries.get(key);
+    if (!e) {
+      e = { text: '', dirty: false, pendingSync: false, saving: false, saveSeq: 0 };
+      entries.set(key, e);
+    }
+    return e;
+  };
+
+  const cancelTimer = (entry: Entry): void => {
+    if (entry.timer !== undefined) {
+      clearTimer(entry.timer);
+      entry.timer = undefined;
+    }
+  };
+
+  const flush = async (chatKey: string): Promise<void> => {
+    if (isProvisional(chatKey)) return;
+    const entry = entries.get(chatKey);
+    if (!entry) return;
+    cancelTimer(entry);
+    if (!entry.dirty || entry.conflict || !persistenceAllowed()) return;
+    if (!deps.isConnected()) {
+      entry.pendingSync = true;
+      deps.onChange?.();
+      return;
+    }
+    if (entry.saving) return;
+
+    const seq = ++entry.saveSeq;
+    const textToSave = entry.text;
+    const expectedRevision = entry.serverRevision ?? `draft:${chatKey}:0`;
+    const contextRevision = entry.contextRevision ?? `ctx:${chatKey}:0`;
+    entry.saving = true;
+
+    try {
+      const saved = await deps.saveDraft({
+        conversationId: chatKey,
+        expectedRevision,
+        text: textToSave,
+        contextRevision,
+      });
+      if (!entries.has(chatKey)) return;
+      entry.saving = false;
+      entry.serverRevision = saved.revision;
+      entry.contextRevision = saved.contextRevision;
+      if (entry.text === textToSave && entry.saveSeq === seq) {
+        entry.dirty = false;
+        entry.pendingSync = false;
+      } else {
+        entry.dirty = true;
+        scheduleSave(chatKey, entry);
+      }
+      deps.onChange?.();
+    } catch (err) {
+      if (!entries.has(chatKey)) return;
+      entry.saving = false;
+      if (isRevisionConflict(err)) {
+        const latest = await deps.getDraft(chatKey).catch(() => undefined);
+        if (!entries.has(chatKey)) return;
+        if (latest?.draft) {
+          entry.serverRevision = latest.revision;
+          entry.conflict = {
+            conversationId: chatKey,
+            localText: entry.text,
+            saved: latest.draft,
+          };
+          deps.onConflict?.(entry.conflict);
+        } else if (latest) {
+          entry.serverRevision = latest.revision;
+          entry.pendingSync = true;
+        }
+        deps.onChange?.();
+        return;
+      }
+      entry.pendingSync = true;
+      deps.onChange?.();
+    }
+  };
+
+  const scheduleSave = (chatKey: string, entry: Entry): void => {
+    if (isProvisional(chatKey) || !persistenceAllowed()) return;
+    cancelTimer(entry);
+    entry.timer = setTimer(() => {
+      entry.timer = undefined;
+      void flush(chatKey);
+    }, debounceMs);
+  };
+
+  return {
+    createProvisionalKey(): string {
+      provCounter += 1;
+      const key = `provisional:${provCounter}`;
+      getOrCreate(key);
+      return key;
+    },
+
+    isProvisional,
+
+    getText(chatKey: string): string {
+      return entries.get(chatKey)?.text ?? '';
+    },
+
+    setText(chatKey: string, text: string): void {
+      const entry = getOrCreate(chatKey);
+      if (entry.text === text) return;
+      entry.text = text;
+      entry.dirty = true;
+      entry.saveSeq += 1;
+      if (!isProvisional(chatKey) && persistenceAllowed()) {
+        if (!deps.isConnected()) {
+          entry.pendingSync = true;
+        }
+        scheduleSave(chatKey, entry);
+      }
+      deps.onChange?.();
+    },
+
+    isPendingSync(chatKey: string): boolean {
+      return Boolean(entries.get(chatKey)?.pendingSync);
+    },
+
+    getConflict(chatKey: string): TuiDraftConflict | undefined {
+      return entries.get(chatKey)?.conflict;
+    },
+
+    async loadConversation(conversationId: string, contextRevision?: Revision): Promise<void> {
+      const entry = getOrCreate(conversationId);
+      if (contextRevision) {
+        entry.contextRevision = contextRevision;
+      }
+      if (!deps.supportsDrafts() || !deps.isConnected()) return;
+      try {
+        const res = await deps.getDraft(conversationId);
+        if (!entries.has(conversationId)) return;
+        const hadLocal = entry.dirty && entry.text.length > 0;
+        if (hadLocal && res.draft && res.draft.text !== entry.text && res.revision !== entry.serverRevision) {
+          entry.serverRevision = res.revision;
+          entry.conflict = {
+            conversationId,
+            localText: entry.text,
+            saved: res.draft,
+          };
+          deps.onConflict?.(entry.conflict);
+          deps.onChange?.();
+          return;
+        }
+        entry.serverRevision = res.revision;
+        if (!entry.dirty) {
+          entry.text = res.draft?.text ?? '';
+          if (res.draft?.contextRevision) {
+            entry.contextRevision = res.draft.contextRevision;
+          }
+          entry.pendingSync = false;
+        }
+        deps.onChange?.();
+      } catch {
+        // Keep local draft on transient fetch error.
+      }
+    },
+
+    flush,
+
+    async flushAll(): Promise<void> {
+      await Promise.all([...entries.keys()].map((k) => flush(k)));
+    },
+
+    promoteProvisional(provisionalKey: string, conversationId: string, contextRevision?: Revision): void {
+      const prov = entries.get(provisionalKey);
+      if (!prov) return;
+      cancelTimer(prov);
+      entries.delete(provisionalKey);
+      const target = getOrCreate(conversationId);
+      target.text = prov.text;
+      target.dirty = prov.dirty;
+      target.pendingSync = prov.pendingSync;
+      target.pendingSend = prov.pendingSend;
+      if (contextRevision) {
+        target.contextRevision = contextRevision;
+      }
+      deps.onChange?.();
+    },
+
+    prepareSend(chatKey: string, text: string): { requestId: string; draftRevision?: Revision } {
+      const entry = getOrCreate(chatKey);
+      cancelTimer(entry);
+      if (
+        entry.pendingSend &&
+        entry.pendingSend.text === text &&
+        entry.pendingSend.state !== 'unknown'
+      ) {
+        return {
+          requestId: entry.pendingSend.requestId,
+          ...(entry.pendingSend.draftRevision !== undefined
+            ? { draftRevision: entry.pendingSend.draftRevision }
+            : {}),
+        };
+      }
+      const requestId = `tui-${crypto.randomUUID()}`;
+      const draftRevision =
+        !isProvisional(chatKey) &&
+        entry.serverRevision &&
+        !entry.serverRevision.includes(':tombstone:') &&
+        entry.serverRevision !== `draft:${chatKey}:0` &&
+        !entry.dirty
+          ? entry.serverRevision
+          : undefined;
+      entry.pendingSend = {
+        requestId,
+        text,
+        ...(draftRevision !== undefined ? { draftRevision } : {}),
+        state: 'sending',
+      };
+      return {
+        requestId,
+        ...(draftRevision !== undefined ? { draftRevision } : {}),
+      };
+    },
+
+    completeSend(chatKey: string, requestId: string): void {
+      const entry = entries.get(chatKey);
+      if (!entry) return;
+      const pending = entry.pendingSend;
+      if (pending && pending.requestId === requestId) {
+        entry.pendingSend = undefined;
+        if (entry.text === pending.text) {
+          cancelTimer(entry);
+          entry.text = '';
+          entry.dirty = false;
+          entry.pendingSync = false;
+        }
+      }
+      deps.onChange?.();
+    },
+
+    markSendUncertain(chatKey: string, requestId: string): void {
+      const entry = entries.get(chatKey);
+      if (!entry || entry.pendingSend?.requestId !== requestId) return;
+      entry.pendingSend = { ...entry.pendingSend, state: 'unknown' };
+      deps.onChange?.();
+    },
+
+    failSend(chatKey: string, requestId: string): void {
+      const entry = entries.get(chatKey);
+      if (!entry) return;
+      if (entry.pendingSend?.requestId === requestId) {
+        entry.pendingSend = undefined;
+      }
+      deps.onChange?.();
+    },
+
+    async reconcilePendingSend(conversationId: string): Promise<{
+      state: 'accepted' | 'unknown' | 'absent' | 'none';
+      submissionId?: string;
+    }> {
+      const entry = entries.get(conversationId);
+      const pending = entry?.pendingSend;
+      if (!entry || !pending) {
+        return { state: 'none' };
+      }
+      try {
+        const res = await deps.lookupSubmission(conversationId, pending.requestId);
+        if (!entries.has(conversationId)) return { state: 'none' };
+        if (res.state === 'accepted') {
+          this.completeSend(conversationId, pending.requestId);
+          return { state: 'accepted', submissionId: res.submissionId };
+        }
+        if (res.state === 'unknown') {
+          entry.pendingSend = { ...pending, state: 'unknown' };
+          deps.onChange?.();
+          return { state: 'unknown' };
+        }
+        entry.pendingSend = undefined;
+        deps.onChange?.();
+        return { state: 'absent' };
+      } catch {
+        return { state: 'unknown' };
+      }
+    },
+
+    async discard(chatKey: string): Promise<void> {
+      const entry = entries.get(chatKey);
+      if (!entry) return;
+      cancelTimer(entry);
+      entry.text = '';
+      entry.dirty = false;
+      entry.pendingSync = false;
+      entry.conflict = undefined;
+      if (!isProvisional(chatKey) && deps.supportsDrafts() && deps.isConnected() && entry.serverRevision) {
+        try {
+          await deps.discardDraft({
+            conversationId: chatKey,
+            expectedRevision: entry.serverRevision,
+          });
+          const latest = await deps.getDraft(chatKey).catch(() => undefined);
+          if (latest && entries.has(chatKey)) {
+            entry.serverRevision = latest.revision;
+          }
+        } catch {
+          // Best-effort discard.
+        }
+      }
+      deps.onChange?.();
+    },
+
+    resolveDraft(conversationId: string, choice: 'mine' | 'saved' | 'copy', saved: Draft): void {
+      const entry = getOrCreate(conversationId);
+      const localText = entry.conflict?.localText ?? entry.text;
+      entry.conflict = undefined;
+      entry.serverRevision = saved.revision;
+      entry.contextRevision = saved.contextRevision;
+      if (choice === 'saved') {
+        cancelTimer(entry);
+        entry.text = saved.text;
+        entry.dirty = false;
+        entry.pendingSync = false;
+      } else if (choice === 'mine') {
+        entry.text = localText;
+        entry.dirty = true;
+        void flush(conversationId);
+      } else {
+        entry.text = `${localText}\n\n---\n${saved.text}`;
+        entry.dirty = true;
+        scheduleSave(conversationId, entry);
+      }
+      deps.onChange?.();
+    },
+
+    clearAll(): void {
+      for (const entry of entries.values()) {
+        cancelTimer(entry);
+      }
+      entries.clear();
+      deps.onChange?.();
+    },
+  };
+}

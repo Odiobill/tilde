@@ -9,6 +9,7 @@ import type {
   TildeEvent,
 } from '@tilde/protocol';
 import { clearElement, el } from './dom.js';
+import { createWebDraftController } from './drafts.js';
 import {
   createPagedThreadController,
   detectCapabilities,
@@ -559,9 +560,48 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
   let searchSeq = 0;
 
   // Local UI state (never stores API keys or session tokens)
-  let composerDraft = '';
   const expandedPlanIds = new Set<string>();
   const expandedActivityIds = new Set<string>();
+
+  let activeProvisionalKey: string | undefined;
+  const activeDraftKey = (): string => {
+    const convId = store.getState().activeConversationId;
+    if (convId) return convId;
+    if (!activeProvisionalKey) {
+      activeProvisionalKey = draftController.createProvisionalKey();
+    }
+    return activeProvisionalKey;
+  };
+
+  let persistentComposerRef: ReturnType<typeof createPersistentComposer> | undefined;
+  const syncActiveDraftToComposer = (): void => {
+    const key = activeDraftKey();
+    persistentComposerRef?.setDraft(draftController.getText(key));
+    store.dispatch({
+      type: 'draft_status_set',
+      pendingSync: draftController.isPendingSync(key),
+      uncertainSend: draftController.hasUncertainSend(key),
+    });
+  };
+
+  const draftController = createWebDraftController({
+    isConnected: () => store.getState().transportStatus === 'connected',
+    supportsDrafts: () => capabilities.raw.includes('workspace.drafts'),
+    getDraft: (conversationId) => transport.call('drafts.get', { conversationId }),
+    saveDraft: (params) => transport.call('drafts.save', params),
+    discardDraft: (params) => transport.call('drafts.discard', params),
+    lookupSubmission: (conversationId, requestId) =>
+      transport.call('submissions.lookup', { conversationId, requestId }),
+    onChange: () => {
+      if (destroyed) return;
+      const key = activeDraftKey();
+      store.dispatch({
+        type: 'draft_status_set',
+        pendingSync: draftController.isPendingSync(key),
+        uncertainSend: draftController.hasUncertainSend(key),
+      });
+    },
+  });
 
   let memoryDraft: string | undefined;
   let memorySaving = false;
@@ -762,7 +802,16 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
   };
 
   const openThread = async (conversationId: string, anchor?: string): Promise<void> => {
+    const prevKey = store.getState().activeConversationId ?? activeProvisionalKey;
+    if (prevKey && prevKey !== conversationId) {
+      await draftController.flush(prevKey);
+    }
     await threadController.openThread(conversationId, anchor);
+    if (destroyed || store.getState().activeConversationId !== conversationId) return;
+    const summary = store.getState().conversations.find((c) => c.id === conversationId);
+    await draftController.loadConversation(conversationId, summary?.contextRevision);
+    if (destroyed || store.getState().activeConversationId !== conversationId) return;
+    syncActiveDraftToComposer();
   };
 
   const loadEarlier = async (): Promise<void> => {
@@ -965,11 +1014,20 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
       (conversations && conversations.length > 0 ? conversations[0]?.id : undefined);
     if (targetConvId) {
       await openThread(targetConvId, preferredAnchor);
+      if (!destroyed && capabilities.raw.includes('submissions.idempotent')) {
+        await draftController.reconcilePendingSend(targetConvId);
+        syncActiveDraftToComposer();
+      }
     }
+    await draftController.flushAll();
     return !destroyed && revision === refreshRevision;
   };
 
   const handleNewConversation = async (): Promise<void> => {
+    const prevKey = store.getState().activeConversationId ?? activeProvisionalKey;
+    if (prevKey) {
+      await draftController.flush(prevKey);
+    }
     const { config } = store.getState();
     const providerId = config?.defaultProvider;
     const modelId = config?.defaultModel;
@@ -988,6 +1046,8 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
         pendingPlans: [],
       });
       store.dispatch({ type: 'rail_set', open: false });
+      await draftController.loadConversation(summary.id, summary.contextRevision);
+      syncActiveDraftToComposer();
       focusComposer();
     } catch {
       // Ignore transient RPC error while disconnected.
@@ -1001,10 +1061,15 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
 
     let conversationId = state.activeConversationId;
     if (!conversationId) {
+      const provKey = activeProvisionalKey;
       try {
         const created = await transport.call('conversations.create', { providerId, modelId });
         if (destroyed || mountRoot.hidden) {
           return;
+        }
+        if (provKey) {
+          draftController.promoteProvisional(provKey, created.id, created.contextRevision);
+          activeProvisionalKey = undefined;
         }
         store.dispatch({
           type: 'conversation_loaded',
@@ -1025,6 +1090,9 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
       }
     }
 
+    const supportsIdempotent = capabilities.raw.includes('submissions.idempotent');
+    const prepared = draftController.prepareSend(conversationId, content);
+
     const now = new Date().toISOString();
     store.dispatch({ type: 'run_error_set', conversationId, error: undefined });
     store.dispatch({
@@ -1044,9 +1112,26 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
         content,
         // Existing conversations keep the daemon's saved model unless explicitly changed here.
         ...(state.modelOverride ? { providerId, modelId } : {}),
+        ...(supportsIdempotent ? { requestId: prepared.requestId } : {}),
+        ...(supportsIdempotent && prepared.draftRevision !== undefined
+          ? { draftRevision: prepared.draftRevision }
+          : {}),
       });
+      if (!destroyed) {
+        draftController.completeSend(conversationId, prepared.requestId);
+        if (store.getState().activeConversationId === conversationId) {
+          syncActiveDraftToComposer();
+        }
+      }
     } catch (err) {
       if (!destroyed) {
+        const isDisconnect =
+          store.getState().transportStatus !== 'connected' ||
+          (err instanceof Error && /closed|disconnect|replaced/i.test(err.message));
+        draftController.failSend(conversationId, prepared.requestId, isDisconnect);
+        if (store.getState().activeConversationId === conversationId) {
+          syncActiveDraftToComposer();
+        }
         store.dispatch({
           type: 'run_error_set',
           conversationId,
@@ -1212,9 +1297,10 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
   const bannerSlot = el(doc, 'div', { className: 'slot-banner' });
   const scrollRegion = el(doc, 'div', { className: 'conversation-scroll' });
   const persistentComposer = createPersistentComposer(doc, store.getState(), {
-    composerDraft,
+    composerDraft: draftController.getText(activeDraftKey()),
+    deferClearOnSubmit: true,
     onComposerDraftChange: (value) => {
-      composerDraft = value;
+      draftController.setText(activeDraftKey(), value);
     },
     onSendMessage: (text) => {
       void handleSendMessage(text);
@@ -1229,6 +1315,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
       store.dispatch({ type: 'model_selected', providerId, modelId });
     },
   });
+  persistentComposerRef = persistentComposer;
   const conversationViewEl = el(
     doc,
     'main',
@@ -1911,7 +1998,9 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
       if (destroyed) {
         return;
       }
+      void draftController.flushAll();
       destroyed = true;
+      draftController.clearAll();
       threadController.reset();
       doc.removeEventListener('visibilitychange', onVisibilityChange);
       doc.removeEventListener('keydown', onKeyDown);

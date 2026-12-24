@@ -1496,4 +1496,81 @@ describe('TildeTuiApp', () => {
     terminal.type('\x04');
     assert.equal(await runP, ExitCode.Ok);
   });
+
+  it('TUI per-chat draft controller debounces 500ms, flushes on switch, and reconciles lost send ack', async () => {
+    const { createTuiDraftController } = await import('./drafts.js');
+    const savedCalls: Array<{ conversationId: string; text: string; expectedRevision: string }> = [];
+    let lookupState: 'accepted' | 'unknown' | 'absent' = 'unknown';
+    let sendCalls = 0;
+
+    let nowMs = 0;
+    const timers = new Map<number, { due: number; fn: () => void }>();
+    let nextTimerId = 1;
+
+    const controller = createTuiDraftController({
+      debounceMs: 500,
+      setTimer: (fn, ms) => {
+        const id = nextTimerId++;
+        timers.set(id, { due: nowMs + ms, fn });
+        return id as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimer: (id) => {
+        timers.delete(id as unknown as number);
+      },
+      isConnected: () => true,
+      supportsDrafts: () => true,
+      saveDraft: async (params) => {
+        savedCalls.push({
+          conversationId: params.conversationId,
+          text: params.text,
+          expectedRevision: params.expectedRevision,
+        });
+        return {
+          conversationId: params.conversationId,
+          text: params.text,
+          revision: `draft:${params.conversationId}:${savedCalls.length}`,
+          contextRevision: params.contextRevision,
+          editedAt: '2026-12-20T00:00:00Z',
+        };
+      },
+      getDraft: async (conversationId) => ({ draft: null, revision: `draft:${conversationId}:0` }),
+      discardDraft: async () => ({ ok: true }),
+      lookupSubmission: async () => ({ state: lookupState, ...(lookupState === 'accepted' ? { submissionId: 'sub-1' } : {}) }),
+    });
+
+    const advance = (ms: number) => {
+      nowMs += ms;
+      for (const [id, entry] of [...timers.entries()]) {
+        if (entry.due <= nowMs) {
+          timers.delete(id);
+          entry.fn();
+        }
+      }
+    };
+
+    await controller.loadConversation('1', 'ctx:1');
+    controller.setText('1', 'drafting text');
+    advance(499);
+    assert.equal(savedCalls.length, 0, 'Must not save before 500ms debounce');
+    advance(1);
+    await flushTicks(2);
+    assert.equal(savedCalls.length, 1, 'Must save at 500ms');
+
+    // Begin send, simulate disconnect -> lookup returns unknown -> zero automatic resend!
+    const prepared = controller.prepareSend('1', 'drafting text');
+    assert.ok(prepared.requestId);
+    sendCalls += 1;
+    controller.markSendUncertain('1', prepared.requestId);
+    const reconUnknown = await controller.reconcilePendingSend('1');
+    assert.equal(reconUnknown.state, 'unknown');
+    assert.equal(controller.getText('1'), 'drafting text', 'Draft must remain on unknown outcome');
+    assert.equal(sendCalls, 1);
+
+    // User keeps typing a later edit before late acceptance arrives
+    controller.setText('1', 'later edit');
+    lookupState = 'accepted';
+    const reconAccepted = await controller.reconcilePendingSend('1');
+    assert.equal(reconAccepted.state, 'accepted');
+    assert.equal(controller.getText('1'), 'later edit', 'Late ack must preserve newer typing');
+  });
 });

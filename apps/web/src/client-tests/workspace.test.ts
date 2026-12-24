@@ -977,3 +977,83 @@ it('switch during wake discards stale response and preserves anchor', async t =>
   assert.ok(!ids.includes('m10-stale'));
   assert.equal(composerAfter, composerBefore);
 });
+
+it('web per-chat draft controller debounces 499 vs 500ms, handles reordered saves, and keeps newer typing on late send ack', async () => {
+  const { createWebDraftController } = await import('../client/drafts.js');
+  let nowMs = 0;
+  const timers = new Map<number, { due: number; fn: () => void }>();
+  let nextTimerId = 1;
+  let connected = true;
+  const pendingSaves: Array<{ text: string; resolve: (d: unknown) => void }> = [];
+
+  const controller = createWebDraftController({
+    debounceMs: 500,
+    setTimer: (fn, ms) => {
+      const id = nextTimerId++;
+      timers.set(id, { due: nowMs + ms, fn });
+      return id as unknown as ReturnType<typeof setTimeout>;
+    },
+    clearTimer: (id) => {
+      timers.delete(id as unknown as number);
+    },
+    isConnected: () => connected,
+    supportsDrafts: () => true,
+    getDraft: async (conversationId) => ({ draft: null, revision: `draft:${conversationId}:0` }),
+    saveDraft: (params) =>
+      new Promise((resolve) => {
+        pendingSaves.push({ text: params.text, resolve: resolve as (d: unknown) => void });
+      }),
+    discardDraft: async () => ({ ok: true }),
+    lookupSubmission: async () => ({ state: 'accepted', submissionId: 'sub-9' }),
+  });
+
+  const advance = (ms: number) => {
+    nowMs += ms;
+    for (const [id, entry] of [...timers.entries()]) {
+      if (entry.due <= nowMs) {
+        timers.delete(id);
+        entry.fn();
+      }
+    }
+  };
+
+  // Provisional new chat stays local until conversation ID is assigned.
+  const provKey = controller.createProvisionalKey();
+  controller.setText(provKey, 'new chat draft');
+  advance(600);
+  assert.equal(pendingSaves.length, 0, 'Provisional chat must stay local');
+
+  // Named conversation 499ms vs 500ms debounce.
+  await controller.loadConversation('c1', 'ctx:c1');
+  controller.setText('c1', 'v1');
+  advance(499);
+  assert.equal(pendingSaves.length, 0);
+  advance(1);
+  assert.equal(pendingSaves.length, 1);
+
+  // User types v2 while v1 save is still in-flight (reordered/overlapping saves).
+  controller.setText('c1', 'v2');
+  pendingSaves[0]!.resolve({
+    conversationId: 'c1',
+    text: 'v1',
+    revision: 'draft:c1:1',
+    contextRevision: 'ctx:c1',
+    editedAt: '2026-12-20T00:00:01Z',
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(controller.getText('c1'), 'v2', 'In-flight v1 response must not overwrite v2');
+
+  // Disconnect marks pending sync without losing text.
+  connected = false;
+  controller.setText('c1', 'offline edit');
+  advance(500);
+  assert.equal(controller.isPendingSync('c1'), true);
+  assert.equal(controller.getText('c1'), 'offline edit');
+
+  // Late send ack preserves newer typing.
+  connected = true;
+  const intent = controller.prepareSend('c1', 'offline edit');
+  controller.setText('c1', 'later edit');
+  controller.completeSend('c1', intent.requestId);
+  assert.equal(controller.getText('c1'), 'later edit');
+});
