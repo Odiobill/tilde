@@ -1,4 +1,4 @@
-import type { Stamp } from './workspace.js';
+import type { Revision, Stamp } from './workspace.js';
 
 export interface DistroInfo {
   id: string;
@@ -177,6 +177,7 @@ export interface ConversationSummary {
   status: ConversationStatus;
   providerId?: string;
   modelId?: string;
+  contextRevision?: Revision;
   createdAt: string;
   updatedAt: string;
   lastMessagePreview?: string;

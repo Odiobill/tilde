@@ -370,6 +370,25 @@ const MIGRATIONS: readonly MigrationDefinition[] = [
 
         CREATE INDEX idx_task_proj_order
           ON task_projections (updated_at DESC, task_key DESC);
+
+        CREATE TABLE submission_requests (
+          conversation_id TEXT NOT NULL,
+          request_id TEXT NOT NULL,
+          fingerprint TEXT NOT NULL,
+          state TEXT NOT NULL,
+          submission_id TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (conversation_id, request_id)
+        ) STRICT;
+
+        CREATE TABLE conversation_context (
+          conversation_id TEXT PRIMARY KEY,
+          provider_id TEXT,
+          model_id TEXT,
+          context_revision TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        ) STRICT;
       `);
     },
   },

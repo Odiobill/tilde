@@ -101,6 +101,14 @@ import {
   type WorkspaceProjector,
 } from './projections.js';
 import {
+  computeRequestFingerprint,
+  ContextRevisionConflictError,
+  createSubmissionCoordinator,
+  RequestConflictError,
+  type SubmissionCoordinator,
+  type SubmissionLookupResult,
+} from './submissions.js';
+import {
   createTildeToolsExtension,
   PLAN_DECISION_SIGNAL,
   type PlanSignalPayload,
@@ -147,6 +155,10 @@ export interface CreateTildeEngineOptions {
   modelsFactory?: (providerId: string) => Promise<Models>;
   profile?: MachineProfile;
   pkexecBin?: string;
+  /** Test-only injection hook invoked after reserving a requestId and before Pi commit. */
+  onAfterReserveBeforeSubmit?: () => void;
+  /** Test-only injection hook invoked after Pi commits a submission and before workspace ack. */
+  onAfterSubmitBeforeAck?: () => void;
 }
 
 export interface TildeEngine {
@@ -188,8 +200,14 @@ export interface TildeEngine {
   sendMessage(
     conversationId: string,
     content: string,
-    options?: { providerId?: string; modelId?: string },
+    options?: {
+      providerId?: string;
+      modelId?: string;
+      requestId?: string;
+      contextRevision?: string;
+    },
   ): Promise<{ submissionId: string }>;
+  lookupSubmission(conversationId: string, requestId: string): Promise<SubmissionLookupResult>;
   cancelRun(conversationId: string): Promise<void>;
   decidePlan(
     planId: string,
@@ -577,6 +595,7 @@ export async function createTildeEngine(
   let storage: Storage | undefined = options.storage;
   let workspace: WorkspaceStore | undefined;
   let projector: WorkspaceProjector | undefined;
+  let submissions: SubmissionCoordinator | undefined;
   let ownsWorkspace = false;
   let harness: Harness | undefined;
   let sandbox: CodemodeSandbox | undefined;
@@ -767,6 +786,11 @@ export async function createTildeEngine(
 
     const status = deriveStatus(plans, live, inbox?.items.length ?? 0);
     const fallbackNow = nowIso();
+    const contextRevision = submissions?.ensureSelectionRevision(
+      convId,
+      agent?.model?.provider,
+      agent?.model?.modelId,
+    );
 
     return {
       id: convId,
@@ -774,6 +798,7 @@ export async function createTildeEngine(
       status,
       ...(agent?.model?.provider ? { providerId: agent.model.provider } : {}),
       ...(agent?.model?.modelId ? { modelId: agent.model.modelId } : {}),
+      ...(contextRevision !== undefined ? { contextRevision } : {}),
       createdAt: meta?.createdAt ?? fallbackNow,
       updatedAt: meta?.updatedAt ?? fallbackNow,
       ...(meta?.lastMessagePreview !== undefined
@@ -1677,6 +1702,7 @@ export async function createTildeEngine(
         ownsWorkspace = true;
       }
       projector = createWorkspaceProjector(workspace, tokenCodec);
+      submissions = createSubmissionCoordinator(workspace);
 
       try {
         await resolveProfile(false);
@@ -2265,94 +2291,204 @@ export async function createTildeEngine(
       };
     },
 
+    async lookupSubmission(
+      conversationId: string,
+      requestId: string,
+    ): Promise<SubmissionLookupResult> {
+      assertStarted();
+      const piId = parseConversationId(conversationId);
+      if (piId === undefined) {
+        throw new ConversationNotFoundError(conversationId);
+      }
+      if (!storage || !submissions) {
+        return { state: 'absent' };
+      }
+
+      const piSub = await storage.submissionByRequest(piId, requestId, BACKGROUND_CONTEXT);
+      if (piSub) {
+        const existing = submissions.getRecord(conversationId, requestId);
+        submissions.markAccepted(
+          conversationId,
+          requestId,
+          existing?.fingerprint ?? '',
+          String(piSub.id),
+        );
+        return { state: 'accepted', submissionId: String(piSub.id) };
+      }
+
+      const rec = submissions.getRecord(conversationId, requestId);
+      if (!rec) {
+        return { state: 'absent' };
+      }
+      if (rec.state === 'accepted' && rec.submissionId) {
+        return { state: 'accepted', submissionId: rec.submissionId };
+      }
+      return { state: 'unknown' };
+    },
+
     async sendMessage(
       conversationId: string,
       content: string,
-      sendOptions?: { providerId?: string; modelId?: string },
+      sendOptions?: {
+        providerId?: string;
+        modelId?: string;
+        requestId?: string;
+        contextRevision?: string;
+      },
     ): Promise<{ submissionId: string }> {
       const activeHarness = assertStarted();
       const piId = parseConversationId(conversationId);
       if (piId === undefined) {
         throw new ConversationNotFoundError(conversationId);
       }
-
-      const conversation = await activeHarness.conversation(piId, BACKGROUND_CONTEXT);
-      if (!conversation) {
-        throw new ConversationNotFoundError(conversationId);
+      if (!submissions) {
+        throw new Error('SubmissionCoordinator is not initialized');
       }
 
-      const [currentAgent, cfg] = await Promise.all([
-        activeHarness.snapshot(AgentDoc, piId, BACKGROUND_CONTEXT),
-        options.config.load(),
-      ]);
-
-      const providerId =
-        sendOptions?.providerId ?? currentAgent?.model?.provider ?? cfg.defaultProvider;
-      let modelId =
-        sendOptions?.modelId ??
-        (sendOptions?.providerId && sendOptions.providerId !== currentAgent?.model?.provider
-          ? undefined
-          : currentAgent?.model?.modelId ?? cfg.defaultModel);
-
-      if (providerId) {
-        const models = await ensureModelsForProvider(providerId);
-        if (!modelId) {
-          modelId = models.getModels(providerId)[0]?.id;
+      return await submissions.serialize(conversationId, async () => {
+        const conversation = await activeHarness.conversation(piId, BACKGROUND_CONTEXT);
+        if (!conversation) {
+          throw new ConversationNotFoundError(conversationId);
         }
+
+        const [currentAgent, cfg] = await Promise.all([
+          activeHarness.snapshot(AgentDoc, piId, BACKGROUND_CONTEXT),
+          options.config.load(),
+        ]);
+
+        const providerId =
+          sendOptions?.providerId ?? currentAgent?.model?.provider ?? cfg.defaultProvider;
+        let modelId =
+          sendOptions?.modelId ??
+          (sendOptions?.providerId && sendOptions.providerId !== currentAgent?.model?.provider
+            ? undefined
+            : currentAgent?.model?.modelId ?? cfg.defaultModel);
+
+        // Persist a stable selection revision before the first send.
+        const currentContextRevision = submissions!.ensureSelectionRevision(
+          conversationId,
+          currentAgent?.model?.provider ?? cfg.defaultProvider,
+          currentAgent?.model?.modelId ?? cfg.defaultModel,
+        );
+
+        const requestId = sendOptions?.requestId;
+        const fingerprint =
+          requestId !== undefined
+            ? computeRequestFingerprint({
+                content,
+                providerId,
+                modelId,
+                contextRevision: sendOptions?.contextRevision,
+              })
+            : undefined;
+
+        // Recover already-accepted submissions BEFORE any metadata or model mutations.
+        if (requestId !== undefined && fingerprint !== undefined) {
+          const existingRecord = submissions!.getRecord(conversationId, requestId);
+          if (existingRecord && existingRecord.fingerprint !== '' && existingRecord.fingerprint !== fingerprint) {
+            throw new RequestConflictError(
+              `Request ID "${requestId}" was already used with different content or destination`,
+            );
+          }
+
+          const existingPiSub = storage
+            ? await storage.submissionByRequest(piId, requestId, BACKGROUND_CONTEXT)
+            : undefined;
+          if (existingPiSub) {
+            const subId = String(existingPiSub.id);
+            submissions!.markAccepted(conversationId, requestId, fingerprint, subId);
+            return { submissionId: subId };
+          }
+
+          if (existingRecord?.state === 'accepted' && existingRecord.submissionId) {
+            return { submissionId: existingRecord.submissionId };
+          }
+        }
+
         if (
-          modelId &&
-          (currentAgent?.model?.provider !== providerId ||
-            currentAgent?.model?.modelId !== modelId)
+          sendOptions?.contextRevision !== undefined &&
+          sendOptions.contextRevision !== currentContextRevision
         ) {
-          await conversation.configure(
-            { model: { provider: providerId, modelId } },
-            BACKGROUND_CONTEXT,
+          throw new ContextRevisionConflictError(
+            `Expected context revision "${sendOptions.contextRevision}" does not match current "${currentContextRevision}"`,
           );
         }
-      }
 
-      await ensureObserved(piId);
-
-      await activeHarness.commit(async (tx) => {
-        const meta = await tx.doc(TildeMetaDoc, piId);
-        meta.updatedAt = nowIso();
-        if (meta.title === 'New conversation' && meta.lastMessagePreview === undefined) {
-          const firstLine = content.trim().split(/\r?\n/, 1)[0];
-          meta.title = truncatePreview(firstLine, 72) || meta.title;
+        // Reserve (conversationId, requestId) before mutating model/metadata or submitting to Pi.
+        if (requestId !== undefined && fingerprint !== undefined) {
+          submissions!.reserve(conversationId, requestId, fingerprint);
+          options.onAfterReserveBeforeSubmit?.();
         }
-        meta.lastMessagePreview = truncatePreview(content);
-      }, BACKGROUND_CONTEXT);
 
-      const submission = await conversation.submit(
-        {
-          type: 'input',
-          content,
-          whenBusy: 'followUp',
-        },
-        BACKGROUND_CONTEXT,
-      );
+        if (providerId) {
+          const models = await ensureModelsForProvider(providerId);
+          if (!modelId) {
+            modelId = models.getModels(providerId)[0]?.id;
+          }
+          if (
+            modelId &&
+            (currentAgent?.model?.provider !== providerId ||
+              currentAgent?.model?.modelId !== modelId)
+          ) {
+            await conversation.configure(
+              { model: { provider: providerId, modelId } },
+              BACKGROUND_CONTEXT,
+            );
+            submissions!.ensureSelectionRevision(conversationId, providerId, modelId);
+          }
+        }
 
-      const now = nowIso();
-      const sendMeta = await activeHarness
-        .snapshot(TildeMetaDoc, piId, BACKGROUND_CONTEXT)
-        .catch(() => undefined);
-      const sendPlans = await planStore.list(conversationId).catch(() => []);
-      projector?.upsertTask({
-        taskKey: `${conversationId}:${String(submission.id)}`,
-        conversationId,
-        submissionId: String(submission.id),
-        title: sendMeta?.title ?? 'New conversation',
-        state: 'running',
-        needsAttention: false,
-        planIds: sendPlans.map((p) => p.planId),
-        startedAt: now,
-        updatedAt: now,
-        latestEvent: truncatePreview(content),
+        await ensureObserved(piId);
+
+        await activeHarness.commit(async (tx) => {
+          const meta = await tx.doc(TildeMetaDoc, piId);
+          meta.updatedAt = nowIso();
+          if (meta.title === 'New conversation' && meta.lastMessagePreview === undefined) {
+            const firstLine = content.trim().split(/\r?\n/, 1)[0];
+            meta.title = truncatePreview(firstLine, 72) || meta.title;
+          }
+          meta.lastMessagePreview = truncatePreview(content);
+        }, BACKGROUND_CONTEXT);
+
+        const submission = await conversation.submit(
+          {
+            type: 'input',
+            content,
+            whenBusy: 'followUp',
+            ...(requestId !== undefined ? { requestId } : {}),
+          },
+          BACKGROUND_CONTEXT,
+        );
+
+        const submissionId = String(submission.id);
+        options.onAfterSubmitBeforeAck?.();
+
+        if (requestId !== undefined && fingerprint !== undefined) {
+          submissions!.markAccepted(conversationId, requestId, fingerprint, submissionId);
+        }
+
+        const now = nowIso();
+        const sendMeta = await activeHarness
+          .snapshot(TildeMetaDoc, piId, BACKGROUND_CONTEXT)
+          .catch(() => undefined);
+        const sendPlans = await planStore.list(conversationId).catch(() => []);
+        projector?.upsertTask({
+          taskKey: `${conversationId}:${submissionId}`,
+          conversationId,
+          submissionId,
+          title: sendMeta?.title ?? 'New conversation',
+          state: 'running',
+          needsAttention: false,
+          planIds: sendPlans.map((p) => p.planId),
+          startedAt: now,
+          updatedAt: now,
+          latestEvent: truncatePreview(content),
+        });
+        await emitConversationUpdated(piId);
+
+        trackSubmission(activeHarness, conversation, submission);
+        return { submissionId };
       });
-      await emitConversationUpdated(piId);
-
-      trackSubmission(activeHarness, conversation, submission);
-      return { submissionId: String(submission.id) };
     },
 
     async cancelRun(conversationId: string): Promise<void> {

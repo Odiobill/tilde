@@ -2114,6 +2114,34 @@ describe('DaemonServer & tilde-agentd IPC', () => {
     assert.ok(taskPage.items.length >= 2);
     assert.equal(taskPage.stamp.epoch, subGlobal.stamp!.epoch);
 
+    // Idempotent conversations.send with requestId and submissions.lookup over IPC.
+    const preLookup = await c1.call<{ state: string }>('submissions.lookup', {
+      conversationId: convA.id,
+      requestId: 'ipc-req-1',
+    });
+    assert.equal(preLookup.state, 'absent');
+
+    const doneDedup = c1.waitForEvent('run_completed', (e) => e.conversationId === convA.id);
+    const send1 = await c1.call<{ submissionId: string }>('conversations.send', {
+      conversationId: convA.id,
+      content: 'dedup-over-ipc',
+      requestId: 'ipc-req-1',
+    });
+    const send2 = await c1.call<{ submissionId: string }>('conversations.send', {
+      conversationId: convA.id,
+      content: 'dedup-over-ipc',
+      requestId: 'ipc-req-1',
+    });
+    await doneDedup;
+    assert.equal(send2.submissionId, send1.submissionId);
+
+    const postLookup = await c1.call<{ state: string; submissionId?: string }>(
+      'submissions.lookup',
+      { conversationId: convA.id, requestId: 'ipc-req-1' },
+    );
+    assert.equal(postLookup.state, 'accepted');
+    assert.equal(postLookup.submissionId, send1.submissionId);
+
     await c1.close();
     await c2.close();
   });

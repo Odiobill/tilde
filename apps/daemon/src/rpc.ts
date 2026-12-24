@@ -111,6 +111,7 @@ export const DAEMON_CAPABILITIES: readonly string[] = Object.freeze([
   'execution.evidence',
   'history.pages',
   'workspace.pages',
+  'submissions.idempotent',
 ]);
 
 export interface DaemonRpcDeps {
@@ -766,10 +767,24 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
       const content = requireNonEmptyString(obj, 'content', 'conversations.send');
       const providerId = optionalNonEmptyString(obj, 'providerId', 'conversations.send');
       const modelId = optionalNonEmptyString(obj, 'modelId', 'conversations.send');
+      const requestId = optionalNonEmptyString(obj, 'requestId', 'conversations.send');
+      const contextRevision = optionalNonEmptyString(
+        obj,
+        'contextRevision',
+        'conversations.send',
+      );
       return await deps.engine.sendMessage(conversationId, content, {
         ...(providerId !== undefined ? { providerId } : {}),
         ...(modelId !== undefined ? { modelId } : {}),
+        ...(requestId !== undefined ? { requestId } : {}),
+        ...(contextRevision !== undefined ? { contextRevision } : {}),
       });
+    },
+    'submissions.lookup': async (params) => {
+      const obj = requiredParamsObject(params, 'submissions.lookup');
+      const conversationId = requireNonEmptyString(obj, 'conversationId', 'submissions.lookup');
+      const requestId = requireNonEmptyString(obj, 'requestId', 'submissions.lookup');
+      return await deps.engine.lookupSubmission(conversationId, requestId);
     },
     'conversations.cancel': async (params) => {
       const obj = requiredParamsObject(params, 'conversations.cancel');

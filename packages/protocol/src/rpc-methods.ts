@@ -26,7 +26,7 @@ import type {
   TasksPageParams,
   Window,
 } from './pages.js';
-import type { RpcExposure, Stamp, WorkspaceStatusInfo } from './workspace.js';
+import type { Revision, RpcExposure, Stamp, WorkspaceStatusInfo } from './workspace.js';
 
 export interface TildeRpcMethods {
   health: {
@@ -152,8 +152,20 @@ export interface TildeRpcMethods {
       content: string;
       providerId?: string;
       modelId?: string;
+      requestId?: string;
+      contextRevision?: Revision;
     };
     result: { submissionId: string };
+  };
+  'submissions.lookup': {
+    params: {
+      conversationId: string;
+      requestId: string;
+    };
+    result: {
+      state: 'accepted' | 'unknown' | 'absent';
+      submissionId?: string;
+    };
   };
   'conversations.cancel': {
     params: { conversationId: string };
@@ -223,6 +235,7 @@ export const RPC_METHOD_EXPOSURE: Readonly<Record<TildeRpcMethod, RpcExposure>> 
   'plans.page': 'browser',
   'content.read': 'browser',
   'conversations.send': 'browser',
+  'submissions.lookup': 'browser',
   'conversations.cancel': 'browser',
   'plans.decide': 'browser',
   'plans.notifyElevationStarted': 'browser',

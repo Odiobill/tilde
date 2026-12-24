@@ -60,3 +60,12 @@ export {
   type BackfillOptions,
   type WorkspaceProjector,
 } from './projections.js';
+export {
+  ContextRevisionConflictError,
+  RequestConflictError,
+  RequestUncertainError,
+  computeRequestFingerprint,
+  createSubmissionCoordinator,
+  type SubmissionCoordinator,
+  type SubmissionLookupResult,
+} from './submissions.js';
