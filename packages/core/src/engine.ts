@@ -53,6 +53,7 @@ import {
   type ActivityItem,
   type ContentReadParams,
   type ContentReadResult,
+  type ConversationCancelResult,
   type ConversationMessage,
   type ConversationRow,
   type ConversationStatus,
@@ -74,6 +75,7 @@ import {
   type PlansPageParams,
   type RuntimePaths,
   type Stamp,
+  type TaskAcknowledgeParams,
   type TaskRow,
   type TaskSummary,
   type TasksPageParams,
@@ -125,6 +127,12 @@ import {
   type SubmissionCoordinator,
   type SubmissionLookupResult,
 } from './submissions.js';
+import {
+  createTaskAcknowledgementStore,
+  deriveTask,
+  TaskNotFoundError,
+  type TaskAcknowledgementStore,
+} from './task-evidence.js';
 import {
   createTildeToolsExtension,
   PLAN_DECISION_SIGNAL,
@@ -233,7 +241,8 @@ export interface TildeEngine {
     },
   ): Promise<{ submissionId: string }>;
   lookupSubmission(conversationId: string, requestId: string): Promise<SubmissionLookupResult>;
-  cancelRun(conversationId: string): Promise<void>;
+  cancelRun(conversationId: string): Promise<ConversationCancelResult>;
+  acknowledgeTask(params: TaskAcknowledgeParams): Promise<TaskRow>;
   decidePlan(
     planId: string,
     decision: PlanDecision,
@@ -622,6 +631,7 @@ export async function createTildeEngine(
   let projector: WorkspaceProjector | undefined;
   let preferences: PreferencesStore | undefined;
   let drafts: DraftStore | undefined;
+  let taskAcks: TaskAcknowledgementStore | undefined;
   let submissions: SubmissionCoordinator | undefined;
   let ownsWorkspace = false;
   let harness: Harness | undefined;
@@ -1396,18 +1406,20 @@ export async function createTildeEngine(
             .snapshot(TildeMetaDoc, conversation.id, BACKGROUND_CONTEXT)
             .catch(() => undefined);
           const donePlans = await planStore.list(convId).catch(() => []);
-          projector?.upsertTask({
-            taskKey: `${convId}:${submissionId}`,
-            conversationId: convId,
-            submissionId,
-            title: doneMeta?.title ?? 'Conversation',
-            state: 'completed',
-            needsAttention: false,
-            planIds: donePlans.map((p) => p.planId),
-            updatedAt: nowIso(),
-            completedAt: nowIso(),
-            ...(boundedFinalMsg?.content ? { latestEvent: truncatePreview(boundedFinalMsg.content) } : {}),
-          });
+          const doneAck = taskAcks?.get(convId, submissionId);
+          projector?.upsertTask(
+            deriveTask({
+              conversationId: convId,
+              submissionId,
+              title: doneMeta?.title ?? 'Conversation',
+              submissionState: 'completed',
+              plans: donePlans,
+              acknowledgedAt: doneAck?.acknowledgedAt,
+              updatedAt: nowIso(),
+              completedAt: nowIso(),
+              ...(boundedFinalMsg?.content ? { latestEvent: truncatePreview(boundedFinalMsg.content) } : {}),
+            }),
+          );
           await emitConversationUpdated(conversation.id);
           return;
         }
@@ -1424,18 +1436,20 @@ export async function createTildeEngine(
               .snapshot(TildeMetaDoc, conversation.id, BACKGROUND_CONTEXT)
               .catch(() => undefined);
             const cancelPlans = await planStore.list(convId).catch(() => []);
-            projector?.upsertTask({
-              taskKey: `${convId}:${submissionId}`,
-              conversationId: convId,
-              submissionId,
-              title: cancelMeta?.title ?? 'Conversation',
-              state: 'cancelled',
-              needsAttention: false,
-              planIds: cancelPlans.map((p) => p.planId),
-              updatedAt: nowIso(),
-              completedAt: nowIso(),
-              latestEvent: 'Cancelled',
-            });
+            const cancelAck = taskAcks?.get(convId, submissionId);
+            projector?.upsertTask(
+              deriveTask({
+                conversationId: convId,
+                submissionId,
+                title: cancelMeta?.title ?? 'Conversation',
+                submissionState: 'cancelled',
+                plans: cancelPlans,
+                acknowledgedAt: cancelAck?.acknowledgedAt,
+                updatedAt: nowIso(),
+                completedAt: nowIso(),
+                latestEvent: 'Cancelled',
+              }),
+            );
             await emitConversationUpdated(conversation.id);
             return;
           }
@@ -1459,18 +1473,21 @@ export async function createTildeEngine(
             .snapshot(TildeMetaDoc, conversation.id, BACKGROUND_CONTEXT)
             .catch(() => undefined);
           const failPlans = await planStore.list(convId).catch(() => []);
-          projector?.upsertTask({
-            taskKey: `${convId}:${submissionId}`,
-            conversationId: convId,
-            submissionId,
-            title: failMeta?.title ?? 'Conversation',
-            state: 'failed',
-            needsAttention: false,
-            planIds: failPlans.map((p) => p.planId),
-            updatedAt: nowIso(),
-            completedAt: nowIso(),
-            latestEvent: truncatePreview(errorText),
-          });
+          const failAck = taskAcks?.get(convId, submissionId);
+          projector?.upsertTask(
+            deriveTask({
+              conversationId: convId,
+              submissionId,
+              title: failMeta?.title ?? 'Conversation',
+              submissionState: 'failed',
+              plans: failPlans,
+              acknowledgedAt: failAck?.acknowledgedAt,
+              updatedAt: nowIso(),
+              completedAt: nowIso(),
+              latestEvent: truncatePreview(errorText),
+              error: errorText,
+            }),
+          );
           await emitConversationUpdated(conversation.id);
         }
       })
@@ -1752,6 +1769,7 @@ export async function createTildeEngine(
       projector = createWorkspaceProjector(workspace, tokenCodec);
       preferences = createPreferencesStore(workspace);
       drafts = createDraftStore(workspace);
+      taskAcks = createTaskAcknowledgementStore(workspace);
       submissions = createSubmissionCoordinator(workspace);
 
       try {
@@ -2796,18 +2814,23 @@ export async function createTildeEngine(
           .snapshot(TildeMetaDoc, piId, BACKGROUND_CONTEXT)
           .catch(() => undefined);
         const sendPlans = await planStore.list(conversationId).catch(() => []);
-        projector?.upsertTask({
-          taskKey: `${conversationId}:${submissionId}`,
-          conversationId,
-          submissionId,
-          title: sendMeta?.title ?? 'New conversation',
-          state: 'running',
-          needsAttention: false,
-          planIds: sendPlans.map((p) => p.planId),
-          startedAt: now,
-          updatedAt: now,
-          latestEvent: truncatePreview(content),
-        });
+        const sendInbox = await activeHarness
+          .snapshot(InboxDoc, piId, BACKGROUND_CONTEXT)
+          .catch(() => undefined);
+        const queuedCount = sendInbox?.items.length ?? 0;
+        projector?.upsertTask(
+          deriveTask({
+            conversationId,
+            submissionId,
+            title: sendMeta?.title ?? 'New conversation',
+            submissionState: queuedCount > 0 ? 'queued' : 'running',
+            plans: sendPlans,
+            queuedCount,
+            startedAt: now,
+            updatedAt: now,
+            latestEvent: truncatePreview(content),
+          }),
+        );
         await emitConversationUpdated(piId);
 
         trackSubmission(activeHarness, conversation, submission);
@@ -2815,7 +2838,7 @@ export async function createTildeEngine(
       });
     },
 
-    async cancelRun(conversationId: string): Promise<void> {
+    async cancelRun(conversationId: string): Promise<ConversationCancelResult> {
       const activeHarness = assertStarted();
       const piId = parseConversationId(conversationId);
       if (piId === undefined) {
@@ -2825,6 +2848,35 @@ export async function createTildeEngine(
       const conversation = await activeHarness.conversation(piId, BACKGROUND_CONTEXT);
       if (!conversation) {
         throw new ConversationNotFoundError(conversationId);
+      }
+
+      // Count queued follow-ups before aborting so the user sees exact withdrawn count.
+      const inbox = await activeHarness
+        .snapshot(InboxDoc, piId, BACKGROUND_CONTEXT)
+        .catch(() => undefined);
+      const withdrawnQueued = inbox?.items.length ?? 0;
+
+      // Record already-launched detached root work and revoke any unclaimed standalone handoffs.
+      const convPlans = await planStore.list(conversationId);
+      const detachedRunningPlans: string[] = [];
+      for (const plan of convPlans) {
+        if (plan.status === 'running' && plan.requiresRoot) {
+          detachedRunningPlans.push(plan.planId);
+        } else if (
+          !activeElevations.has(plan.planId) &&
+          (plan.status === 'pending' ||
+            (plan.status === 'awaiting_elevation' && plan.pid === undefined))
+        ) {
+          const exitPath = plan.exitPath ?? planStore.getExitPath(plan.planId);
+          if (!(await fileExists(exitPath))) {
+            await planStore
+              .transition(plan.planId, ['pending', 'awaiting_elevation'], {
+                status: 'interrupted',
+                error: 'Conversation cancelled before elevation launch',
+              })
+              .catch(() => undefined);
+          }
+        }
       }
 
       const activeForConv: ActiveElevationRun[] = [];
@@ -2841,6 +2893,93 @@ export async function createTildeEngine(
         await Promise.allSettled(activeForConv.map((a) => a.promise));
       }
       await emitConversationUpdated(piId);
+
+      return {
+        ok: true,
+        withdrawnQueued,
+        ...(detachedRunningPlans.length > 0 ? { detachedRunningPlans } : {}),
+        cancelling: detachedRunningPlans.length > 0,
+      };
+    },
+
+    async acknowledgeTask(params: TaskAcknowledgeParams): Promise<TaskRow> {
+      const activeHarness = assertStarted();
+      const piId = parseConversationId(params.conversationId);
+      if (piId === undefined) {
+        throw new ConversationNotFoundError(params.conversationId);
+      }
+      const conversation = await activeHarness.conversation(piId, BACKGROUND_CONTEXT);
+      if (!conversation) {
+        throw new ConversationNotFoundError(params.conversationId);
+      }
+      if (!taskAcks || !projector) {
+        throw new Error('Task acknowledgement store is not initialized');
+      }
+
+      const normalizedSubId = params.submissionId.startsWith(`${params.conversationId}:`)
+        ? params.submissionId.slice(params.conversationId.length + 1)
+        : params.submissionId;
+      const taskKey = `${params.conversationId}:${normalizedSubId}`;
+
+      // Look up current task row across all tasks to obtain authoritative current revision.
+      const allTasks = projector.pageTasks(
+        { filter: 'all', limit: 100 },
+        { epoch, sequence: eventSequence },
+      );
+      const currentRow = allTasks.items.find(
+        (t) =>
+          t.taskKey === taskKey ||
+          (t.conversationId === params.conversationId && t.submissionId === normalizedSubId),
+      );
+      if (!currentRow) {
+        throw new TaskNotFoundError(params.conversationId, params.submissionId);
+      }
+
+      const currentRev = currentRow.revision ?? '';
+      const ack = taskAcks.acknowledge(
+        currentRow.taskKey,
+        params.conversationId,
+        normalizedSubId,
+        currentRev,
+        params.expectedRevision,
+      );
+
+      const [summary, plans] = await Promise.all([
+        buildSummary(activeHarness, piId),
+        planStore.list(params.conversationId),
+      ]);
+
+      const targetPlans = normalizedSubId.startsWith('plan:')
+        ? plans.filter((p) => p.planId === normalizedSubId.slice('plan:'.length))
+        : plans;
+
+      const updatedRow = deriveTask({
+        conversationId: params.conversationId,
+        submissionId: normalizedSubId,
+        title: summary.title,
+        submissionState:
+          currentRow.state === 'interrupted'
+            ? 'interrupted'
+            : currentRow.state === 'cancelled'
+              ? 'cancelled'
+              : currentRow.state === 'failed'
+                ? 'failed'
+                : 'completed',
+        plans: targetPlans.length > 0 ? targetPlans : plans,
+        acknowledgedAt: ack.acknowledgedAt,
+        startedAt: currentRow.startedAt,
+        updatedAt: currentRow.updatedAt,
+        completedAt: currentRow.completedAt,
+        latestEvent: currentRow.latestEvent,
+      });
+
+      const finalRow: TaskRow = {
+        ...updatedRow,
+        taskKey: currentRow.taskKey,
+        planIds: plans.map((p) => p.planId),
+      };
+      projector.upsertTask(finalRow);
+      return finalRow;
     },
 
     async decidePlan(

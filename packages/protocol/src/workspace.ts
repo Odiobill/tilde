@@ -1,4 +1,4 @@
-export const CURRENT_WORKSPACE_SCHEMA = 3;
+export const CURRENT_WORKSPACE_SCHEMA = 4;
 export const MAX_DRAFT_BYTES = 1024 * 1024;
 
 export type Revision = string;
@@ -74,4 +74,17 @@ export interface DraftSaveParams {
 export interface DraftDiscardParams {
   conversationId: string;
   expectedRevision: Revision;
+}
+
+export interface TaskAcknowledgeParams {
+  conversationId: string;
+  submissionId: string;
+  expectedRevision: Revision;
+}
+
+export interface ConversationCancelResult {
+  ok: true;
+  withdrawnQueued?: number;
+  detachedRunningPlans?: string[];
+  cancelling?: boolean;
 }

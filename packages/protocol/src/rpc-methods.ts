@@ -28,6 +28,7 @@ import type {
   Window,
 } from './pages.js';
 import type {
+  ConversationCancelResult,
   ConversationUpdateParams,
   Draft,
   DraftDiscardParams,
@@ -37,6 +38,7 @@ import type {
   Revision,
   RpcExposure,
   Stamp,
+  TaskAcknowledgeParams,
   WorkspaceStatusInfo,
 } from './workspace.js';
 
@@ -198,7 +200,7 @@ export interface TildeRpcMethods {
   };
   'conversations.cancel': {
     params: { conversationId: string };
-    result: { ok: true };
+    result: ConversationCancelResult;
   };
   'plans.decide': {
     params: {
@@ -223,6 +225,10 @@ export interface TildeRpcMethods {
   'tasks.page': {
     params: TasksPageParams | undefined;
     result: Window<TaskRow>;
+  };
+  'tasks.acknowledge': {
+    params: TaskAcknowledgeParams;
+    result: TaskRow;
   };
   'events.subscribe': {
     params: { conversationId?: string; since?: Stamp } | undefined;
@@ -275,6 +281,7 @@ export const RPC_METHOD_EXPOSURE: Readonly<Record<TildeRpcMethod, RpcExposure>> 
   'plans.list': 'browser',
   'tasks.list': 'browser',
   'tasks.page': 'browser',
+  'tasks.acknowledge': 'browser',
   'events.subscribe': 'browser',
 });
 

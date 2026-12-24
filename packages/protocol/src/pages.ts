@@ -153,6 +153,23 @@ export type TaskAttentionState =
   | 'failed'
   | 'cancelled';
 
+export type TaskActionKind =
+  | 'open'
+  | 'inspect_plan'
+  | 'authenticate'
+  | 'review_evidence'
+  | 'acknowledge'
+  | 'stop_conversation'
+  | 'view_report'
+  | 'view_activity';
+
+export interface TaskActionDescriptor {
+  action: TaskActionKind;
+  label: string;
+  enabled: boolean;
+  disabledReason?: string;
+}
+
 export interface TaskRow {
   taskKey: string;
   conversationId: string;
@@ -164,6 +181,13 @@ export interface TaskRow {
   planIds: string[];
   outcomeState?: PlanOutcomeCertainty;
   writerState?: PlanWriterState;
+  outcome?: PlanOutcomeCertainty;
+  commandExit?: number | null;
+  queuedCount?: number;
+  acknowledgedAt?: string;
+  revision?: Revision;
+  reason?: string;
+  actions?: TaskActionDescriptor[];
   startedAt?: string;
   updatedAt: string;
   completedAt?: string;

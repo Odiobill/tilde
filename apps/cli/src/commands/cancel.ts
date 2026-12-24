@@ -28,9 +28,16 @@ export async function runCancel(
       }
     }
 
-    await client.call('conversations.cancel', { conversationId: cmd.conversationId });
+    const res = await client.call('conversations.cancel', { conversationId: cmd.conversationId });
     ctx.stdout.write(`Cancelled #${cmd.conversationId}.\n`);
-    if (hasRunningRootPlan) {
+    if (res && typeof res.withdrawnQueued === 'number' && res.withdrawnQueued > 0) {
+      const noun = res.withdrawnQueued === 1 ? 'follow-up' : 'follow-ups';
+      ctx.stdout.write(`Withdrew ${res.withdrawnQueued} queued ${noun}.\n`);
+    }
+    if (
+      hasRunningRootPlan ||
+      (Array.isArray(res?.detachedRunningPlans) && res.detachedRunningPlans.length > 0)
+    ) {
       ctx.stdout.write(
         `${ctx.style.accent('!')} Note: a root process already launched by sudo keeps running.\n`,
       );

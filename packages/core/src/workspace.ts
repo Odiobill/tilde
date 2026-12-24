@@ -430,6 +430,24 @@ const MIGRATIONS: readonly MigrationDefinition[] = [
       `);
     },
   },
+  {
+    version: 4,
+    name: 'task_acknowledgements_and_evidence',
+    apply(db: DatabaseSync): void {
+      db.exec(`
+        CREATE TABLE task_acknowledgements (
+          task_key TEXT PRIMARY KEY,
+          conversation_id TEXT NOT NULL,
+          submission_id TEXT NOT NULL,
+          acknowledged_at TEXT NOT NULL,
+          rev_seq INTEGER NOT NULL DEFAULT 1,
+          revision TEXT NOT NULL
+        ) STRICT;
+
+        ALTER TABLE task_projections ADD COLUMN detail_json TEXT;
+      `);
+    },
+  },
 ];
 
 function readDbSchemaVersion(db: DatabaseSync): number {

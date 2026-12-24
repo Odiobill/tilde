@@ -174,6 +174,40 @@ describe('tilde tasks', () => {
       await cleanup();
     }
   });
+
+  it('supports --attention --json using tasks.page with explicit attention rows', async () => {
+    const fake = new FakeDaemonClient();
+    fake.respond('tasks.page', () => ({
+      items: [
+        {
+          taskKey: '9:plan:p9',
+          conversationId: '9',
+          submissionId: 'plan:p9',
+          title: 'Backup verification',
+          state: 'outcome_unknown' as const,
+          needsAttention: true,
+          activePlanId: 'p9',
+          planIds: ['p9'],
+          outcome: 'unknown' as const,
+          updatedAt: '2026-12-20T01:00:00Z',
+          latestEvent: 'Outcome unknown',
+        },
+      ],
+      revision: 'gen:1',
+      stamp: { epoch: 'ep-1', sequence: 1 },
+    }));
+    const { ctx, getStdout, cleanup } = await makeCtx(fake);
+    try {
+      const code = await runCli(['tasks', '--attention', '--json'], ctx);
+      assert.equal(code, ExitCode.Ok);
+      const parsed = JSON.parse(getStdout()) as Array<{ state: string; conversationId: string }>;
+      assert.equal(parsed.length, 1);
+      assert.equal(parsed[0]?.state, 'outcome_unknown');
+      assert.equal(parsed[0]?.conversationId, '9');
+    } finally {
+      await cleanup();
+    }
+  });
 });
 
 describe('tilde cancel', () => {

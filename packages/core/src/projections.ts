@@ -18,6 +18,7 @@ import {
 } from '@tilde/protocol';
 import { StaleCursorError, type OpaqueTokenCodec } from './content.js';
 import { initialPreferenceRevision } from './preferences.js';
+import { deriveTask } from './task-evidence.js';
 import type { WorkspaceStore } from './workspace.js';
 
 const PROJECTION_CHECKPOINT_NAME = 'workspace_projections';
@@ -111,52 +112,39 @@ function deriveConversationFlags(
 export function deriveTasksFromPlans(
   summary: ConversationSummary,
   plans: readonly PlanCheckPayload[],
+  acknowledgedByKey?: ReadonlyMap<string, string>,
 ): TaskRow[] {
   if (plans.length === 0) {
     return [];
   }
 
-  const allPlanIds = plans.map((p) => p.planId);
   return plans.map((plan) => {
-    let state: TaskAttentionState;
-    let needsAttention = false;
-
-    if (plan.status === 'pending') {
-      state = 'approval_needed';
-      needsAttention = true;
-    } else if (plan.status === 'awaiting_elevation') {
-      state = 'auth_needed';
-      needsAttention = true;
-    } else if (
-      plan.status === 'interrupted' &&
-      (plan.exitCode === null || plan.exitCode === undefined)
-    ) {
-      state = 'outcome_unknown';
-      needsAttention = true;
-    } else if (plan.status === 'running') {
-      state = 'running';
-    } else if (plan.status === 'failed') {
-      state = 'failed';
-    } else if (plan.status === 'skipped') {
-      state = 'completed_with_warnings';
-    } else {
-      state = 'completed';
-    }
-
-    return {
-      taskKey: `${summary.id}:plan:${plan.planId}`,
+    const submissionId = `plan:${plan.planId}`;
+    const taskKey = `${summary.id}:${submissionId}`;
+    const acknowledgedAt = acknowledgedByKey?.get(taskKey);
+    const row = deriveTask({
       conversationId: summary.id,
+      submissionId,
       title: summary.title,
-      state,
-      needsAttention,
-      activePlanId: plan.planId,
-      planIds: allPlanIds,
-      ...(plan.outcomeState ? { outcomeState: plan.outcomeState } : {}),
-      ...(plan.writerState ? { writerState: plan.writerState } : {}),
+      submissionState:
+        plan.status === 'running'
+          ? 'running'
+          : plan.status === 'failed'
+            ? 'failed'
+            : plan.status === 'interrupted'
+              ? 'interrupted'
+              : 'completed',
+      plans: [plan],
+      acknowledgedAt,
       startedAt: plan.createdAt,
       updatedAt: plan.updatedAt,
-      ...(plan.completedAt ? { completedAt: plan.completedAt } : {}),
+      completedAt: plan.completedAt,
       latestEvent: plan.summary,
+      error: plan.error,
+    });
+    return {
+      ...row,
+      planIds: plans.map((p) => p.planId),
     };
   });
 }
@@ -249,8 +237,13 @@ function upsertConversationRowTx(
   );
 
   // Reconcile every plan row for this conversation so settled plans clear attention immediately
-  // and orphaned plan rows are removed.
-  const planTasks = deriveTasksFromPlans(summary, plans);
+  // and orphaned plan rows are removed while preserving durable acknowledgements across reindex.
+  const ackRows = db
+    .prepare('SELECT task_key, acknowledged_at FROM task_acknowledgements WHERE conversation_id = ?')
+    .all(summary.id) as Array<{ task_key: string; acknowledged_at: string }>;
+  const ackMap = new Map(ackRows.map((r) => [r.task_key, r.acknowledged_at]));
+
+  const planTasks = deriveTasksFromPlans(summary, plans, ackMap);
   const activeKeys = new Set(planTasks.map((t) => t.taskKey));
   const existingPlanRows = db
     .prepare('SELECT task_key FROM task_projections WHERE conversation_id = ? AND task_key LIKE ?')
@@ -266,12 +259,21 @@ function upsertConversationRowTx(
 }
 
 function upsertTaskRowTx(db: DatabaseSync, task: TaskRow): void {
+  const detail = {
+    ...(task.outcome !== undefined ? { outcome: task.outcome } : {}),
+    ...(task.commandExit !== undefined ? { commandExit: task.commandExit } : {}),
+    ...(task.queuedCount !== undefined ? { queuedCount: task.queuedCount } : {}),
+    ...(task.acknowledgedAt !== undefined ? { acknowledgedAt: task.acknowledgedAt } : {}),
+    ...(task.revision !== undefined ? { revision: task.revision } : {}),
+    ...(task.reason !== undefined ? { reason: task.reason } : {}),
+    ...(task.actions !== undefined ? { actions: task.actions } : {}),
+  };
   db.prepare(
     `INSERT OR REPLACE INTO task_projections (
       task_key, conversation_id, submission_id, title, state,
       needs_attention, is_active, active_plan_id, plan_ids_json,
-      outcome_state, writer_state, started_at, updated_at, completed_at, latest_event
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      outcome_state, writer_state, started_at, updated_at, completed_at, latest_event, detail_json
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     task.taskKey,
     task.conversationId,
@@ -288,6 +290,7 @@ function upsertTaskRowTx(db: DatabaseSync, task: TaskRow): void {
     task.updatedAt,
     task.completedAt ?? null,
     task.latestEvent ?? null,
+    Object.keys(detail).length > 0 ? JSON.stringify(detail) : null,
   );
 }
 
@@ -617,7 +620,7 @@ export function createWorkspaceProjector(
         const sql = `
           SELECT task_key, conversation_id, submission_id, title, state,
                  needs_attention, active_plan_id, plan_ids_json,
-                 outcome_state, writer_state, started_at, updated_at, completed_at, latest_event
+                 outcome_state, writer_state, started_at, updated_at, completed_at, latest_event, detail_json
           FROM task_projections
           ${whereSql}
           ORDER BY updated_at DESC, task_key DESC
@@ -638,6 +641,7 @@ export function createWorkspaceProjector(
           updated_at: string;
           completed_at: string | null;
           latest_event: string | null;
+          detail_json: string | null;
         }>;
       });
 
@@ -668,6 +672,17 @@ export function createWorkspaceProjector(
         } catch {
           planIds = [];
         }
+        let detail: Partial<TaskRow> = {};
+        if (r.detail_json) {
+          try {
+            const parsed = JSON.parse(r.detail_json);
+            if (typeof parsed === 'object' && parsed !== null) {
+              detail = parsed as Partial<TaskRow>;
+            }
+          } catch {
+            detail = {};
+          }
+        }
         const item: TaskRow = {
           taskKey: r.task_key,
           conversationId: r.conversation_id,
@@ -679,6 +694,13 @@ export function createWorkspaceProjector(
           planIds,
           ...(r.outcome_state !== null ? { outcomeState: r.outcome_state } : {}),
           ...(r.writer_state !== null ? { writerState: r.writer_state } : {}),
+          ...(detail.outcome !== undefined ? { outcome: detail.outcome } : {}),
+          ...(detail.commandExit !== undefined ? { commandExit: detail.commandExit } : {}),
+          ...(detail.queuedCount !== undefined ? { queuedCount: detail.queuedCount } : {}),
+          ...(detail.acknowledgedAt !== undefined ? { acknowledgedAt: detail.acknowledgedAt } : {}),
+          ...(detail.revision !== undefined ? { revision: detail.revision } : {}),
+          ...(detail.reason !== undefined ? { reason: detail.reason } : {}),
+          ...(detail.actions !== undefined ? { actions: detail.actions } : {}),
           ...(r.started_at !== null ? { startedAt: r.started_at } : {}),
           updatedAt: r.updated_at,
           ...(r.completed_at !== null ? { completedAt: r.completed_at } : {}),

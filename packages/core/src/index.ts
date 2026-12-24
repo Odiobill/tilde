@@ -54,6 +54,15 @@ export {
   INLINE_TEXT_MAX_BYTES,
 } from './history.js';
 export {
+  TaskNotFoundError,
+  createTaskAcknowledgementStore,
+  deriveTask,
+  type TaskAcknowledgementRecord,
+  type TaskAcknowledgementStore,
+  type TaskEvidence,
+  type TaskSubmissionState,
+} from './task-evidence.js';
+export {
   DraftConflictError,
   InvalidDraftError,
   createDraftStore,

@@ -4,7 +4,7 @@ import { parseArgs, type ParseArgsOptionsConfig } from 'node:util';
 export type CliCommand =
   | { kind: 'tui'; conversationId?: string; newConversation: boolean }
   | { kind: 'ask'; prompt: string; background: boolean; newConversation: boolean; json: boolean }
-  | { kind: 'tasks'; all: boolean; json: boolean }
+  | { kind: 'tasks'; all: boolean; attention?: boolean; json: boolean }
   | { kind: 'attach'; conversationId: string }
   | { kind: 'logs'; conversationId: string; follow: boolean; json: boolean }
   | { kind: 'cancel'; conversationId: string }
@@ -141,6 +141,7 @@ function parseAsk(args: string[]): CliCommand {
 function parseTasks(args: string[]): CliCommand {
   const { values, positionals } = runParseArgs(args, {
     all: { type: 'boolean', short: 'a' },
+    attention: { type: 'boolean' },
     json: { type: 'boolean' },
     help: { type: 'boolean', short: 'h' },
   });
@@ -151,6 +152,7 @@ function parseTasks(args: string[]): CliCommand {
   return {
     kind: 'tasks',
     all: Boolean(values.all),
+    ...(values.attention ? { attention: true } : {}),
     json: Boolean(values.json),
   };
 }

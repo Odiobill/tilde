@@ -116,6 +116,7 @@ export const DAEMON_CAPABILITIES: readonly string[] = Object.freeze([
   'workspace.pages',
   'workspace.preferences',
   'workspace.drafts',
+  'workspace.tasks',
   'submissions.idempotent',
 ]);
 
@@ -903,8 +904,7 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
         'conversationId',
         'conversations.cancel',
       );
-      await deps.engine.cancelRun(conversationId);
-      return { ok: true };
+      return await deps.engine.cancelRun(conversationId);
     },
     'plans.decide': async (params) => {
       const obj = requiredParamsObject(params, 'plans.decide');
@@ -966,6 +966,21 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
           stamp: eventBroker.currentStamp(),
         },
       );
+    },
+    'tasks.acknowledge': async (params) => {
+      const obj = requiredParamsObject(params, 'tasks.acknowledge');
+      const conversationId = requireNonEmptyString(obj, 'conversationId', 'tasks.acknowledge');
+      const submissionId = requireNonEmptyString(obj, 'submissionId', 'tasks.acknowledge');
+      const expectedRevision = requireNonEmptyString(
+        obj,
+        'expectedRevision',
+        'tasks.acknowledge',
+      );
+      return await deps.engine.acknowledgeTask({
+        conversationId,
+        submissionId,
+        expectedRevision,
+      });
     },
   };
 
