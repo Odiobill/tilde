@@ -102,6 +102,8 @@ export function planRowToPayload(row: PlanRow): PlanCheckPayload {
 }
 
 export function planRowHasExternalizedSteps(row: PlanRow): boolean {
+  if (row.stepsRef) return true;
+  if (row.totalSteps !== undefined && row.totalSteps !== row.steps.length) return true;
   for (const step of row.steps) {
     if (step.kind === 'shell' && step.commandRef) return true;
     if (step.kind === 'write_file' && step.contentRef) return true;
@@ -173,6 +175,29 @@ export async function inspectPlan(
       { code: 'REVISION_CONFLICT', currentRevision: targetRow.revision },
     );
     throw err;
+  }
+
+  if (targetRow.stepsRef) {
+    const rawSteps = await readAllContentRefChunks(
+      transport,
+      conversationId,
+      targetRow.stepsRef.ref,
+    );
+    const parsedSteps = JSON.parse(rawSteps) as PlanStep[];
+    if (
+      !Array.isArray(parsedSteps) ||
+      (targetRow.totalSteps !== undefined && parsedSteps.length !== targetRow.totalSteps)
+    ) {
+      throw new Error(`INCOMPLETE_PLAN_STEPS: plan "${id}" steps could not be fully verified`);
+    }
+    const base = planRowToPayload(targetRow);
+    return {
+      ...base,
+      steps: parsedSteps,
+    };
+  }
+  if (targetRow.totalSteps !== undefined && targetRow.steps.length < targetRow.totalSteps) {
+    throw new Error(`INCOMPLETE_PLAN_STEPS: plan "${id}" steps are truncated without a stepsRef`);
   }
 
   const resolvedSteps: PlanStep[] = [];

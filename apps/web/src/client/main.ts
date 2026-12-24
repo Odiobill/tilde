@@ -605,6 +605,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
   const planReviewBlocked = new Map<string, string>();
   let taskCenterRows: TaskRow[] = [];
   let taskCenterFilter: TaskCenterFilter = 'all';
+  let taskCenterRefreshTimer: ReturnType<typeof setTimeout> | undefined;
 
   let activeProvisionalKey: string | undefined;
   const activeDraftKey = (): string => {
@@ -820,6 +821,18 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
       store.dispatch({ type: 'event', event });
       if (event.type === 'oauth_completed') void refreshProviders();
       else emitBrowserNotification(event);
+      if (
+        capabilities.workspacePages &&
+        (event.type === 'plan_pending' ||
+          event.type === 'plan_updated' ||
+          event.type === 'run_started' ||
+          event.type === 'run_completed' ||
+          event.type === 'run_failed' ||
+          event.type === 'run_cancelled' ||
+          event.type === 'conversation_updated')
+      ) {
+        scheduleTaskCenterRefresh();
+      }
     },
     onResyncNeeded: () => {
       if (destroyed) return;
@@ -966,7 +979,9 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
             })
           : transport.call('conversations.list', undefined),
         capabilities.workspacePages
-          ? transport.call('tasks.page', { filter: 'active' })
+          ? transport.call('tasks.page', {
+              filter: taskCenterFilter === 'attention' ? 'attention' : 'all',
+            })
           : transport.call('tasks.list', undefined),
       ]);
 
@@ -1224,6 +1239,64 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
     }
   };
 
+  const scheduleTaskCenterRefresh = (): void => {
+    if (destroyed || !capabilities.workspacePages) return;
+    if (taskCenterRefreshTimer !== undefined) {
+      clearTimeout(taskCenterRefreshTimer);
+    }
+    taskCenterRefreshTimer = setTimeout(() => {
+      taskCenterRefreshTimer = undefined;
+      void refreshTaskCenter();
+    }, 150);
+  };
+
+  const handleCancelConversation = (convId: string): void => {
+    void transport
+      .call('conversations.cancel', { conversationId: convId })
+      .then((res) => {
+        if (destroyed) return;
+        const notes: string[] = [];
+        if (res && typeof res.withdrawnQueued === 'number' && res.withdrawnQueued > 0) {
+          notes.push(`Withdrew ${res.withdrawnQueued} queued message${res.withdrawnQueued === 1 ? '' : 's'}.`);
+        }
+        if (res && Array.isArray(res.detachedRunningPlans) && res.detachedRunningPlans.length > 0) {
+          notes.push('Detached elevated work continues until it finishes.');
+        }
+        if (notes.length > 0) {
+          store.dispatch({ type: 'run_error_set', conversationId: convId, error: notes.join(' ') });
+        }
+        return refreshTaskCenter();
+      })
+      .catch(() => undefined);
+  };
+
+  const triggerPlanInspect = (planId: string): void => {
+    const rev = planRevisions.get(planId);
+    const activeId = store.getState().activeConversationId;
+    if (capabilities.historyPages && activeId && rev) {
+      void inspectPlan(transport, activeId, planId, rev)
+        .then((fullPlan) => {
+          if (destroyed) return;
+          reviewedPlanRevisions.set(planId, rev);
+          planReviewBlocked.delete(planId);
+          store.dispatch({
+            type: 'event',
+            event: {
+              type: 'plan_updated',
+              conversationId: fullPlan.conversationId,
+              plan: fullPlan,
+              timestamp: fullPlan.updatedAt,
+            },
+          });
+        })
+        .catch((err) => {
+          if (destroyed) return;
+          planReviewBlocked.set(planId, errorMessage(err));
+          renderWorkspaceSlot(store.getState());
+        });
+    }
+  };
+
   const handlePlanDecision = async (planId: string, decision: 'proceed' | 'skip'): Promise<void> => {
     const state = store.getState();
     const plan = state.pendingPlans.find((item) => item.planId === planId);
@@ -1408,7 +1481,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
     onCancelRun: () => {
       const activeId = store.getState().activeConversationId;
       if (activeId) {
-        void transport.call('conversations.cancel', { conversationId: activeId }).catch(() => undefined);
+        handleCancelConversation(activeId);
       }
     },
     onSelectModel: (providerId, modelId) => {
@@ -1611,7 +1684,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
           });
       },
     });
-    if (capabilities.workspacePages && taskCenterRows.length > 0) {
+    if (capabilities.workspacePages) {
       railEl.appendChild(
         renderTasksView(doc, taskCenterRows, {
           filter: taskCenterFilter,
@@ -1624,7 +1697,11 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
             if (task.activePlanId) {
               expandedPlanIds.add(task.activePlanId);
             }
-            void openThread(task.conversationId);
+            void openThread(task.conversationId).then(() => {
+              if (!destroyed && task.activePlanId) {
+                triggerPlanInspect(task.activePlanId);
+              }
+            });
           },
           onAcknowledgeTask: (task) => {
             if (!task.revision) return;
@@ -1638,23 +1715,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
               .catch(() => refreshTaskCenter());
           },
           onStopConversation: (convId) => {
-            void transport
-              .call('conversations.cancel', { conversationId: convId })
-              .then((res) => {
-                if (destroyed) return;
-                const notes: string[] = [];
-                if (res && typeof res.withdrawnQueued === 'number' && res.withdrawnQueued > 0) {
-                  notes.push(`Withdrew ${res.withdrawnQueued} queued message${res.withdrawnQueued === 1 ? '' : 's'}.`);
-                }
-                if (res && Array.isArray(res.detachedRunningPlans) && res.detachedRunningPlans.length > 0) {
-                  notes.push('Detached elevated work continues until it finishes.');
-                }
-                if (notes.length > 0) {
-                  store.dispatch({ type: 'run_error_set', conversationId: convId, error: notes.join(' ') });
-                }
-                return refreshTaskCenter();
-              })
-              .catch(() => undefined);
+            handleCancelConversation(convId);
           },
         }),
       );
@@ -1679,22 +1740,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
         onCancelRun: () => {
           const activeId = store.getState().activeConversationId;
           if (activeId) {
-            void transport
-              .call('conversations.cancel', { conversationId: activeId })
-              .then((res) => {
-                if (destroyed) return;
-                const notes: string[] = [];
-                if (res && typeof res.withdrawnQueued === 'number' && res.withdrawnQueued > 0) {
-                  notes.push(`Withdrew ${res.withdrawnQueued} queued message${res.withdrawnQueued === 1 ? '' : 's'}.`);
-                }
-                if (res && Array.isArray(res.detachedRunningPlans) && res.detachedRunningPlans.length > 0) {
-                  notes.push('Detached elevated work continues until it finishes.');
-                }
-                if (notes.length > 0) {
-                  store.dispatch({ type: 'run_error_set', conversationId: activeId, error: notes.join(' ') });
-                }
-              })
-              .catch(() => undefined);
+            handleCancelConversation(activeId);
           }
         },
         onSelectModel: (providerId, modelId) => {
@@ -1707,30 +1753,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
             return;
           }
           expandedPlanIds.add(planId);
-          const rev = planRevisions.get(planId);
-          const activeId = store.getState().activeConversationId;
-          if (capabilities.historyPages && activeId && rev) {
-            void inspectPlan(transport, activeId, planId, rev)
-              .then((fullPlan) => {
-                if (destroyed) return;
-                reviewedPlanRevisions.set(planId, rev);
-                planReviewBlocked.delete(planId);
-                store.dispatch({
-                  type: 'event',
-                  event: {
-                    type: 'plan_updated',
-                    conversationId: fullPlan.conversationId,
-                    plan: fullPlan,
-                    timestamp: fullPlan.updatedAt,
-                  },
-                });
-              })
-              .catch((err) => {
-                if (destroyed) return;
-                planReviewBlocked.set(planId, errorMessage(err));
-                renderWorkspaceSlot(store.getState());
-              });
-          }
+          triggerPlanInspect(planId);
           renderWorkspaceSlot(store.getState());
         },
         onPlanProceed: (planId) => void handlePlanDecision(planId, 'proceed'),
@@ -2269,11 +2292,13 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
       if (destroyed) {
         return;
       }
-      if (destroyOptions?.flush !== false) {
-        void draftController.flushAll();
+      if (taskCenterRefreshTimer !== undefined) {
+        clearTimeout(taskCenterRefreshTimer);
+        taskCenterRefreshTimer = undefined;
       }
+      const shouldFlush =
+        destroyOptions?.flush !== false && draftController.hasDirtyDrafts();
       destroyed = true;
-      draftController.clearAll();
       threadController.reset();
       doc.removeEventListener('visibilitychange', onVisibilityChange);
       doc.removeEventListener('keydown', onKeyDown);
@@ -2281,8 +2306,22 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
       unsubStatus();
       unsubEvents();
       for (const area of mountRoot.querySelectorAll('textarea')) area.value = '';
-      transport.close();
       clearElement(mountRoot);
+      if (shouldFlush) {
+        const flushPromise = draftController.flushAll().catch(() => undefined);
+        const timer = setTimeout(() => {
+          draftController.clearAll();
+          transport.close();
+        }, 250);
+        void flushPromise.finally(() => {
+          clearTimeout(timer);
+          draftController.clearAll();
+          transport.close();
+        });
+      } else {
+        draftController.clearAll();
+        transport.close();
+      }
     },
   };
 }

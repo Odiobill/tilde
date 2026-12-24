@@ -273,4 +273,130 @@ describe('Task evidence derivation and cancellation semantics', () => {
     });
     assert.equal(warned.state, 'completed_with_warnings');
   });
+
+  it('cancelling an unlaunched pending plan does not produce false outcome_unknown or block archiving', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({ defaultProvider: 'faux-unlaunched', defaultModel: 'faux-unlaunched-model' });
+    const auth = createAuthManager({ paths, config });
+    const memory = createMemoryStore(paths.memoryPath);
+
+    const models = buildModels('faux-unlaunched', () => fauxAssistantMessage('ok'));
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => models,
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    const conv = await engine.createConversation({ title: 'Pending plan cancel' });
+    const planStore = new PlanStore(paths.runsDir);
+    const pending = await planStore.create({
+      conversationId: conv.id,
+      summary: 'Never approved plan',
+      requiresRoot: false,
+      steps: [{ kind: 'shell', command: 'echo never-ran' }],
+    });
+
+    await engine.cancelRun(conv.id);
+
+    const updatedPlan = await planStore.get(pending.planId);
+    assert.ok(updatedPlan);
+    const derived = deriveTask({
+      conversationId: conv.id,
+      submissionId: 's-cancel',
+      title: conv.title,
+      submissionState: 'cancelled',
+      plans: [updatedPlan],
+      updatedAt: updatedPlan.updatedAt,
+    });
+    assert.notEqual(derived.state, 'outcome_unknown');
+    assert.equal(derived.needsAttention, false);
+
+    // Conversation with only cancelled unlaunched plan MUST be archivable!
+    const archived = await engine.updateConversation({
+      conversationId: conv.id,
+      expectedRevision: conv.revision ?? `pref:${conv.id}:0`,
+      patch: { archived: true },
+    });
+    assert.ok(archived.archivedAt);
+  });
+
+  it('clean follow-up submission is not tainted by an older skipped plan in the same conversation', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({ defaultProvider: 'faux-scope', defaultModel: 'faux-scope-model' });
+    const auth = createAuthManager({ paths, config });
+    const memory = createMemoryStore(paths.memoryPath);
+
+    const models = buildModels('faux-scope', () => fauxAssistantMessage('Clean follow-up answer'));
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => models,
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    const conv = await engine.createConversation({ title: 'Plan scoping' });
+    const planStore = new PlanStore(paths.runsDir);
+    const oldPlan = await planStore.create({
+      conversationId: conv.id,
+      summary: 'Old skipped plan',
+      requiresRoot: false,
+      steps: [{ kind: 'shell', command: 'echo old' }],
+    });
+    await planStore.transition(oldPlan.planId, 'pending', { status: 'skipped', decision: 'skip' });
+
+    const done = new Promise<void>((resolve) => {
+      const unsub = engine.subscribe((ev) => {
+        if (ev.type === 'run_completed' && ev.conversationId === conv.id) {
+          unsub();
+          resolve();
+        }
+      });
+    });
+    const { submissionId } = await engine.sendMessage(conv.id, 'Clean question');
+    await done;
+
+    const tasks = await engine.pageTasks({ filter: 'all' });
+    const row = tasks.items.find((t) => t.conversationId === conv.id && t.submissionId === submissionId);
+    assert.ok(row);
+    assert.equal(row.state, 'completed');
+  });
+
+  it('acknowledgeTask resolves a task beyond the newest 100 rows', async () => {
+    const { paths } = await makeTestEnv();
+    const { openWorkspace } = await import('./workspace.js');
+    const { createWorkspaceProjector } = await import('./projections.js');
+    const { createOpaqueTokenCodec } = await import('./content.js');
+    const ws = await openWorkspace(paths);
+    try {
+      const projector = createWorkspaceProjector(ws, createOpaqueTokenCodec('test-ep'));
+      for (let i = 1; i <= 105; i += 1) {
+        projector.upsertTask(
+          deriveTask({
+            conversationId: String(i),
+            submissionId: `s-${i}`,
+            title: `Task ${i}`,
+            submissionState: 'failed',
+            plans: [],
+            updatedAt: `2026-12-20T00:${String(Math.floor(i / 60)).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}Z`,
+          }),
+        );
+      }
+      const oldest = projector.getTaskByKey('1:s-1');
+      assert.ok(oldest, 'Expected direct task lookup beyond 100 rows');
+      assert.equal(oldest.conversationId, '1');
+    } finally {
+      ws.close();
+    }
+  });
 });

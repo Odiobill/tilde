@@ -1396,3 +1396,211 @@ it('web export joins paged chunks into valid JSON and triggers browser download 
   assert.equal(res.mimeType, 'application/json; charset=utf-8');
   assert.equal(calls.length, 2);
 });
+
+it('draft controller recovers from tombstoned send, clears whitespace-padded sends, and guards discard by sessionEpoch', async () => {
+  const { createWebDraftController } = await import('../client/drafts.js');
+  let nowMs = 0;
+  const timers = new Map<number, { due: number; fn: () => void }>();
+  let nextTimerId = 1;
+  let serverRev = 'draft:c1:1';
+  let serverDraft: { conversationId: string; text: string; revision: string; contextRevision: string; editedAt: string } | null = {
+    conversationId: 'c1',
+    text: 'hello  \n',
+    revision: serverRev,
+    contextRevision: 'ctx:c1',
+    editedAt: '2026-12-20T00:00:00Z',
+  };
+  let savedTexts: string[] = [];
+  let resolveLateDiscard!: () => void;
+  const lateDiscardP = new Promise<void>((r) => {
+    resolveLateDiscard = r;
+  });
+
+  const controller = createWebDraftController({
+    debounceMs: 500,
+    setTimer: (fn, ms) => {
+      const id = nextTimerId++;
+      timers.set(id, { due: nowMs + ms, fn });
+      return id as unknown as ReturnType<typeof setTimeout>;
+    },
+    clearTimer: (id) => {
+      timers.delete(id as unknown as number);
+    },
+    isConnected: () => true,
+    supportsDrafts: () => true,
+    getDraft: async () => ({ draft: serverDraft, revision: serverRev }),
+    saveDraft: async (params) => {
+      if (params.expectedRevision !== serverRev) {
+        throw Object.assign(new Error('REVISION_CONFLICT'), {
+          code: 'REVISION_CONFLICT',
+          data: { code: 'REVISION_CONFLICT', currentRevision: serverRev },
+        });
+      }
+      serverRev = `draft:c1:${savedTexts.length + 3}`;
+      serverDraft = {
+        conversationId: 'c1',
+        text: params.text,
+        revision: serverRev,
+        contextRevision: params.contextRevision,
+        editedAt: '2026-12-20T00:01:00Z',
+      };
+      savedTexts.push(params.text);
+      return serverDraft;
+    },
+    discardDraft: async () => {
+      await lateDiscardP;
+      return { ok: true };
+    },
+    lookupSubmission: async () => ({ state: 'absent' }),
+  });
+
+  const advance = async (ms: number) => {
+    nowMs += ms;
+    for (const [id, entry] of [...timers.entries()]) {
+      if (entry.due <= nowMs) {
+        timers.delete(id);
+        entry.fn();
+      }
+    }
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+  };
+
+  // Finding #6: trailing whitespace/newline draft clears on completeSend when composer trims on submit!
+  await controller.loadConversation('c1', 'ctx:c1');
+  const intent = controller.prepareSend('c1', 'hello');
+  // Simulate server tombstoning draft:c1:1 -> draft:c1:tombstone:2
+  serverRev = 'draft:c1:tombstone:2';
+  serverDraft = null;
+  controller.completeSend('c1', intent.requestId);
+  assert.equal(controller.getText('c1'), '', 'Trailing whitespace draft must clear on completeSend');
+
+  // Finding #5: next edit must recover tombstone revision and save cleanly instead of stalling!
+  controller.setText('c1', 'next draft after send');
+  await advance(500);
+  await advance(500);
+  assert.deepEqual(savedTexts, ['next draft after send']);
+  assert.equal(controller.isPendingSync('c1'), false);
+
+  // Finding #7: discard() after session clearAll() must NOT overwrite new session's serverRevision!
+  const oldDiscardP = controller.discard('c1');
+  controller.clearAll();
+  serverRev = 'draft:c1:new-session';
+  serverDraft = {
+    conversationId: 'c1',
+    text: 'fresh session draft',
+    revision: serverRev,
+    contextRevision: 'ctx:c1',
+    editedAt: '2026-12-20T00:02:00Z',
+  };
+  await controller.loadConversation('c1', 'ctx:c1');
+  serverRev = 'draft:c1:stale-old-discard';
+  resolveLateDiscard();
+  await oldDiscardP;
+  assert.equal(controller.getRevision('c1'), 'draft:c1:new-session');
+});
+
+it('Web Task Center remains visible on empty attention filter and composer Cancel surfaces withdrawn count', async t => {
+  const { mountTildeWebApp } = await import('../client/main.js');
+  const doc = createFakeDocument();
+  const head = doc.createElement('head');
+  Object.assign(doc, { head });
+  const root = doc.createElement('div');
+  root.id = 'app';
+  doc.body.appendChild(root);
+
+  let taskFilterSeen: string | undefined;
+  const transport = {
+    async session() {
+      return { mode: 'local' as const, phase: 'local' as const, stableUrl: false };
+    },
+    async sessionAction() {},
+    async devices() {
+      return { currentId: 'd1', devices: [] };
+    },
+    onEvent: () => () => {},
+    onStatus(cb: (s: string) => void) {
+      this.connect = async () => cb('connected');
+      return () => {};
+    },
+    async connect() {},
+    close() {},
+    setVisible() {},
+    async call(method: string, params?: Record<string, unknown>) {
+      if (method === 'health') {
+        return {
+          ok: true,
+          pid: 1,
+          version: '0.3.0',
+          epoch: 'ep-tc',
+          capabilities: ['history.pages', 'workspace.pages', 'workspace.tasks'],
+        };
+      }
+      if (method === 'config.get') return { defaultProvider: 'p1', defaultModel: 'm1' };
+      if (method === 'auth.listProviders') {
+        return [{ providerId: 'p1', name: 'P1', kind: 'builtin', configured: true, models: ['m1'] }];
+      }
+      if (method === 'memory.get') return { content: '' };
+      if (method === 'events.subscribe') return { ok: true, subscribed: true, stamp: { epoch: 'ep-tc', sequence: 1 } };
+      if (method === 'conversations.page') {
+        return {
+          items: [{ id: '1', title: 'Running chat', status: 'running', revision: 'pref:1:0', createdAt: '2026-12-20T01:00:00Z', updatedAt: '2026-12-20T01:00:00Z' }],
+          revision: 'g1',
+          stamp: { epoch: 'ep-tc', sequence: 1 },
+        };
+      }
+      if (method === 'tasks.page') {
+        taskFilterSeen = String(params?.filter ?? 'all');
+        if (taskFilterSeen === 'attention') {
+          return { items: [], revision: 'g1', stamp: { epoch: 'ep-tc', sequence: 1 } };
+        }
+        return {
+          items: [
+            {
+              taskKey: '1:s1',
+              conversationId: '1',
+              submissionId: 's1',
+              title: 'Running chat',
+              state: 'running',
+              needsAttention: false,
+              planIds: [],
+              updatedAt: '2026-12-20T01:00:00Z',
+            },
+          ],
+          revision: 'g1',
+          stamp: { epoch: 'ep-tc', sequence: 1 },
+        };
+      }
+      if (method === 'messages.page') return { items: [], revision: 'e0', stamp: { epoch: 'ep-tc', sequence: 1 } };
+      if (method === 'plans.page') return { items: [], revision: 'p0', stamp: { epoch: 'ep-tc', sequence: 1 } };
+      if (method === 'conversations.cancel') {
+        return { ok: true, withdrawnQueued: 2 };
+      }
+      return [];
+    },
+  };
+
+  const app = mountTildeWebApp({
+    doc: doc.asDocument(),
+    transport: transport as unknown as import('../client/transport.js').TildeTransport,
+  });
+  t.after(() => app.destroy());
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  // Finding #10: clicking Needs attention when empty must keep Task Center + All filter visible!
+  const attnBtn = root.querySelector('[data-task-filter="attention"]');
+  assert.ok(attnBtn, 'Expected Task Center filter button');
+  click(attnBtn);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.ok(root.querySelector('[data-task-filter="all"]'), 'Task Center must remain visible when attention filter returns 0 items');
+
+  // Finding #12: clicking composer Cancel must surface withdrawnQueued!
+  const cancelBtn = root.querySelector('.composer-cancel-btn');
+  assert.ok(cancelBtn, 'Expected composer Cancel button while running');
+  click(cancelBtn);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.match(root.textContent, /Withdrew 2 queued/);
+});

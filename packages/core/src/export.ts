@@ -166,22 +166,44 @@ export function computeExportRevision(snapshot: ExportSourceSnapshot): Revision 
       pinnedAt: snapshot.summary.pinnedAt ?? null,
       archivedAt: snapshot.summary.archivedAt ?? null,
       prefRev: snapshot.summary.revision ?? null,
-      messages: snapshot.messages.map((m) => [
-        m.id,
-        m.role,
-        m.createdAt,
-        m.content.length,
-        m.activities?.map((a) => [a.id, a.status, a.exitCode ?? null, a.output?.length ?? 0]) ?? null,
-      ]),
-      plans: snapshot.plans.map((p) => [
-        p.planId,
-        p.status,
-        p.updatedAt,
-        p.exitCode ?? null,
-        p.outputTail?.length ?? 0,
-      ]),
     }),
   );
+  for (const m of snapshot.messages) {
+    hash.update('\x1em:');
+    hash.update(m.id);
+    hash.update('\x1f');
+    hash.update(m.role);
+    hash.update('\x1f');
+    hash.update(m.createdAt);
+    hash.update('\x1f');
+    hash.update(m.content);
+    if (m.activities) {
+      for (const a of m.activities) {
+        hash.update('\x1fa:');
+        hash.update(a.id);
+        hash.update('\x1f');
+        hash.update(a.status);
+        hash.update('\x1f');
+        hash.update(String(a.exitCode ?? ''));
+        hash.update('\x1f');
+        hash.update(a.output ?? '');
+      }
+    }
+  }
+  for (const p of snapshot.plans) {
+    hash.update('\x1ep:');
+    hash.update(p.planId);
+    hash.update('\x1f');
+    hash.update(p.status);
+    hash.update('\x1f');
+    hash.update(p.updatedAt);
+    hash.update('\x1f');
+    hash.update(String(p.exitCode ?? ''));
+    hash.update('\x1f');
+    hash.update(JSON.stringify(p.steps));
+    hash.update('\x1f');
+    hash.update(p.outputTail ?? '');
+  }
   return `exp:${hash.digest('hex').slice(0, 24)}`;
 }
 
@@ -458,7 +480,8 @@ export interface ExportPager {
   clear(): void;
 }
 
-const MAX_CACHED_EXPORTS = 8;
+const MAX_CACHED_EXPORTS = 4;
+const MAX_CACHED_EXPORT_BYTES = 2 * 1024 * 1024;
 
 /**
  * Creates a bounded snapshot-pinned export pager. Every page verifies that the
@@ -466,6 +489,22 @@ const MAX_CACHED_EXPORTS = 8;
  */
 export function createExportPager(): ExportPager {
   const cache = new Map<string, { revision: Revision; buffer: Buffer }>();
+  let cachedBytes = 0;
+
+  const evictUntilWithinBudget = (incomingBytes: number): void => {
+    while (
+      cache.size > 0 &&
+      (cache.size >= MAX_CACHED_EXPORTS || cachedBytes + incomingBytes > MAX_CACHED_EXPORT_BYTES)
+    ) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = cache.get(oldestKey);
+      cache.delete(oldestKey);
+      if (oldest) {
+        cachedBytes -= oldest.buffer.byteLength;
+      }
+    }
+  };
 
   const getOrRenderBuffer = (
     snapshot: ExportSourceSnapshot,
@@ -482,13 +521,11 @@ export function createExportPager(): ExportPager {
     }
     const text = renderExportDocument(snapshot, format, includeTools, snapshot.summary.updatedAt);
     const buffer = Buffer.from(text, 'utf8');
-    if (cache.size >= MAX_CACHED_EXPORTS) {
-      const oldestKey = cache.keys().next().value;
-      if (oldestKey !== undefined) {
-        cache.delete(oldestKey);
-      }
+    if (buffer.byteLength <= MAX_CACHED_EXPORT_BYTES) {
+      evictUntilWithinBudget(buffer.byteLength);
+      cache.set(key, { revision, buffer });
+      cachedBytes += buffer.byteLength;
     }
-    cache.set(key, { revision, buffer });
     return buffer;
   };
 
@@ -544,6 +581,7 @@ export function createExportPager(): ExportPager {
 
     clear(): void {
       cache.clear();
+      cachedBytes = 0;
     },
   };
 }

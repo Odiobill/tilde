@@ -1636,4 +1636,54 @@ describe('TildeTuiApp', () => {
     terminal.type('\x04');
     assert.equal(await runP, ExitCode.Ok);
   });
+
+  it('TUI draft controller guards discard and reconcilePendingSend by sessionEpoch and recovers tombstone revision', async () => {
+    const { createTuiDraftController } = await import('./drafts.js');
+    let serverRev = 'draft:c1:1';
+    let serverDraft: { conversationId: string; text: string; revision: string; contextRevision: string; editedAt: string } | null = null;
+    const savedTexts: string[] = [];
+    let resolveLookup!: (v: { state: 'accepted'; submissionId: string }) => void;
+    const lookupP = new Promise<{ state: 'accepted'; submissionId: string }>((r) => {
+      resolveLookup = r;
+    });
+
+    const controller = createTuiDraftController({
+      debounceMs: 10,
+      isConnected: () => true,
+      supportsDrafts: () => true,
+      getDraft: async () => ({ draft: serverDraft, revision: serverRev }),
+      saveDraft: async (params) => {
+        if (params.expectedRevision !== serverRev) {
+          throw Object.assign(new Error('REVISION_CONFLICT'), {
+            code: 'REVISION_CONFLICT',
+            data: { code: 'REVISION_CONFLICT', currentRevision: serverRev },
+          });
+        }
+        serverRev = `draft:c1:${savedTexts.length + 2}`;
+        serverDraft = {
+          conversationId: 'c1',
+          text: params.text,
+          revision: serverRev,
+          contextRevision: params.contextRevision,
+          editedAt: '2026-12-20T00:00:00Z',
+        };
+        savedTexts.push(params.text);
+        return serverDraft;
+      },
+      discardDraft: async () => ({ ok: true }),
+      lookupSubmission: () => lookupP,
+    });
+
+    controller.setText('c1', 'old session text');
+    const oldIntent = controller.prepareSend('c1', 'old session text');
+    const oldReconcile = controller.reconcilePendingSend('c1');
+    controller.clearAll();
+    controller.setText('c1', 'new session text');
+    const newIntent = controller.prepareSend('c1', 'new session text');
+    assert.notEqual(newIntent.requestId, oldIntent.requestId);
+    resolveLookup({ state: 'accepted', submissionId: 's-old' });
+    await oldReconcile;
+    assert.equal(controller.getText('c1'), 'new session text');
+    controller.clearAll();
+  });
 });

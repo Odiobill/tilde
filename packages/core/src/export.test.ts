@@ -346,4 +346,42 @@ describe('M2.8 ordered transcript export', () => {
       await engine.close();
     }
   });
+
+  it('invalidates export snapshot revision on same-length content changes', async () => {
+    const { computeExportRevision } = await import('./export.js');
+    const baseSummary = {
+      id: '1',
+      title: 'Chat',
+      status: 'idle' as const,
+      createdAt: '2026-12-20T00:00:00Z',
+      updatedAt: '2026-12-20T00:00:01Z',
+    };
+    const rev1 = computeExportRevision({
+      summary: baseSummary,
+      messages: [
+        {
+          id: 'm1',
+          conversationId: '1',
+          role: 'assistant',
+          content: 'AAAA',
+          createdAt: '2026-12-20T00:00:01Z',
+        },
+      ],
+      plans: [],
+    });
+    const rev2 = computeExportRevision({
+      summary: baseSummary,
+      messages: [
+        {
+          id: 'm1',
+          conversationId: '1',
+          role: 'assistant',
+          content: 'BBBB',
+          createdAt: '2026-12-20T00:00:01Z',
+        },
+      ],
+      plans: [],
+    });
+    assert.notEqual(rev1, rev2);
+  });
 });

@@ -90,6 +90,8 @@ export interface PlanRow {
   warning?: string;
   requiresRoot: boolean;
   steps: PlanStepRow[];
+  stepsRef?: ContentRef;
+  totalSteps?: number;
   status: PlanStatus;
   revision: Revision;
   createdAt: string;

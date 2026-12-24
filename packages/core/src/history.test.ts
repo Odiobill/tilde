@@ -430,5 +430,32 @@ describe('History paging and content chunking', () => {
       bytes <= MAX_PAGE_ENVELOPE_BYTES,
       `Expected plans.page with 400 steps to fit within ${MAX_PAGE_ENVELOPE_BYTES}, got ${bytes}`,
     );
+
+    // Finding #1: truncated multi-step plans MUST expose stepsRef + totalSteps and be readable via content.read
+    // without silently dropping steps or allowing legacy unreviewed approval.
+    const row = page.items[0]!;
+    assert.equal(row.totalSteps, manySteps.length);
+    assert.ok(row.stepsRef, 'Expected truncated multi-step plan to attach stepsRef');
+    const chunks: string[] = [];
+    let offset = 0;
+    while (true) {
+      const res = await engine.readContent({
+        conversationId: '2',
+        ref: row.stepsRef.ref,
+        offset,
+      });
+      chunks.push(res.text);
+      if (res.eof) break;
+      offset = res.nextOffset;
+    }
+    const fullSteps = JSON.parse(chunks.join('')) as Array<{ kind: string; command: string }>;
+    assert.equal(fullSteps.length, manySteps.length);
+    assert.equal(fullSteps[fullSteps.length - 1]!.command, manySteps[manySteps.length - 1]!.command);
+
+    // Legacy proceed without expectedRevision must be rejected on a multi-step truncated plan too.
+    await assert.rejects(
+      () => engine.decidePlan(row.planId, 'proceed'),
+      { code: 'PLAN_REVIEW_REQUIRED' },
+    );
   });
 });

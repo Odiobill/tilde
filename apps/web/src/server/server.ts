@@ -175,20 +175,23 @@ function isSafeRelativeAssetPath(relPath: string): { safe: true } | { safe: fals
   return { safe: true };
 }
 
-function collectSensitiveRpcInputs(method: TildeRpcMethod, params: unknown): string[] {
+function collectSensitiveRpcInputs(method: TildeRpcMethod, params: unknown): {
+  credentials: string[];
+  messageOnly: string[];
+} {
   if (!isPlainObject(params)) {
-    return [];
+    return { credentials: [], messageOnly: [] };
   }
   if (method === 'auth.setApiKey' && typeof params.apiKey === 'string' && params.apiKey.length > 0) {
-    return [params.apiKey];
+    return { credentials: [params.apiKey], messageOnly: [] };
   }
   if (method === 'auth.submitOAuthCode' && typeof params.code === 'string' && params.code.length > 0) {
-    return [params.code];
+    return { credentials: [params.code], messageOnly: [] };
   }
   if (method === 'drafts.save' && typeof params.text === 'string' && params.text.length > 0) {
-    return [params.text];
+    return { credentials: [], messageOnly: [params.text] };
   }
-  return [];
+  return { credentials: [], messageOnly: [] };
 }
 
 /**
@@ -791,7 +794,9 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
         }
       }
       const params = parsed.params as TildeRpcMethods[typeof rpcMethod]['params'];
-      const extraSecrets = collectSensitiveRpcInputs(rpcMethod, params);
+      const sensitiveInputs = collectSensitiveRpcInputs(rpcMethod, params);
+      const extraSecrets = sensitiveInputs.credentials;
+      const messageSecrets = [...sensitiveInputs.credentials, ...sensitiveInputs.messageOnly];
       if (
         rpcMethod === 'auth.submitOAuthCode' &&
         isPlainObject(parsed.params) &&
@@ -819,7 +824,7 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
               data?: Record<string, string>;
             } = {
               code: err.rpcCode,
-              message: authStore.redact(err.message, extraSecrets),
+              message: authStore.redact(err.message, messageSecrets),
             };
             const safeData: Record<string, string> = {};
             if (err.code !== undefined) {
@@ -846,7 +851,7 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
               id,
               error: {
                 code: JSON_RPC_SERVER_ERROR,
-                message: authStore.redact(rawMessage, extraSecrets),
+                message: authStore.redact(rawMessage, messageSecrets),
               },
             },
             extraSecrets,

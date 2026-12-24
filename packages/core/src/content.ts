@@ -39,7 +39,8 @@ export type ContentSourceKind =
   | 'entry_text'
   | 'entry_tool_result'
   | 'plan_output'
-  | 'plan_step';
+  | 'plan_step'
+  | 'plan_steps';
 
 export type PlanStepField = 'command' | 'content' | 'oldText' | 'newText';
 

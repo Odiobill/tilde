@@ -11,6 +11,7 @@ export const DRAFT_SAVE_DEBOUNCE_MS = 500;
 export interface PendingDraftSend {
   requestId: string;
   text: string;
+  submittedSeq: number;
   draftRevision?: Revision;
   state: 'sending' | 'unknown';
 }
@@ -58,6 +59,7 @@ export interface WebDraftController {
   getText(chatKey: string): string;
   setText(chatKey: string, text: string): void;
   getRevision(chatKey: string): Revision | undefined;
+  hasDirtyDrafts(): boolean;
   isPendingSync(chatKey: string): boolean;
   hasUncertainSend(chatKey: string): boolean;
   getConflict(chatKey: string): DraftConflictInfo | undefined;
@@ -232,9 +234,14 @@ export function createWebDraftController(deps: WebDraftControllerDeps): WebDraft
           };
           deps.onConflict?.(entry.conflict);
         } else if (latest) {
-          // Server was discarded/tombstoned while we edited locally; keep local text and update revision.
+          // Server was discarded/tombstoned while we edited locally; update revision and reschedule save!
           entry.serverRevision = latest.revision;
-          entry.pendingSync = true;
+          if (entry.dirty && entry.text.length > 0 && persistenceAllowed()) {
+            entry.pendingSync = false;
+            scheduleSave(chatKey, entry);
+          } else {
+            entry.pendingSync = true;
+          }
         }
         notify();
         return;
@@ -291,6 +298,15 @@ export function createWebDraftController(deps: WebDraftControllerDeps): WebDraft
 
     getRevision(chatKey: string): Revision | undefined {
       return entries.get(chatKey)?.serverRevision;
+    },
+
+    hasDirtyDrafts(): boolean {
+      for (const [key, entry] of entries.entries()) {
+        if (!isProvisional(key) && entry.dirty && persistenceAllowed()) {
+          return true;
+        }
+      }
+      return false;
     },
 
     isPendingSync(chatKey: string): boolean {
@@ -401,6 +417,7 @@ export function createWebDraftController(deps: WebDraftControllerDeps): WebDraft
       entry.pendingSend = {
         requestId,
         text,
+        submittedSeq: entry.saveSeq,
         ...(draftRevision !== undefined ? { draftRevision } : {}),
         state: 'sending',
       };
@@ -418,11 +435,30 @@ export function createWebDraftController(deps: WebDraftControllerDeps): WebDraft
       if (pending && pending.requestId === requestId) {
         entry.pendingSend = undefined;
         // Only clear local text if user has NOT edited it since submitting!
-        if (entry.text === pending.text) {
+        if (entry.saveSeq === pending.submittedSeq || entry.text === pending.text) {
           cancelEntryTimer(entry);
           entry.text = '';
           entry.dirty = false;
           entry.pendingSync = false;
+        }
+        // Refresh tombstone revision in the background if a saved draft revision was acknowledged.
+        if (
+          pending.draftRevision !== undefined &&
+          !isProvisional(chatKey) &&
+          deps.supportsDrafts() &&
+          deps.isConnected()
+        ) {
+          const epoch = sessionEpoch;
+          void deps
+            .getDraft(chatKey)
+            .then((latest) => {
+              if (epoch !== sessionEpoch || !entries.has(chatKey)) return;
+              const current = entries.get(chatKey);
+              if (current && !latest.draft) {
+                current.serverRevision = latest.revision;
+              }
+            })
+            .catch(() => undefined);
         }
       }
       notify();
@@ -476,6 +512,7 @@ export function createWebDraftController(deps: WebDraftControllerDeps): WebDraft
     },
 
     async discard(chatKey: string): Promise<void> {
+      const epoch = sessionEpoch;
       const entry = entries.get(chatKey);
       if (!entry) return;
       cancelEntryTimer(entry);
@@ -489,15 +526,19 @@ export function createWebDraftController(deps: WebDraftControllerDeps): WebDraft
             conversationId: chatKey,
             expectedRevision: entry.serverRevision,
           });
+          if (epoch !== sessionEpoch || !entries.has(chatKey)) return;
           const latest = await deps.getDraft(chatKey).catch(() => undefined);
-          if (latest && entries.has(chatKey)) {
+          if (epoch !== sessionEpoch || !entries.has(chatKey)) return;
+          if (latest) {
             entry.serverRevision = latest.revision;
           }
         } catch {
-          // Best-effort server discard.
+          if (epoch !== sessionEpoch) return;
         }
       }
-      notify();
+      if (epoch === sessionEpoch) {
+        notify();
+      }
     },
 
     resolveConflict(

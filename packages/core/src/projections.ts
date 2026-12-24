@@ -9,6 +9,8 @@ import {
   type ConversationsPageParams,
   type ConversationSummary,
   type PlanCheckPayload,
+  type PlanOutcomeCertainty,
+  type PlanWriterState,
   type Stamp,
   type TaskAttentionState,
   type TaskPageFilter,
@@ -64,6 +66,7 @@ export interface WorkspaceProjector {
   generation(): string;
   upsertConversation(summary: ConversationSummary, plans: readonly PlanCheckPayload[]): void;
   upsertTask(task: TaskRow): void;
+  getTaskByKey(taskKey: string): TaskRow | undefined;
   pageConversations(
     params: ConversationsPageParams,
     stamp: Stamp,
@@ -96,7 +99,10 @@ function deriveConversationFlags(
     (p) =>
       p.status === 'pending' ||
       p.status === 'awaiting_elevation' ||
-      (p.status === 'interrupted' && (p.exitCode === null || p.exitCode === undefined)),
+      (p.status === 'interrupted' &&
+        p.outcomeState !== 'known' &&
+        p.lateExitCode === undefined &&
+        (p.exitCode === null || p.exitCode === undefined)),
   );
   const needsAttention =
     summary.status === 'awaiting_plan' ||
@@ -336,6 +342,82 @@ export function createWorkspaceProjector(
       workspace.transaction((db) => {
         upsertTaskRowTx(db, task);
       });
+    },
+
+    getTaskByKey(taskKey: string): TaskRow | undefined {
+      const r = workspace.transaction((db) => {
+        return db
+          .prepare(
+            `SELECT task_key, conversation_id, submission_id, title, state, needs_attention,
+                    active_plan_id, plan_ids_json, outcome_state, writer_state,
+                    started_at, updated_at, completed_at, latest_event, detail_json
+             FROM task_projections
+             WHERE task_key = ?`,
+          )
+          .get(taskKey) as
+          | {
+              task_key: string;
+              conversation_id: string;
+              submission_id: string | null;
+              title: string;
+              state: TaskAttentionState;
+              needs_attention: number;
+              active_plan_id: string | null;
+              plan_ids_json: string;
+              outcome_state: PlanOutcomeCertainty | null;
+              writer_state: PlanWriterState | null;
+              started_at: string | null;
+              updated_at: string;
+              completed_at: string | null;
+              latest_event: string | null;
+              detail_json: string | null;
+            }
+          | undefined;
+      });
+      if (!r) return undefined;
+      let planIds: string[] = [];
+      try {
+        const parsed = JSON.parse(r.plan_ids_json);
+        if (Array.isArray(parsed)) {
+          planIds = parsed.filter((x): x is string => typeof x === 'string');
+        }
+      } catch {
+        planIds = [];
+      }
+      let detail: Partial<TaskRow> = {};
+      if (r.detail_json) {
+        try {
+          const parsed = JSON.parse(r.detail_json);
+          if (typeof parsed === 'object' && parsed !== null) {
+            detail = parsed as Partial<TaskRow>;
+          }
+        } catch {
+          detail = {};
+        }
+      }
+      return {
+        taskKey: r.task_key,
+        conversationId: r.conversation_id,
+        ...(r.submission_id !== null ? { submissionId: r.submission_id } : {}),
+        title: r.title,
+        state: r.state,
+        needsAttention: r.needs_attention === 1,
+        ...(r.active_plan_id !== null ? { activePlanId: r.active_plan_id } : {}),
+        planIds,
+        ...(r.outcome_state !== null ? { outcomeState: r.outcome_state } : {}),
+        ...(r.writer_state !== null ? { writerState: r.writer_state } : {}),
+        ...(detail.outcome !== undefined ? { outcome: detail.outcome } : {}),
+        ...(detail.commandExit !== undefined ? { commandExit: detail.commandExit } : {}),
+        ...(detail.queuedCount !== undefined ? { queuedCount: detail.queuedCount } : {}),
+        ...(detail.acknowledgedAt !== undefined ? { acknowledgedAt: detail.acknowledgedAt } : {}),
+        ...(detail.revision !== undefined ? { revision: detail.revision } : {}),
+        ...(detail.reason !== undefined ? { reason: detail.reason } : {}),
+        ...(detail.actions !== undefined ? { actions: detail.actions } : {}),
+        ...(r.started_at !== null ? { startedAt: r.started_at } : {}),
+        updatedAt: r.updated_at,
+        ...(r.completed_at !== null ? { completedAt: r.completed_at } : {}),
+        ...(r.latest_event !== null ? { latestEvent: r.latest_event } : {}),
+      };
     },
 
     pageConversations(

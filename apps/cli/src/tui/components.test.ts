@@ -764,5 +764,56 @@ describe('switcher', () => {
     assert.match(rendered, /Needs attention/);
     assert.match(rendered, /Running/);
     assert.match(rendered, /Disk check/);
+
+    // Finding #3: TasksOverlay selection must follow grouped visual order and enforce disabled actions!
+    const openedIds: string[] = [];
+    const ackedIds: string[] = [];
+    const stoppedIds: string[] = [];
+    const unsortedOverlay = new TasksOverlay(
+      [
+        {
+          taskKey: '10:recent',
+          conversationId: '10',
+          submissionId: 'recent',
+          title: 'Recent chat',
+          state: 'completed',
+          needsAttention: false,
+          planIds: [],
+          updatedAt: '2026-12-20T03:00:00Z',
+          actions: [
+            { action: 'acknowledge', label: 'Close alert', enabled: false, disabledReason: 'No alert to close' },
+            { action: 'stop_conversation', label: 'Stop conversation', enabled: false, disabledReason: 'Already finished' },
+          ],
+        },
+        {
+          taskKey: '20:attn',
+          conversationId: '20',
+          submissionId: 'attn',
+          title: 'Attention chat',
+          state: 'approval_needed',
+          needsAttention: true,
+          activePlanId: 'p20',
+          planIds: ['p20'],
+          updatedAt: '2026-12-20T01:00:00Z',
+        },
+      ],
+      theme,
+      {
+        onOpen: (t) => openedIds.push(t.conversationId),
+        onAcknowledge: (t) => ackedIds.push(t.conversationId),
+        onStopConversation: (id) => stoppedIds.push(id),
+        onClose: () => {},
+      },
+    );
+    // Row 0 in grouped render is Attention chat (#20), NOT Recent chat (#10)!
+    unsortedOverlay.handleInput('\r');
+    assert.deepEqual(openedIds, ['20']);
+    // Move down to Recent chat (#10) where ack & stop are disabled.
+    unsortedOverlay.handleInput('j');
+    unsortedOverlay.handleInput('c');
+    unsortedOverlay.handleInput('x');
+    assert.deepEqual(ackedIds, []);
+    assert.deepEqual(stoppedIds, []);
+    assert.match(stripLines(unsortedOverlay.render(80)), /Already finished|No alert/i);
   });
 });

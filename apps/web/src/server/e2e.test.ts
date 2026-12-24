@@ -720,6 +720,16 @@ describe('Web Bridge E2E', () => {
         assert.equal(s2.error?.data?.code, 'REVISION_CONFLICT');
         assert.equal(s2.error?.data?.currentRevision, s1.revision);
 
+        // Finding #4: short draft text like "I" or "1" must NEVER corrupt REVISION_CONFLICT or currentRevision!
+        const s3 = await ws2Call('drafts.save', {
+          conversationId: created.id,
+          expectedRevision: g1.revision,
+          text: 'I',
+          contextRevision: created.contextRevision ?? 'ctx:1',
+        });
+        assert.equal(s3.error?.data?.code, 'REVISION_CONFLICT');
+        assert.equal(s3.error?.data?.currentRevision, s1.revision);
+
         // Browser gateway forwards tasks.acknowledge (not rejected as unknown method).
         const ackRes = await call(6, 'tasks.acknowledge', {
           conversationId: created.id,

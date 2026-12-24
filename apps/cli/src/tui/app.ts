@@ -755,14 +755,21 @@ export class TildeTuiApp {
       this.draftController.completeSend(conversationId, prepared.requestId);
     } catch (err) {
       if (conversationId && prepared) {
-        if (this.reconnecting) {
+        const isDisconnect =
+          this.reconnecting ||
+          !this.client ||
+          (err instanceof Error && /closed|disconnect|socket|pipe|EPIPE|ECONNRESET/i.test(err.message));
+        if (isDisconnect) {
           this.draftController.markSendUncertain(conversationId, prepared.requestId);
         } else {
           this.draftController.failSend(conversationId, prepared.requestId);
         }
-        this.draftController.setText(conversationId, text);
+        // Only restore submitted text if the user has NOT typed newer text while send was in-flight!
+        if (this.draftController.getText(conversationId).length === 0) {
+          this.draftController.setText(conversationId, text);
+        }
         if (this.state?.summary.id === conversationId && this.editor.getText().length === 0) {
-          this.editor.setText(text);
+          this.editor.setText(this.draftController.getText(conversationId));
         }
       }
       if (!this.exiting && !this.reconnecting) {
@@ -1835,6 +1842,18 @@ export class TildeTuiApp {
         this.loadingConversation = false;
         this.reconnecting = false;
         this.footer.setNotice(undefined);
+        if (targetConversationId && this.capabilities.raw.includes('submissions.idempotent')) {
+          await this.draftController.reconcilePendingSend(targetConversationId);
+          if (!this.exiting && this.state?.summary.id === targetConversationId) {
+            const reconciledText = this.draftController.getText(targetConversationId);
+            if (this.editor.getText() !== reconciledText) {
+              this.editor.setText(reconciledText);
+            }
+          }
+        }
+        if (!this.exiting) {
+          await this.draftController.flushAll();
+        }
         this.replayBufferedEvents();
         this.syncHeader();
         this.syncView();
@@ -1878,40 +1897,61 @@ export class TildeTuiApp {
     if (this.exiting) {
       return;
     }
-    this.exiting = true;
-    void this.draftController.flushAll();
-    this.draftController.clearAll();
+    const shouldFlush =
+      !this.reconnecting && Boolean(this.client) && this.draftController.hasDirtyDrafts();
+    const finishExit = (): void => {
+      this.exiting = true;
+      this.draftController.clearAll();
 
-    if (this.taskRefreshTimer !== undefined) {
-      clearTimeout(this.taskRefreshTimer);
-      this.taskRefreshTimer = undefined;
+      if (this.taskRefreshTimer !== undefined) {
+        clearTimeout(this.taskRefreshTimer);
+        this.taskRefreshTimer = undefined;
+      }
+      if (this.reconnectTimer !== undefined) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = undefined;
+      }
+      if (this.cancelConfirmTimer !== undefined) {
+        clearTimeout(this.cancelConfirmTimer);
+        this.cancelConfirmTimer = undefined;
+      }
+
+      this.closeSwitcher();
+      this.removeInputListener?.();
+      this.removeInputListener = undefined;
+
+      const client = this.client;
+      this.detachClient();
+      client?.close();
+
+      if (this.tuiStarted) {
+        this.tui.stop();
+      }
+
+      if (code === ExitCode.Ok && this.hasActiveTasks()) {
+        this.terminal.write(`${BACKGROUND_TASKS_EXIT_NOTICE}\n`);
+      }
+
+      this.resolveRun?.(code);
+    };
+
+    if (shouldFlush) {
+      const flushPromise = this.draftController.flushAll().catch(() => undefined);
+      let settled = false;
+      const doneOnce = (): void => {
+        if (settled) return;
+        settled = true;
+        finishExit();
+      };
+      const timer = setTimeout(doneOnce, 250);
+      void flushPromise.finally(() => {
+        clearTimeout(timer);
+        doneOnce();
+      });
+      return;
     }
-    if (this.reconnectTimer !== undefined) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = undefined;
-    }
-    if (this.cancelConfirmTimer !== undefined) {
-      clearTimeout(this.cancelConfirmTimer);
-      this.cancelConfirmTimer = undefined;
-    }
 
-    this.closeSwitcher();
-    this.removeInputListener?.();
-    this.removeInputListener = undefined;
-
-    const client = this.client;
-    this.detachClient();
-    client?.close();
-
-    if (this.tuiStarted) {
-      this.tui.stop();
-    }
-
-    if (code === ExitCode.Ok && this.hasActiveTasks()) {
-      this.terminal.write(`${BACKGROUND_TASKS_EXIT_NOTICE}\n`);
-    }
-
-    this.resolveRun?.(code);
+    finishExit();
   }
 }
 

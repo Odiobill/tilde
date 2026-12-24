@@ -45,6 +45,7 @@ interface Entry {
   pendingSend?: {
     requestId: string;
     text: string;
+    submittedSeq: number;
     draftRevision?: Revision;
     state: 'sending' | 'unknown';
   };
@@ -57,6 +58,7 @@ export interface TuiDraftController {
   getText(chatKey: string): string;
   setText(chatKey: string, text: string): void;
   isPendingSync(chatKey: string): boolean;
+  hasDirtyDrafts(): boolean;
   getConflict(chatKey: string): TuiDraftConflict | undefined;
   loadConversation(conversationId: string, contextRevision?: Revision): Promise<void>;
   flush(chatKey: string): Promise<void>;
@@ -177,7 +179,12 @@ export function createTuiDraftController(deps: TuiDraftControllerDeps): TuiDraft
           deps.onConflict?.(entry.conflict);
         } else if (latest) {
           entry.serverRevision = latest.revision;
-          entry.pendingSync = true;
+          if (entry.dirty && entry.text.length > 0 && persistenceAllowed()) {
+            entry.pendingSync = false;
+            scheduleSave(chatKey, entry);
+          } else {
+            entry.pendingSync = true;
+          }
         }
         deps.onChange?.();
         return;
@@ -227,6 +234,15 @@ export function createTuiDraftController(deps: TuiDraftControllerDeps): TuiDraft
 
     isPendingSync(chatKey: string): boolean {
       return Boolean(entries.get(chatKey)?.pendingSync);
+    },
+
+    hasDirtyDrafts(): boolean {
+      for (const [key, entry] of entries.entries()) {
+        if (!isProvisional(key) && entry.dirty && persistenceAllowed()) {
+          return true;
+        }
+      }
+      return false;
     },
 
     getConflict(chatKey: string): TuiDraftConflict | undefined {
@@ -318,6 +334,7 @@ export function createTuiDraftController(deps: TuiDraftControllerDeps): TuiDraft
       entry.pendingSend = {
         requestId,
         text,
+        submittedSeq: entry.saveSeq,
         ...(draftRevision !== undefined ? { draftRevision } : {}),
         state: 'sending',
       };
@@ -333,11 +350,29 @@ export function createTuiDraftController(deps: TuiDraftControllerDeps): TuiDraft
       const pending = entry.pendingSend;
       if (pending && pending.requestId === requestId) {
         entry.pendingSend = undefined;
-        if (entry.text === pending.text) {
+        if (entry.saveSeq === pending.submittedSeq || entry.text === pending.text) {
           cancelTimer(entry);
           entry.text = '';
           entry.dirty = false;
           entry.pendingSync = false;
+        }
+        if (
+          pending.draftRevision !== undefined &&
+          !isProvisional(chatKey) &&
+          deps.supportsDrafts() &&
+          deps.isConnected()
+        ) {
+          const epoch = sessionEpoch;
+          void deps
+            .getDraft(chatKey)
+            .then((latest) => {
+              if (epoch !== sessionEpoch || !entries.has(chatKey)) return;
+              const current = entries.get(chatKey);
+              if (current && !latest.draft) {
+                current.serverRevision = latest.revision;
+              }
+            })
+            .catch(() => undefined);
         }
       }
       deps.onChange?.();
@@ -363,6 +398,7 @@ export function createTuiDraftController(deps: TuiDraftControllerDeps): TuiDraft
       state: 'accepted' | 'unknown' | 'absent' | 'none';
       submissionId?: string;
     }> {
+      const epoch = sessionEpoch;
       const entry = entries.get(conversationId);
       const pending = entry?.pendingSend;
       if (!entry || !pending) {
@@ -370,7 +406,7 @@ export function createTuiDraftController(deps: TuiDraftControllerDeps): TuiDraft
       }
       try {
         const res = await deps.lookupSubmission(conversationId, pending.requestId);
-        if (!entries.has(conversationId)) return { state: 'none' };
+        if (epoch !== sessionEpoch || !entries.has(conversationId)) return { state: 'none' };
         if (res.state === 'accepted') {
           this.completeSend(conversationId, pending.requestId);
           return { state: 'accepted', submissionId: res.submissionId };
@@ -389,6 +425,7 @@ export function createTuiDraftController(deps: TuiDraftControllerDeps): TuiDraft
     },
 
     async discard(chatKey: string): Promise<void> {
+      const epoch = sessionEpoch;
       const entry = entries.get(chatKey);
       if (!entry) return;
       cancelTimer(entry);
@@ -402,15 +439,19 @@ export function createTuiDraftController(deps: TuiDraftControllerDeps): TuiDraft
             conversationId: chatKey,
             expectedRevision: entry.serverRevision,
           });
+          if (epoch !== sessionEpoch || !entries.has(chatKey)) return;
           const latest = await deps.getDraft(chatKey).catch(() => undefined);
-          if (latest && entries.has(chatKey)) {
+          if (epoch !== sessionEpoch || !entries.has(chatKey)) return;
+          if (latest) {
             entry.serverRevision = latest.revision;
           }
         } catch {
-          // Best-effort discard.
+          if (epoch !== sessionEpoch) return;
         }
       }
-      deps.onChange?.();
+      if (epoch === sessionEpoch) {
+        deps.onChange?.();
+      }
     },
 
     resolveDraft(conversationId: string, choice: 'mine' | 'saved' | 'copy', saved: Draft): void {

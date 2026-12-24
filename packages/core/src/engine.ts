@@ -311,6 +311,11 @@ function hasOversizedPlanStep(plan: PlanCheckPayload): boolean {
       return true;
     }
   }
+  // Multi-step plans whose serialized steps exceed the inline ceiling or page envelope
+  // are compacted/sliced in plans.page and also require complete frozen review.
+  if (plan.steps.length > 1 && Buffer.byteLength(JSON.stringify(plan.steps), 'utf8') > INLINE_TEXT_MAX_BYTES) {
+    return true;
+  }
   return false;
 }
 
@@ -708,6 +713,8 @@ export async function createTildeEngine(
 
   const planToTaskId = new Map<string, TaskId>();
   const planToCallId = new Map<string, string>();
+  const planToSubmissionId = new Map<string, string>();
+  const activeSubmissionByConv = new Map<string, string>();
   const inflightPlanDecisions = new Map<string, symbol>();
   const activeElevations = new Map<string, ActiveElevationRun>();
   const exportPager = createExportPager();
@@ -1381,11 +1388,25 @@ export async function createTildeEngine(
     trackedSubmissions.add(submission.id);
     const convId = String(conversation.id);
     const submissionId = String(submission.id);
+    const submissionStartedAt = nowIso();
+    activeSubmissionByConv.set(convId, submissionId);
+
+    const filterSubmissionPlans = (allPlans: readonly PlanCheckPayload[]): PlanCheckPayload[] =>
+      allPlans.filter((p) => {
+        const linked = planToSubmissionId.get(p.planId);
+        if (linked !== undefined) {
+          return linked === submissionId;
+        }
+        return p.createdAt >= submissionStartedAt;
+      });
 
     void submission
       .wait(BACKGROUND_CONTEXT)
       .then(async (settled) => {
         trackedSubmissions.delete(submission.id);
+        if (activeSubmissionByConv.get(convId) === submissionId) {
+          activeSubmissionByConv.delete(convId);
+        }
         if (closing || closed) return;
 
         if (settled.status === 'done' && settled.type !== 'write') {
@@ -1438,18 +1459,12 @@ export async function createTildeEngine(
               }
             : undefined;
 
-          emit({
-            type: 'run_completed',
-            conversationId: convId,
-            submissionId,
-            ...(boundedFinalMsg ? { message: boundedFinalMsg } : {}),
-            timestamp: nowIso(),
-          });
           const doneMeta = await activeHarness
             .snapshot(TildeMetaDoc, conversation.id, BACKGROUND_CONTEXT)
             .catch(() => undefined);
-          const donePlans = await planStore.list(convId).catch(() => []);
+          const donePlans = filterSubmissionPlans(await planStore.list(convId).catch(() => []));
           const doneAck = taskAcks?.get(convId, submissionId);
+          const completedNow = nowIso();
           projector?.upsertTask(
             deriveTask({
               conversationId: convId,
@@ -1458,28 +1473,30 @@ export async function createTildeEngine(
               submissionState: 'completed',
               plans: donePlans,
               acknowledgedAt: doneAck?.acknowledgedAt,
-              updatedAt: nowIso(),
-              completedAt: nowIso(),
+              updatedAt: completedNow,
+              completedAt: completedNow,
               ...(boundedFinalMsg?.content ? { latestEvent: truncatePreview(boundedFinalMsg.content) } : {}),
             }),
           );
+          emit({
+            type: 'run_completed',
+            conversationId: convId,
+            submissionId,
+            ...(boundedFinalMsg ? { message: boundedFinalMsg } : {}),
+            timestamp: completedNow,
+          });
           await emitConversationUpdated(conversation.id);
           return;
         }
 
         if (settled.status === 'unanswered') {
           if (settled.reason === 'aborted') {
-            emit({
-              type: 'run_cancelled',
-              conversationId: convId,
-              submissionId,
-              timestamp: nowIso(),
-            });
             const cancelMeta = await activeHarness
               .snapshot(TildeMetaDoc, conversation.id, BACKGROUND_CONTEXT)
               .catch(() => undefined);
-            const cancelPlans = await planStore.list(convId).catch(() => []);
+            const cancelPlans = filterSubmissionPlans(await planStore.list(convId).catch(() => []));
             const cancelAck = taskAcks?.get(convId, submissionId);
+            const cancelNow = nowIso();
             projector?.upsertTask(
               deriveTask({
                 conversationId: convId,
@@ -1488,11 +1505,17 @@ export async function createTildeEngine(
                 submissionState: 'cancelled',
                 plans: cancelPlans,
                 acknowledgedAt: cancelAck?.acknowledgedAt,
-                updatedAt: nowIso(),
-                completedAt: nowIso(),
+                updatedAt: cancelNow,
+                completedAt: cancelNow,
                 latestEvent: 'Cancelled',
               }),
             );
+            emit({
+              type: 'run_cancelled',
+              conversationId: convId,
+              submissionId,
+              timestamp: cancelNow,
+            });
             await emitConversationUpdated(conversation.id);
             return;
           }
@@ -1505,18 +1528,12 @@ export async function createTildeEngine(
               ? settled.detail
               : live?.runFailure?.detail || settled.reason;
 
-          emit({
-            type: 'run_failed',
-            conversationId: convId,
-            submissionId,
-            error: errorText,
-            timestamp: nowIso(),
-          });
           const failMeta = await activeHarness
             .snapshot(TildeMetaDoc, conversation.id, BACKGROUND_CONTEXT)
             .catch(() => undefined);
-          const failPlans = await planStore.list(convId).catch(() => []);
+          const failPlans = filterSubmissionPlans(await planStore.list(convId).catch(() => []));
           const failAck = taskAcks?.get(convId, submissionId);
+          const failNow = nowIso();
           projector?.upsertTask(
             deriveTask({
               conversationId: convId,
@@ -1525,12 +1542,19 @@ export async function createTildeEngine(
               submissionState: 'failed',
               plans: failPlans,
               acknowledgedAt: failAck?.acknowledgedAt,
-              updatedAt: nowIso(),
-              completedAt: nowIso(),
+              updatedAt: failNow,
+              completedAt: failNow,
               latestEvent: truncatePreview(errorText),
               error: errorText,
             }),
           );
+          emit({
+            type: 'run_failed',
+            conversationId: convId,
+            submissionId,
+            error: errorText,
+            timestamp: failNow,
+          });
           await emitConversationUpdated(conversation.id);
         }
       })
@@ -1868,6 +1892,10 @@ export async function createTildeEngine(
         onPlanPending: (plan, taskId, callId) => {
           planToTaskId.set(plan.planId, taskId);
           planToCallId.set(plan.planId, callId);
+          const activeSubId = activeSubmissionByConv.get(plan.conversationId);
+          if (activeSubId !== undefined) {
+            planToSubmissionId.set(plan.planId, activeSubId);
+          }
           emit({
             type: 'plan_pending',
             conversationId: plan.conversationId,
@@ -2363,6 +2391,8 @@ export async function createTildeEngine(
               p.status === 'awaiting_elevation' ||
               p.status === 'running' ||
               (p.status === 'interrupted' &&
+                p.outcomeState !== 'known' &&
+                p.lateExitCode === undefined &&
                 (p.outcomeState === 'unknown' || p.exitCode === null || p.exitCode === undefined)),
           );
           if (openPlan) {
@@ -2589,6 +2619,9 @@ export async function createTildeEngine(
 
       const cacheKey = `${params.conversationId}:${token.source}:${token.sourceId}:${token.stepIndex ?? ''}:${token.field ?? ''}:${currentRevision}`;
       const buf = await getCachedOrLoad(cacheKey, async () => {
+        if (token.source === 'plan_steps') {
+          return JSON.stringify(plan.steps);
+        }
         if (token.source === 'plan_output') {
           return plan.outputTail ?? '';
         }
@@ -2941,7 +2974,9 @@ export async function createTildeEngine(
             await planStore
               .transition(plan.planId, ['pending', 'awaiting_elevation'], {
                 status: 'interrupted',
-                error: 'Conversation cancelled before elevation launch',
+                outcomeState: 'known',
+                writerState: 'gone',
+                error: 'Conversation cancelled before plan launch',
               })
               .catch(() => undefined);
           }
@@ -2990,16 +3025,7 @@ export async function createTildeEngine(
         : params.submissionId;
       const taskKey = `${params.conversationId}:${normalizedSubId}`;
 
-      // Look up current task row across all tasks to obtain authoritative current revision.
-      const allTasks = projector.pageTasks(
-        { filter: 'all', limit: 100 },
-        { epoch, sequence: eventSequence },
-      );
-      const currentRow = allTasks.items.find(
-        (t) =>
-          t.taskKey === taskKey ||
-          (t.conversationId === params.conversationId && t.submissionId === normalizedSubId),
-      );
+      const currentRow = projector.getTaskByKey(taskKey);
       if (!currentRow) {
         throw new TaskNotFoundError(params.conversationId, params.submissionId);
       }

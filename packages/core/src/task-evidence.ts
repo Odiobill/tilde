@@ -90,7 +90,7 @@ function isUnresolvedUnknownPlan(plan: PlanCheckPayload): boolean {
   if (plan.status !== 'interrupted') {
     return false;
   }
-  if (plan.lateExitCode !== undefined) {
+  if (plan.outcomeState === 'known' || plan.lateExitCode !== undefined) {
     return false;
   }
   return (

@@ -1113,22 +1113,35 @@ export function pageConversationPlans(
       rowBytes = Buffer.byteLength(JSON.stringify(row), 'utf8') + 1;
       const remainingBudget = Math.max(1024, budgetBytes - usedBytes);
       if (rowBytes > remainingBudget && row.steps.length > 0) {
-        const shrunkSteps = row.steps.map((s) => {
-          if (s.kind === 'shell') {
-            return { ...s, command: truncateUtf8Preview(s.command, 120, 240) };
-          }
-          if (s.kind === 'write_file') {
-            return { ...s, content: truncateUtf8Preview(s.content, 120, 240) };
-          }
-          return {
-            ...s,
-            oldText: truncateUtf8Preview(s.oldText, 80, 160),
-            newText: truncateUtf8Preview(s.newText, 80, 160),
-          };
-        });
+        const planRevision = row.revision;
+        const shrunkSteps = plan.steps.map((step, idx) =>
+          buildPlanStepRow(
+            plan,
+            step,
+            idx,
+            planRevision,
+            deps.codec,
+            step.kind === 'edit_file' ? 80 : 120,
+            step.kind === 'edit_file' ? 80 : 120,
+          ),
+        );
         row = { ...row, steps: shrunkSteps };
-        while (row.steps.length > 1 && Buffer.byteLength(JSON.stringify(row), 'utf8') + 1 > remainingBudget) {
-          row = { ...row, steps: row.steps.slice(0, Math.max(1, Math.floor(row.steps.length / 2))) };
+        if (Buffer.byteLength(JSON.stringify(row), 'utf8') + 1 > remainingBudget && row.steps.length > 1) {
+          const fullStepsBytes = Buffer.byteLength(JSON.stringify(plan.steps), 'utf8');
+          const stepsRef = buildContentRef(deps.codec, {
+            conversationId: plan.conversationId,
+            source: 'plan_steps',
+            sourceId: plan.planId,
+            revision: planRevision,
+            totalBytes: fullStepsBytes,
+          });
+          row = { ...row, stepsRef, totalSteps: plan.steps.length };
+          while (
+            row.steps.length > 1 &&
+            Buffer.byteLength(JSON.stringify(row), 'utf8') + 1 > remainingBudget
+          ) {
+            row = { ...row, steps: row.steps.slice(0, Math.max(1, Math.floor(row.steps.length / 2))) };
+          }
         }
         rowBytes = Buffer.byteLength(JSON.stringify(row), 'utf8') + 1;
       }
