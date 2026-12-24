@@ -3,7 +3,9 @@ import {
   createAuthManager,
   createConfigStore,
   createTildeEngine,
+  openWorkspace,
   type TildeEngine,
+  type WorkspaceStore,
 } from '@tilde/core';
 import { createMemoryStore } from '@tilde/linux';
 import { assertAvailable, resolveRuntimePaths } from '@tilde/protocol';
@@ -78,6 +80,7 @@ async function main(): Promise<void> {
     throw err;
   }
 
+  let workspace: WorkspaceStore | undefined;
   let engine: TildeEngine | undefined;
   let server: DaemonServer | undefined;
   let shutdownPromise: Promise<void> | undefined;
@@ -91,6 +94,11 @@ async function main(): Promise<void> {
       process.off('SIGTERM', onSignal);
       await server?.stop().catch(() => undefined);
       await engine?.close().catch(() => undefined);
+      try {
+        workspace?.close();
+      } catch {
+        // Ignore close error during shutdown.
+      }
       await lock.release().catch(() => undefined);
     })();
     return shutdownPromise;
@@ -110,10 +118,13 @@ async function main(): Promise<void> {
     await assertAvailable(paths);
     await assertDaemonSocketAvailable(paths);
 
+    // Check and open versioned workspace store before opening any other writable stores.
+    workspace = openWorkspace(paths);
+
     const config = createConfigStore(paths);
     const auth = createAuthManager({ paths, config });
     const memory = createMemoryStore(paths.memoryPath);
-    engine = await createTildeEngine({ paths, config, auth, memory });
+    engine = await createTildeEngine({ paths, config, auth, memory, workspace });
     server = createDaemonServer({ paths, engine, config, auth, memory });
 
     await engine.start();

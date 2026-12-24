@@ -6,10 +6,12 @@ import path from 'node:path';
 export interface RuntimePaths {
   dataDir: string;
   stateDbPath: string;
+  workspaceDbPath: string;
   memoryPath: string;
   runsDir: string;
   configDir: string;
   configPath: string;
+  workspaceManifestPath: string;
   defaultPiAuthPath: string;
   socketDir: string;
   socketPath: string;
@@ -66,10 +68,12 @@ export function resolveRuntimePaths(
   return {
     dataDir,
     stateDbPath: path.join(dataDir, 'state.sqlite'),
+    workspaceDbPath: path.join(dataDir, 'workspace.sqlite'),
     memoryPath: path.join(dataDir, 'memory.md'),
     runsDir: path.join(dataDir, 'runs'),
     configDir,
     configPath: path.join(configDir, 'config.json'),
+    workspaceManifestPath: path.join(configDir, 'workspace-manifest.json'),
     defaultPiAuthPath: path.join(homeDir, '.pi', 'agent', 'auth.json'),
     socketDir,
     socketPath: path.join(socketDir, 'agentd.sock'),

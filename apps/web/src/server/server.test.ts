@@ -1018,3 +1018,33 @@ it('preserves a live legacy gateway and control state during startup and offline
   await server.start();
   assert.notEqual((await readWebState(paths))!.adminSecret, state.adminSecret);
 });
+
+it('missing migrated workspace fails closed and private methods stay local', async () => {
+  const { server, daemon } = await setupServer();
+  const { ws } = await openRawWs(server.port, {
+    Host: `127.0.0.1:${server.port}`,
+    Origin: `http://127.0.0.1:${server.port}`,
+    'Sec-Fetch-Site': 'same-origin',
+  });
+  assert.ok(ws, `Expected WebSocket at ${server.url}`);
+
+  // Wait for 1:1 daemon connection to attach.
+  ws.sendJson({ jsonrpc: '2.0', id: 1, method: 'health' });
+  const healthReply = (await ws.nextJson()) as { id: number; result?: { ok: boolean } };
+  assert.equal(healthReply.id, 1);
+  assert.equal(healthReply.result?.ok, true);
+
+  const callsBefore = daemon.connections[0]!.calls.length;
+
+  // Forged browser calls to socket-only and unknown methods must be denied locally.
+  for (const [idx, method] of ['workspace.status', 'backup.create', 'restore.apply', '__proto__'].entries()) {
+    ws.sendJson({ jsonrpc: '2.0', id: 100 + idx, method, params: {} });
+    const reply = (await ws.nextJson()) as { id: number; error?: { code: number; message: string } };
+    assert.equal(reply.id, 100 + idx);
+    assert.equal(reply.error?.code, -32601);
+  }
+
+  const webForwardedPrivateCalls = daemon.connections[0]!.calls.length - callsBefore;
+  assert.equal(webForwardedPrivateCalls, 0);
+  ws.close();
+});

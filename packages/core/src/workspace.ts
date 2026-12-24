@@ -1,0 +1,665 @@
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import {
+  MaintenanceError,
+  UnsafePrivateDirError,
+  type RuntimePaths,
+  type WorkspaceCheckpoint,
+  type WorkspaceManifest,
+  type WorkspaceMigrationPhase,
+  type WorkspaceStatusInfo,
+} from '@tilde/protocol';
+
+export const WORKSPACE_SCHEMA_VERSION = 1;
+
+export type WorkspaceErrorCode =
+  | 'WORKSPACE_MISSING'
+  | 'WORKSPACE_INCOMPLETE'
+  | 'WORKSPACE_CORRUPT'
+  | 'UNSUPPORTED_WORKSPACE_SCHEMA'
+  | 'WORKSPACE_SCHEMA_MISMATCH'
+  | 'LEGACY_PREFLIGHT_REQUIRED';
+
+export class WorkspaceError extends Error {
+  readonly code: WorkspaceErrorCode;
+
+  constructor(code: WorkspaceErrorCode, message: string) {
+    super(`${code}: ${message}`);
+    this.name = 'WorkspaceError';
+    this.code = code;
+  }
+}
+
+export interface OpenWorkspaceOptions {
+  /** Required when first migrating a populated 0.2.x installation that already has `state.sqlite`. */
+  legacyPreflightVerified?: boolean;
+  /** Optional maintenance operation ID when opened under an active maintenance lease owned by this process. */
+  maintenanceOperationId?: string;
+  /** Test-only injection hook invoked after DB creation and before committing `phase: 'ready'` to the manifest. */
+  onBeforeManifestCommit?: () => void;
+}
+
+export interface WorkspaceStore {
+  readonly schema: number;
+  readonly dbPath: string;
+  readonly manifestPath: string;
+  readonly operationId: string;
+  readonly phase: WorkspaceMigrationPhase;
+  readonly closed: boolean;
+  status(): WorkspaceStatusInfo;
+  transaction<T>(fn: (db: DatabaseSync) => T): T;
+  getRevision(key: string): string | undefined;
+  setRevision(key: string, revision: string): void;
+  getCheckpoint(name: string): WorkspaceCheckpoint | undefined;
+  setCheckpoint(checkpoint: WorkspaceCheckpoint): void;
+  recordOperation(operationId: string, kind: string, detail?: string): boolean;
+  close(): void;
+}
+
+const VALID_PHASES = new Set<WorkspaceMigrationPhase>(['creating', 'migrating', 'ready']);
+const VALID_CHECKPOINT_STATUS = new Set(['idle', 'in_progress', 'complete']);
+
+function currentUid(): number {
+  return typeof process.getuid === 'function' ? process.getuid() : 0;
+}
+
+function assertPrivateDirSync(dirPath: string): void {
+  const resolved = path.resolve(dirPath);
+  const uid = currentUid();
+  let created = false;
+  try {
+    fs.mkdirSync(resolved, { mode: 0o700 });
+    created = true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') {
+      fs.mkdirSync(path.dirname(resolved), { recursive: true, mode: 0o700 });
+      try {
+        fs.mkdirSync(resolved, { mode: 0o700 });
+        created = true;
+      } catch (retryErr) {
+        if ((retryErr as NodeJS.ErrnoException).code !== 'EEXIST') {
+          throw retryErr;
+        }
+      }
+    } else if (code !== 'EEXIST') {
+      throw err;
+    }
+  }
+
+  let stats = fs.lstatSync(resolved);
+  if (stats.isSymbolicLink()) {
+    throw new UnsafePrivateDirError(`Refusing symlinked directory path: ${resolved}`);
+  }
+  if (!stats.isDirectory()) {
+    throw new UnsafePrivateDirError(`Path exists and is not a directory: ${resolved}`);
+  }
+  if (stats.uid !== uid) {
+    throw new UnsafePrivateDirError(
+      `Directory owner UID ${stats.uid} does not match expected UID ${uid}: ${resolved}`,
+    );
+  }
+  if (!created && (stats.mode & 0o077) !== 0) {
+    throw new UnsafePrivateDirError(
+      `Existing directory has unsafe permissions (${(stats.mode & 0o777).toString(8).padStart(4, '0')}): ${resolved}`,
+      'permissions',
+    );
+  }
+  if ((stats.mode & 0o777) !== 0o700) {
+    fs.chmodSync(resolved, 0o700);
+    stats = fs.lstatSync(resolved);
+  }
+  if ((stats.mode & 0o077) !== 0) {
+    throw new UnsafePrivateDirError(`Directory retains unsafe permissions: ${resolved}`);
+  }
+}
+
+function inspectPrivateFileSync(
+  filePath: string,
+  label: string,
+  requireStrictMode: boolean = true,
+): boolean {
+  const stats = fs.lstatSync(filePath, { throwIfNoEntry: false });
+  if (!stats) {
+    return false;
+  }
+  if (stats.isSymbolicLink()) {
+    throw new UnsafePrivateDirError(`Refusing symlinked ${label}: ${filePath}`);
+  }
+  if (!stats.isFile()) {
+    throw new UnsafePrivateDirError(`${label} is not a regular file: ${filePath}`);
+  }
+  if (stats.uid !== currentUid()) {
+    throw new UnsafePrivateDirError(
+      `${label} owner UID ${stats.uid} does not match expected UID ${currentUid()}: ${filePath}`,
+    );
+  }
+  if (requireStrictMode && (stats.mode & 0o077) !== 0) {
+    throw new UnsafePrivateDirError(
+      `${label} has unsafe permissions (${(stats.mode & 0o777).toString(8).padStart(4, '0')}): ${filePath}`,
+      'permissions',
+    );
+  }
+  return true;
+}
+
+function readSelfStarttimeSync(): string | undefined {
+  try {
+    const stat = fs.readFileSync(`/proc/${process.pid}/stat`, 'utf8');
+    const closeParen = stat.lastIndexOf(')');
+    if (closeParen < 0) return undefined;
+    const fields = stat.slice(closeParen + 1).trim().split(/\s+/);
+    if (fields[0] === 'Z') return undefined;
+    return fields[19] || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function assertNotMaintenanceFencedSync(
+  paths: RuntimePaths,
+  expectedOperationId?: string,
+): void {
+  const exists = inspectPrivateFileSync(paths.maintenancePath, 'maintenance lock');
+  if (!exists) {
+    return;
+  }
+  let parsed: { operationId?: unknown; pid?: unknown; starttime?: unknown; phase?: unknown } | undefined;
+  try {
+    parsed = JSON.parse(fs.readFileSync(paths.maintenancePath, 'utf8')) as {
+      operationId?: unknown;
+      pid?: unknown;
+      starttime?: unknown;
+      phase?: unknown;
+    };
+  } catch {
+    throw new MaintenanceError('Workspace blocked by corrupted maintenance marker', {
+      stale: true,
+    });
+  }
+  if (
+    expectedOperationId &&
+    parsed?.operationId === expectedOperationId &&
+    parsed.pid === process.pid
+  ) {
+    const selfStart = readSelfStarttimeSync();
+    if (selfStart && parsed.starttime === selfStart) {
+      return;
+    }
+  }
+  throw new MaintenanceError(
+    `Workspace cannot be opened while maintenance lock is present at ${paths.maintenancePath}`,
+    {
+      operationId: typeof parsed?.operationId === 'string' ? parsed.operationId : undefined,
+      pid: typeof parsed?.pid === 'number' ? parsed.pid : undefined,
+      stale: false,
+    },
+  );
+}
+
+function fsyncDirBestEffortSync(dirPath: string): void {
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(dirPath, 'r');
+    fs.fsyncSync(fd);
+  } catch {
+    // Ignore on filesystems that do not support directory fsync.
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close error.
+      }
+    }
+  }
+}
+
+function writeManifestAtomicallySync(manifestPath: string, manifest: WorkspaceManifest): void {
+  const dir = path.dirname(manifestPath);
+  const tmpPath = path.join(dir, `.workspace-manifest.tmp-${process.pid}-${randomUUID()}`);
+  const payload = `${JSON.stringify(manifest, null, 2)}\n`;
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(tmpPath, 'wx', 0o600);
+    fs.writeFileSync(fd, payload, 'utf8');
+    fs.fchmodSync(fd, 0o600);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+    fs.renameSync(tmpPath, manifestPath);
+    fsyncDirBestEffortSync(dir);
+  } catch (err) {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore.
+      }
+    }
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // Ignore.
+    }
+    throw err;
+  }
+}
+
+function parseManifest(raw: string): WorkspaceManifest {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new WorkspaceError('WORKSPACE_CORRUPT', 'Workspace manifest is not valid JSON');
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new WorkspaceError('WORKSPACE_CORRUPT', 'Workspace manifest must be a JSON object');
+  }
+  const rec = parsed as Record<string, unknown>;
+  if (
+    rec.version !== 1 ||
+    typeof rec.expectedSchema !== 'number' ||
+    !Number.isInteger(rec.expectedSchema) ||
+    rec.expectedSchema < 1 ||
+    typeof rec.phase !== 'string' ||
+    !VALID_PHASES.has(rec.phase as WorkspaceMigrationPhase) ||
+    typeof rec.operationId !== 'string' ||
+    rec.operationId.length === 0 ||
+    typeof rec.createdAt !== 'string' ||
+    typeof rec.updatedAt !== 'string'
+  ) {
+    throw new WorkspaceError('WORKSPACE_CORRUPT', 'Workspace manifest is missing required fields');
+  }
+  return {
+    version: 1,
+    expectedSchema: rec.expectedSchema,
+    phase: rec.phase as WorkspaceMigrationPhase,
+    operationId: rec.operationId,
+    createdAt: rec.createdAt,
+    updatedAt: rec.updatedAt,
+    ...(typeof rec.legacyPreflightVerified === 'boolean'
+      ? { legacyPreflightVerified: rec.legacyPreflightVerified }
+      : {}),
+  };
+}
+
+interface MigrationDefinition {
+  version: number;
+  name: string;
+  apply(db: DatabaseSync): void;
+}
+
+const MIGRATIONS: readonly MigrationDefinition[] = [
+  {
+    version: 1,
+    name: 'initial_workspace_schema',
+    apply(db: DatabaseSync): void {
+      db.exec(`
+        CREATE TABLE schema_meta (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        ) STRICT;
+
+        CREATE TABLE migrations (
+          version INTEGER PRIMARY KEY,
+          name TEXT NOT NULL,
+          operation_id TEXT NOT NULL,
+          applied_at TEXT NOT NULL
+        ) STRICT;
+
+        CREATE TABLE operations (
+          operation_id TEXT PRIMARY KEY,
+          kind TEXT NOT NULL,
+          detail TEXT,
+          created_at TEXT NOT NULL
+        ) STRICT;
+
+        CREATE TABLE revisions (
+          key TEXT PRIMARY KEY,
+          revision TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        ) STRICT;
+
+        CREATE TABLE backfill_checkpoints (
+          name TEXT PRIMARY KEY,
+          cursor TEXT,
+          status TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        ) STRICT;
+      `);
+    },
+  },
+];
+
+function readDbSchemaVersion(db: DatabaseSync): number {
+  const row = db
+    .prepare(`SELECT value FROM schema_meta WHERE key = 'schema_version'`)
+    .get() as { value?: unknown } | undefined;
+  if (!row || typeof row.value !== 'string' || !/^\d+$/.test(row.value)) {
+    throw new WorkspaceError('WORKSPACE_CORRUPT', 'workspace.sqlite missing valid schema_version');
+  }
+  const version = Number.parseInt(row.value, 10);
+  if (!Number.isSafeInteger(version) || version < 1) {
+    throw new WorkspaceError('WORKSPACE_CORRUPT', `Invalid workspace schema_version: ${row.value}`);
+  }
+  return version;
+}
+
+function runTransaction<T>(db: DatabaseSync, fn: (db: DatabaseSync) => T): T {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const result = fn(db);
+    db.exec('COMMIT');
+    return result;
+  } catch (err) {
+    if (db.isTransaction) {
+      db.exec('ROLLBACK');
+    }
+    throw err;
+  }
+}
+
+/**
+ * Inspects the workspace config manifest without opening or mutating any database.
+ */
+export function readWorkspaceManifest(paths: RuntimePaths): WorkspaceManifest | undefined {
+  if (!inspectPrivateFileSync(paths.workspaceManifestPath, 'workspace manifest')) {
+    return undefined;
+  }
+  const raw = fs.readFileSync(paths.workspaceManifestPath, 'utf8');
+  return parseManifest(raw);
+}
+
+/**
+ * Opens or initializes the versioned Tilde-owned `workspace.sqlite` paired with its config manifest.
+ * Fails closed on unsupported newer formats, missing post-migration files, interrupted creation,
+ * or unverified populated legacy roots without performing any writes.
+ */
+export function openWorkspace(
+  paths: RuntimePaths,
+  options?: OpenWorkspaceOptions,
+): WorkspaceStore {
+  assertNotMaintenanceFencedSync(paths, options?.maintenanceOperationId);
+
+  const manifestExists = inspectPrivateFileSync(paths.workspaceManifestPath, 'workspace manifest');
+  const dbExists = inspectPrivateFileSync(paths.workspaceDbPath, 'workspace database');
+  // state.sqlite is created by Pi Durable inside the 0700 dataDir with process umask.
+  const stateExists = inspectPrivateFileSync(paths.stateDbPath, 'state database', false);
+
+  let manifest: WorkspaceManifest | undefined;
+  if (manifestExists) {
+    manifest = parseManifest(fs.readFileSync(paths.workspaceManifestPath, 'utf8'));
+    if (manifest.expectedSchema > WORKSPACE_SCHEMA_VERSION) {
+      throw new WorkspaceError(
+        'UNSUPPORTED_WORKSPACE_SCHEMA',
+        `Workspace requires schema v${manifest.expectedSchema}, but this Tilde supports up to v${WORKSPACE_SCHEMA_VERSION}`,
+      );
+    }
+    if (manifest.phase !== 'ready') {
+      throw new WorkspaceError(
+        'WORKSPACE_INCOMPLETE',
+        `Previous workspace operation ${manifest.operationId} did not finish (phase "${manifest.phase}"); restore or recover explicitly before opening`,
+      );
+    }
+    if (!dbExists) {
+      throw new WorkspaceError(
+        'WORKSPACE_MISSING',
+        `Workspace database is missing at ${paths.workspaceDbPath} after completed migration (expected schema v${manifest.expectedSchema})`,
+      );
+    }
+  } else if (dbExists) {
+    throw new WorkspaceError(
+      'WORKSPACE_INCOMPLETE',
+      `Workspace database exists at ${paths.workspaceDbPath} without a committed manifest at ${paths.workspaceManifestPath}`,
+    );
+  } else if (stateExists && !options?.legacyPreflightVerified) {
+    throw new WorkspaceError(
+      'LEGACY_PREFLIGHT_REQUIRED',
+      `Populated 0.2.x installation detected at ${paths.stateDbPath}; complete verified preflight backup before migrating to workspace schema v${WORKSPACE_SCHEMA_VERSION}`,
+    );
+  }
+
+  let db: DatabaseSync;
+  let activeManifest: WorkspaceManifest;
+
+  if (!manifest) {
+    // Fresh workspace creation (or verified legacy migration).
+    assertPrivateDirSync(paths.dataDir);
+    assertPrivateDirSync(paths.configDir);
+
+    const now = new Date().toISOString();
+    const operationId = randomUUID();
+    const creatingManifest: WorkspaceManifest = {
+      version: 1,
+      expectedSchema: WORKSPACE_SCHEMA_VERSION,
+      phase: 'creating',
+      operationId,
+      createdAt: now,
+      updatedAt: now,
+      ...(options?.legacyPreflightVerified ? { legacyPreflightVerified: true } : {}),
+    };
+    writeManifestAtomicallySync(paths.workspaceManifestPath, creatingManifest);
+
+    fs.writeFileSync(paths.workspaceDbPath, '', { flag: 'wx', mode: 0o600 });
+    db = new DatabaseSync(paths.workspaceDbPath);
+    try {
+      db.exec(
+        'PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA trusted_schema = OFF;',
+      );
+      runTransaction(db, (txDb) => {
+        for (const migration of MIGRATIONS) {
+          migration.apply(txDb);
+          txDb
+            .prepare(
+              'INSERT INTO migrations (version, name, operation_id, applied_at) VALUES (?, ?, ?, ?)',
+            )
+            .run(migration.version, migration.name, operationId, now);
+        }
+        txDb
+          .prepare('INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)')
+          .run('schema_version', String(WORKSPACE_SCHEMA_VERSION));
+        txDb
+          .prepare('INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)')
+          .run('created_at', now);
+        txDb
+          .prepare('INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)')
+          .run('updated_at', now);
+        txDb
+          .prepare(
+            'INSERT INTO operations (operation_id, kind, detail, created_at) VALUES (?, ?, ?, ?)',
+          )
+          .run(operationId, 'workspace.create', `schema=${WORKSPACE_SCHEMA_VERSION}`, now);
+      });
+      const check = db.prepare('PRAGMA quick_check').get() as { quick_check?: unknown } | undefined;
+      if (check?.quick_check !== 'ok') {
+        throw new WorkspaceError('WORKSPACE_CORRUPT', 'workspace.sqlite failed quick_check after creation');
+      }
+      options?.onBeforeManifestCommit?.();
+      activeManifest = {
+        ...creatingManifest,
+        phase: 'ready',
+        updatedAt: new Date().toISOString(),
+      };
+      writeManifestAtomicallySync(paths.workspaceManifestPath, activeManifest);
+    } catch (err) {
+      db.close();
+      throw err;
+    }
+  } else {
+    // Open existing verified workspace.sqlite.
+    db = new DatabaseSync(paths.workspaceDbPath);
+    try {
+      db.exec('PRAGMA busy_timeout = 5000; PRAGMA trusted_schema = OFF; PRAGMA foreign_keys = ON;');
+      const check = db.prepare('PRAGMA quick_check').get() as { quick_check?: unknown } | undefined;
+      if (check?.quick_check !== 'ok') {
+        throw new WorkspaceError('WORKSPACE_CORRUPT', 'workspace.sqlite failed integrity quick_check');
+      }
+      const dbSchema = readDbSchemaVersion(db);
+      if (dbSchema > WORKSPACE_SCHEMA_VERSION) {
+        throw new WorkspaceError(
+          'UNSUPPORTED_WORKSPACE_SCHEMA',
+          `workspace.sqlite is at schema v${dbSchema}, newer than supported v${WORKSPACE_SCHEMA_VERSION}`,
+        );
+      }
+      if (dbSchema !== manifest.expectedSchema) {
+        throw new WorkspaceError(
+          'WORKSPACE_SCHEMA_MISMATCH',
+          `workspace.sqlite is at schema v${dbSchema} but manifest expects v${manifest.expectedSchema}`,
+        );
+      }
+      activeManifest = manifest;
+
+      if (dbSchema < WORKSPACE_SCHEMA_VERSION) {
+        const opId = randomUUID();
+        const migratingManifest: WorkspaceManifest = {
+          ...manifest,
+          expectedSchema: WORKSPACE_SCHEMA_VERSION,
+          phase: 'migrating',
+          operationId: opId,
+          updatedAt: new Date().toISOString(),
+        };
+        writeManifestAtomicallySync(paths.workspaceManifestPath, migratingManifest);
+        const appliedAt = new Date().toISOString();
+        runTransaction(db, (txDb) => {
+          for (const migration of MIGRATIONS) {
+            if (migration.version <= dbSchema) continue;
+            migration.apply(txDb);
+            txDb
+              .prepare(
+                'INSERT INTO migrations (version, name, operation_id, applied_at) VALUES (?, ?, ?, ?)',
+              )
+              .run(migration.version, migration.name, opId, appliedAt);
+          }
+          txDb
+            .prepare('INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)')
+            .run('schema_version', String(WORKSPACE_SCHEMA_VERSION));
+          txDb
+            .prepare('INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)')
+            .run('updated_at', appliedAt);
+        });
+        options?.onBeforeManifestCommit?.();
+        activeManifest = {
+          ...migratingManifest,
+          phase: 'ready',
+          updatedAt: new Date().toISOString(),
+        };
+        writeManifestAtomicallySync(paths.workspaceManifestPath, activeManifest);
+      }
+    } catch (err) {
+      db.close();
+      throw err;
+    }
+  }
+
+  let closed = false;
+
+  const assertOpen = (): void => {
+    if (closed) {
+      throw new Error('WorkspaceStore is closed');
+    }
+  };
+
+  return {
+    get schema(): number {
+      return activeManifest.expectedSchema;
+    },
+    dbPath: paths.workspaceDbPath,
+    manifestPath: paths.workspaceManifestPath,
+    get operationId(): string {
+      return activeManifest.operationId;
+    },
+    get phase(): WorkspaceMigrationPhase {
+      return activeManifest.phase;
+    },
+    get closed(): boolean {
+      return closed;
+    },
+    status(): WorkspaceStatusInfo {
+      return {
+        schema: activeManifest.expectedSchema,
+        phase: activeManifest.phase,
+        operationId: activeManifest.operationId,
+      };
+    },
+    transaction<T>(fn: (txDb: DatabaseSync) => T): T {
+      assertOpen();
+      return runTransaction(db, fn);
+    },
+    getRevision(key: string): string | undefined {
+      assertOpen();
+      const row = db
+        .prepare('SELECT revision FROM revisions WHERE key = ?')
+        .get(key) as { revision?: unknown } | undefined;
+      return typeof row?.revision === 'string' ? row.revision : undefined;
+    },
+    setRevision(key: string, revision: string): void {
+      assertOpen();
+      runTransaction(db, (txDb) => {
+        txDb
+          .prepare('INSERT OR REPLACE INTO revisions (key, revision, updated_at) VALUES (?, ?, ?)')
+          .run(key, revision, new Date().toISOString());
+      });
+    },
+    getCheckpoint(name: string): WorkspaceCheckpoint | undefined {
+      assertOpen();
+      const row = db
+        .prepare('SELECT name, cursor, status, updated_at FROM backfill_checkpoints WHERE name = ?')
+        .get(name) as
+        | { name?: unknown; cursor?: unknown; status?: unknown; updated_at?: unknown }
+        | undefined;
+      if (!row || typeof row.name !== 'string' || typeof row.status !== 'string') {
+        return undefined;
+      }
+      if (!VALID_CHECKPOINT_STATUS.has(row.status)) {
+        return undefined;
+      }
+      return {
+        name: row.name,
+        ...(typeof row.cursor === 'string' ? { cursor: row.cursor } : {}),
+        status: row.status as WorkspaceCheckpoint['status'],
+        ...(typeof row.updated_at === 'string' ? { updatedAt: row.updated_at } : {}),
+      };
+    },
+    setCheckpoint(checkpoint: WorkspaceCheckpoint): void {
+      assertOpen();
+      runTransaction(db, (txDb) => {
+        txDb
+          .prepare(
+            'INSERT OR REPLACE INTO backfill_checkpoints (name, cursor, status, updated_at) VALUES (?, ?, ?, ?)',
+          )
+          .run(
+            checkpoint.name,
+            checkpoint.cursor ?? null,
+            checkpoint.status,
+            checkpoint.updatedAt ?? new Date().toISOString(),
+          );
+      });
+    },
+    recordOperation(operationId: string, kind: string, detail?: string): boolean {
+      assertOpen();
+      return runTransaction(db, (txDb) => {
+        const result = txDb
+          .prepare(
+            'INSERT OR IGNORE INTO operations (operation_id, kind, detail, created_at) VALUES (?, ?, ?, ?)',
+          )
+          .run(operationId, kind, detail ?? null, new Date().toISOString());
+        return result.changes > 0;
+      });
+    },
+    close(): void {
+      if (closed) {
+        return;
+      }
+      closed = true;
+      try {
+        db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+      } catch {
+        // Best-effort WAL checkpoint on close.
+      }
+      db.close();
+    },
+  };
+}

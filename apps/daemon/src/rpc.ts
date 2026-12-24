@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import {
   probeLocalEndpoints,
@@ -67,12 +68,20 @@ export class InvalidRpcParamsError extends Error {
   }
 }
 
+export const DAEMON_CAPABILITIES: readonly string[] = Object.freeze([
+  'workspace.v1',
+  'maintenance.fence',
+  'execution.evidence',
+]);
+
 export interface DaemonRpcDeps {
   engine: TildeEngine;
   config: ConfigStore;
   auth: AuthManager;
   memory: MemoryStore;
   version?: string;
+  epoch?: string;
+  capabilities?: readonly string[];
 }
 
 export interface RpcClientConnection {
@@ -385,13 +394,19 @@ function eventMatchesConversation(event: DaemonEvent, conversationId: string): b
  */
 export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
   const version = deps.version ?? DAEMON_VERSION;
+  const epoch = deps.epoch ?? deps.engine.epoch ?? crypto.randomUUID();
+  const capabilities = [...(deps.capabilities ?? DAEMON_CAPABILITIES)];
   const disposedConnections = new WeakSet<ConnectionContext>();
   const oauthSessionSecrets = new Map<string, string[]>();
 
   const handlers: Record<DispatchedRpcMethod, RpcMethodHandler> = {
     health: async (params) => {
       optionalParamsObject(params, 'health');
-      return { ok: true, pid: process.pid, version };
+      return { ok: true, pid: process.pid, version, epoch, capabilities };
+    },
+    'workspace.status': async (params) => {
+      optionalParamsObject(params, 'workspace.status');
+      return deps.engine.getWorkspaceStatus();
     },
     'profile.get': async (params) => {
       const obj = optionalParamsObject(params, 'profile.get');

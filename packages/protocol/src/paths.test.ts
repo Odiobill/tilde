@@ -37,10 +37,12 @@ describe('resolveRuntimePaths', () => {
     assert.deepEqual(paths, {
       dataDir: '/var/lib/custom-data/tilde',
       stateDbPath: '/var/lib/custom-data/tilde/state.sqlite',
+      workspaceDbPath: '/var/lib/custom-data/tilde/workspace.sqlite',
       memoryPath: '/var/lib/custom-data/tilde/memory.md',
       runsDir: '/var/lib/custom-data/tilde/runs',
       configDir: '/etc/custom-config/tilde',
       configPath: '/etc/custom-config/tilde/config.json',
+      workspaceManifestPath: '/etc/custom-config/tilde/workspace-manifest.json',
       defaultPiAuthPath: '/home/tester/.pi/agent/auth.json',
       socketDir: '/run/user/1234/tilde',
       socketPath: '/run/user/1234/tilde/agentd.sock',

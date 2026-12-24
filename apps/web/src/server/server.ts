@@ -10,6 +10,8 @@ import {
   connectDaemon,
   DaemonRpcError,
   DEFAULT_MAX_LINE_BYTES,
+  isBrowserAllowedRpcMethod,
+  RPC_METHOD_EXPOSURE,
   type DaemonClient,
   type RuntimePaths,
   type TildeRpcMethod,
@@ -39,34 +41,9 @@ const JSON_RPC_INVALID_REQUEST = -32600;
 const JSON_RPC_METHOD_NOT_FOUND = -32601;
 const JSON_RPC_SERVER_ERROR = -32000;
 
-const ALLOWED_RPC_METHOD_MAP: Record<TildeRpcMethod, true> = {
-  health: true,
-  'profile.get': true,
-  'profile.refresh': true,
-  'config.get': true,
-  'config.update': true,
-  'auth.detectPi': true,
-  'auth.listProviders': true,
-  'auth.checkProvider': true,
-  'auth.setApiKey': true,
-  'auth.removeCredential': true,
-  'auth.startOAuth': true,
-  'auth.submitOAuthCode': true,
-  'auth.cancelOAuth': true,
-  'auth.probeLocal': true,
-  'memory.get': true,
-  'memory.set': true,
-  'conversations.list': true,
-  'conversations.create': true,
-  'conversations.get': true,
-  'conversations.send': true,
-  'conversations.cancel': true,
-  'plans.decide': true,
-  'plans.notifyElevationStarted': true,
-  'plans.list': true,
-  'tasks.list': true,
-  'events.subscribe': true,
-};
+// Re-export/bind the exhaustive exposure table so every RPC method is explicitly classified
+// as 'browser' or 'socket_only' and checked by value (default-deny).
+const GATEWAY_RPC_EXPOSURE = RPC_METHOD_EXPOSURE;
 
 function readPackageVersion(): string {
   try {
@@ -732,7 +709,10 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
       }
 
       const id = parsed.id;
-      if (!Object.hasOwn(ALLOWED_RPC_METHOD_MAP, parsed.method)) {
+      if (
+        !isBrowserAllowedRpcMethod(parsed.method) ||
+        GATEWAY_RPC_EXPOSURE[parsed.method] !== 'browser'
+      ) {
         sendWsJson({
           jsonrpc: '2.0',
           id,

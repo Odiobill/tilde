@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
 import type {
@@ -60,6 +61,7 @@ import {
   type PlanDecision,
   type RuntimePaths,
   type TaskSummary,
+  type WorkspaceStatusInfo,
 } from '@tilde/protocol';
 import type { AuthManager } from './auth.js';
 import type { ConfigStore } from './config.js';
@@ -68,6 +70,7 @@ import {
   PLAN_DECISION_SIGNAL,
   type PlanSignalPayload,
 } from './tools.js';
+import { openWorkspace, type WorkspaceStore } from './workspace.js';
 
 const SCAN_PAGE_SIZE = 256;
 const MAX_PREVIEW_CHARS = 120;
@@ -104,14 +107,18 @@ export interface CreateTildeEngineOptions {
   auth: AuthManager;
   memory: MemoryStore;
   storage?: Storage;
+  workspace?: WorkspaceStore;
+  legacyPreflightVerified?: boolean;
   modelsFactory?: (providerId: string) => Promise<Models>;
   profile?: MachineProfile;
   pkexecBin?: string;
 }
 
 export interface TildeEngine {
+  readonly epoch: string;
   start(): Promise<void>;
   close(): Promise<void>;
+  getWorkspaceStatus(): WorkspaceStatusInfo;
   getProfile(refresh?: boolean): Promise<MachineProfile>;
   listConversations(): Promise<ConversationSummary[]>;
   createConversation(options?: {
@@ -514,8 +521,11 @@ export async function createTildeEngine(
   let closePromise: Promise<void> | undefined;
   let cachedProfile: MachineProfile | undefined = options.profile;
   let storage: Storage | undefined = options.storage;
+  let workspace: WorkspaceStore | undefined;
+  let ownsWorkspace = false;
   let harness: Harness | undefined;
   let sandbox: CodemodeSandbox | undefined;
+  const epoch = crypto.randomUUID();
   const detachController = new AbortController();
 
   const modelsByProvider = new Map<string, Models>();
@@ -1444,6 +1454,16 @@ export async function createTildeEngine(
   }
 
   const engine: TildeEngine = {
+    epoch,
+
+    getWorkspaceStatus(): WorkspaceStatusInfo {
+      assertStarted();
+      if (!workspace) {
+        throw new Error('WorkspaceStore is not initialized');
+      }
+      return workspace.status();
+    },
+
     async start(): Promise<void> {
       if (started) {
         return;
@@ -1452,14 +1472,44 @@ export async function createTildeEngine(
         throw new Error('Cannot restart a closed TildeEngine');
       }
 
-      await resolveProfile(false);
-      await ensurePrivateDir(options.paths.dataDir);
-      await ensurePrivateDir(options.paths.runsDir);
+      // Check workspace manifest/schema BEFORE opening any writable store.
+      if (options.workspace) {
+        workspace = options.workspace;
+        ownsWorkspace = false;
+      } else {
+        workspace = openWorkspace(options.paths, {
+          legacyPreflightVerified: options.legacyPreflightVerified,
+        });
+        ownsWorkspace = true;
+      }
+
+      try {
+        await resolveProfile(false);
+        await ensurePrivateDir(options.paths.dataDir);
+        await ensurePrivateDir(options.paths.runsDir);
+      } catch (err) {
+        if (ownsWorkspace && workspace) {
+          workspace.close();
+          workspace = undefined;
+          ownsWorkspace = false;
+        }
+        throw err;
+      }
 
       const reconciledPlans = await planStore.reconcileInterrupted();
 
-      const openedStorage =
-        options.storage ?? (await openStateDatabase(options.paths.stateDbPath));
+      let openedStorage: Storage;
+      try {
+        openedStorage =
+          options.storage ?? (await openStateDatabase(options.paths.stateDbPath));
+      } catch (err) {
+        if (ownsWorkspace && workspace) {
+          workspace.close();
+          workspace = undefined;
+          ownsWorkspace = false;
+        }
+        throw err;
+      }
       storage = openedStorage;
 
       const codemodeSandbox = new CodemodeSandbox({
@@ -1712,6 +1762,16 @@ export async function createTildeEngine(
         if (sandbox) {
           await sandbox.close().catch(() => undefined);
           sandbox = undefined;
+        }
+
+        if (ownsWorkspace && workspace) {
+          try {
+            workspace.close();
+          } catch {
+            // Ignore close errors during shutdown.
+          }
+          workspace = undefined;
+          ownsWorkspace = false;
         }
 
         closed = true;

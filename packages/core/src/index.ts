@@ -33,3 +33,12 @@ export {
   type CreateTildeEngineOptions,
   type TildeEngine,
 } from './engine.js';
+export {
+  WORKSPACE_SCHEMA_VERSION,
+  WorkspaceError,
+  openWorkspace,
+  readWorkspaceManifest,
+  type OpenWorkspaceOptions,
+  type WorkspaceErrorCode,
+  type WorkspaceStore,
+} from './workspace.js';

@@ -44,6 +44,8 @@ export interface CreateDaemonServerOptions {
   auth: AuthManager;
   memory: MemoryStore;
   version?: string;
+  epoch?: string;
+  capabilities?: readonly string[];
   watchdogIntervalMs?: number;
 }
 
@@ -143,6 +145,8 @@ export function createDaemonServer(options: CreateDaemonServerOptions): DaemonSe
     auth: options.auth,
     memory: options.memory,
     version: options.version,
+    epoch: options.epoch,
+    capabilities: options.capabilities,
   });
 
   const watchdogIntervalMs = options.watchdogIntervalMs ?? DEFAULT_WATCHDOG_INTERVAL_MS;

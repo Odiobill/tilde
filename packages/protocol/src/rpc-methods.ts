@@ -14,11 +14,22 @@ import type {
   TaskSummary,
   TildeConfig,
 } from './types.js';
+import type { RpcExposure, WorkspaceStatusInfo } from './workspace.js';
 
 export interface TildeRpcMethods {
   health: {
     params: undefined;
-    result: { ok: true; pid: number; version: string };
+    result: {
+      ok: true;
+      pid: number;
+      version: string;
+      epoch?: string;
+      capabilities?: string[];
+    };
+  };
+  'workspace.status': {
+    params: undefined;
+    result: WorkspaceStatusInfo;
   };
   'profile.get': {
     params: { refresh?: boolean } | undefined;
@@ -147,3 +158,40 @@ export interface TildeRpcMethods {
 }
 
 export type TildeRpcMethod = keyof TildeRpcMethods;
+
+export const RPC_METHOD_EXPOSURE: Readonly<Record<TildeRpcMethod, RpcExposure>> = Object.freeze({
+  health: 'browser',
+  'workspace.status': 'socket_only',
+  'profile.get': 'browser',
+  'profile.refresh': 'browser',
+  'config.get': 'browser',
+  'config.update': 'browser',
+  'auth.detectPi': 'browser',
+  'auth.listProviders': 'browser',
+  'auth.checkProvider': 'browser',
+  'auth.setApiKey': 'browser',
+  'auth.removeCredential': 'browser',
+  'auth.startOAuth': 'browser',
+  'auth.submitOAuthCode': 'browser',
+  'auth.cancelOAuth': 'browser',
+  'auth.probeLocal': 'browser',
+  'memory.get': 'browser',
+  'memory.set': 'browser',
+  'conversations.list': 'browser',
+  'conversations.create': 'browser',
+  'conversations.get': 'browser',
+  'conversations.send': 'browser',
+  'conversations.cancel': 'browser',
+  'plans.decide': 'browser',
+  'plans.notifyElevationStarted': 'browser',
+  'plans.list': 'browser',
+  'tasks.list': 'browser',
+  'events.subscribe': 'browser',
+});
+
+export function isBrowserAllowedRpcMethod(method: string): method is TildeRpcMethod {
+  return (
+    Object.hasOwn(RPC_METHOD_EXPOSURE, method) &&
+    RPC_METHOD_EXPOSURE[method as TildeRpcMethod] === 'browser'
+  );
+}

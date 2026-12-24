@@ -1917,9 +1917,22 @@ describe('DaemonServer & tilde-agentd IPC', () => {
         }
       }
       assert.ok(clientAfter, 'Expected standalone daemon to recreate socket once writable again');
-      const health = await clientAfter.call<{ ok: boolean; pid: number }>('health');
+      const health = await clientAfter.call<{
+        ok: boolean;
+        pid: number;
+        epoch?: string;
+        capabilities?: string[];
+      }>('health');
       assert.equal(health.ok, true);
       assert.equal(health.pid, child.pid);
+      assert.equal(typeof health.epoch, 'string');
+      assert.ok((health.epoch ?? '').length > 0);
+      assert.ok(Array.isArray(health.capabilities));
+      assert.ok(health.capabilities!.includes('workspace.v1'));
+
+      const wsStatus = await clientAfter.call<{ schema: number; phase: string }>('workspace.status');
+      assert.equal(wsStatus.schema, 1);
+      assert.equal(wsStatus.phase, 'ready');
 
       await clientAfter.close();
       child.kill('SIGTERM');

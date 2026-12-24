@@ -32,10 +32,21 @@ export {
   resolveRuntimePaths,
   type RuntimePaths,
 } from './paths.js';
-export type {
-  TildeRpcMethod,
-  TildeRpcMethods,
+export {
+  RPC_METHOD_EXPOSURE,
+  isBrowserAllowedRpcMethod,
+  type TildeRpcMethod,
+  type TildeRpcMethods,
 } from './rpc-methods.js';
+export type {
+  Revision,
+  RpcExposure,
+  Stamp,
+  WorkspaceCheckpoint,
+  WorkspaceManifest,
+  WorkspaceMigrationPhase,
+  WorkspaceStatusInfo,
+} from './workspace.js';
 export type {
   ActivityItem,
   ConnectionEvent,
