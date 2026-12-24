@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { helpText, parseCli, UsageError, type CliCommand } from './args.js';
 import { DaemonUnavailableError } from './client.js';
 import { runAsk } from './commands/ask.js';
+import { runBackupCommand } from './commands/backup.js';
 import { runCancel } from './commands/cancel.js';
 import { runDaemonCommand } from './commands/daemon.js';
 import { runDoctor } from './commands/doctor.js';
@@ -29,6 +30,8 @@ async function dispatchCommand(cmd: CliCommand, ctx: CliContext): Promise<number
       return await runDaemonCommand(ctx, cmd.action);
     case 'web':
       return await runWebCommand(ctx, cmd);
+    case 'backup':
+      return await runBackupCommand(ctx, cmd);
     case 'tasks':
       return await runTasks(ctx, cmd);
     case 'logs':

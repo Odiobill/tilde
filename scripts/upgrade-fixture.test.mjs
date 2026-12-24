@@ -59,4 +59,35 @@ describe('upgrade fixture seeding', () => {
     const root = await makeTempRoot('tilde-bad-tag-');
     await assert.rejects(() => seedRelease('v0.1.0', root), /Unsupported release tag/);
   });
+
+  it('refuses snapshotting a seeded fixture with an unresolved legacy interrupted plan until verified boot change', async () => {
+    const root = await makeTempRoot('tilde-v021-snap-');
+    await seedRelease('v0.2.1', root);
+    const { captureSnapshot, SnapshotBusyError, PlanStore } = await import(
+      '../packages/linux/dist/index.js'
+    );
+    const { resolveRuntimePaths } = await import('../packages/protocol/dist/index.js');
+    const { buildFixtureEnv } = await import('./upgrade-fixture.mjs');
+
+    const paths = resolveRuntimePaths(buildFixtureEnv(root));
+    const target = path.join(root, 'backup-out');
+
+    // Legacy interrupted plan lacks bootId -> blocks snapshot on current boot.
+    await assert.rejects(
+      () => captureSnapshot(paths, target, 'backup', { currentBootId: 'boot-1' }),
+      SnapshotBusyError,
+    );
+
+    // Quiesce checkpoint on boot-1, then after verified boot change to boot-2, snapshot succeeds.
+    const planStore = new PlanStore(paths.runsDir);
+    const interrupted = (await planStore.list()).find((p) => p.status === 'interrupted');
+    assert.ok(interrupted);
+    await planStore.recordQuiescedBootCheckpoint(interrupted.planId, 'boot-1');
+
+    const manifest = await captureSnapshot(paths, target, 'backup', {
+      currentBootId: 'boot-2',
+    });
+    assert.equal(manifest.mode, 'backup');
+    assert.equal(manifest.includesWebAccessState, false);
+  });
 });

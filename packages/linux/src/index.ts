@@ -56,6 +56,19 @@ export {
   type MaintenanceReadiness,
 } from './execution-evidence.js';
 export {
+  SNAPSHOT_FORMAT_VERSION,
+  SnapshotBusyError,
+  SnapshotIntegrityError,
+  SnapshotTargetError,
+  captureSnapshot,
+  readMachineId,
+  type CaptureSnapshotOptions,
+  type SnapshotFileEntry,
+  type SnapshotManifest,
+  type SnapshotMode,
+  type SnapshotWebPolicySummary,
+} from './snapshot.js';
+export {
   ElevationBroker,
   type ElevationBrokerOptions,
   type ExecutePlanOptions,

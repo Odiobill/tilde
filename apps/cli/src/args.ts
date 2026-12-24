@@ -18,6 +18,7 @@ export type CliCommand =
       foreground: boolean;
       json: boolean;
     })
+  | { kind: 'backup'; directory: string; json: boolean }
   | { kind: 'help'; topic?: string }
   | { kind: 'version' };
 
@@ -368,6 +369,31 @@ function parseWeb(args: string[]): CliCommand {
   };
 }
 
+function parseBackup(args: string[]): CliCommand {
+  const { values, positionals } = runParseArgs(
+    args,
+    {
+      json: { type: 'boolean' },
+      help: { type: 'boolean', short: 'h' },
+    },
+    true,
+  );
+  if (values.help) {
+    return { kind: 'help', topic: 'backup' };
+  }
+  if (positionals.length === 0) {
+    throw new UsageError('backup requires a target directory');
+  }
+  if (positionals.length > 1) {
+    throw new UsageError(`Unexpected argument "${positionals[1]}" for backup`);
+  }
+  return {
+    kind: 'backup',
+    directory: positionals[0]!,
+    json: Boolean(values.json),
+  };
+}
+
 function parseHelp(args: string[]): CliCommand {
   const { positionals } = runParseArgs(
     args,
@@ -397,6 +423,7 @@ const SUBCOMMAND_PARSERS: Record<string, (args: string[]) => CliCommand> = {
   memory: parseMemory,
   daemon: parseDaemon,
   web: parseWeb,
+  backup: parseBackup,
   help: parseHelp,
 };
 
@@ -543,6 +570,16 @@ const TOPIC_HELP: Record<string, string> = {
     '      --json               Emit JSON output (start, status)',
     '  -h, --help               Show this help',
   ].join('\n'),
+  backup: [
+    'Usage: tilde backup [options] <directory>',
+    '',
+    'Create a verified offline backup of Tilde conversations, notes, config, and plan evidence.',
+    'Excludes credentials, web login state, locks, and executable launch permits.',
+    '',
+    'Options:',
+    '      --json               Emit JSON output',
+    '  -h, --help               Show this help',
+  ].join('\n'),
 };
 
 export function helpText(topic?: string): string {
@@ -565,6 +602,7 @@ export function helpText(topic?: string): string {
     '  memory [print|edit|path] Inspect or edit persistent machine memory',
     '  daemon [action]          Manage the background daemon (start|stop|status|foreground)',
     '  web [action]             Manage the local web UI bridge (start|stop|status)',
+    '  backup <directory>       Create a verified private offline backup',
     '  help [command]           Show help for a command',
     '',
     'Options:',

@@ -31,4 +31,9 @@ export {
   type WebSocketConnection,
   type WebSocketUpgradeOptions,
 } from './ws.js';
-export { withStoppedWebStore, WebBusyError } from './web-lock.js';
+export {
+  acquireWebLock,
+  withStoppedWebStore,
+  WebBusyError,
+  type AcquireWebLockOptions,
+} from './web-lock.js';
