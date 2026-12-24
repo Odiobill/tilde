@@ -14,6 +14,15 @@ import type {
   TaskSummary,
   TildeConfig,
 } from './types.js';
+import type {
+  ContentReadParams,
+  ContentReadResult,
+  MessageRow,
+  MessagesPageParams,
+  PlanRow,
+  PlansPageParams,
+  Window,
+} from './pages.js';
 import type { RpcExposure, WorkspaceStatusInfo } from './workspace.js';
 
 export interface TildeRpcMethods {
@@ -118,6 +127,18 @@ export interface TildeRpcMethods {
       pendingPlans: PlanCheckPayload[];
     };
   };
+  'messages.page': {
+    params: MessagesPageParams;
+    result: Window<MessageRow>;
+  };
+  'plans.page': {
+    params: PlansPageParams;
+    result: Window<PlanRow>;
+  };
+  'content.read': {
+    params: ContentReadParams;
+    result: ContentReadResult;
+  };
   'conversations.send': {
     params: {
       conversationId: string;
@@ -180,6 +201,9 @@ export const RPC_METHOD_EXPOSURE: Readonly<Record<TildeRpcMethod, RpcExposure>> 
   'conversations.list': 'browser',
   'conversations.create': 'browser',
   'conversations.get': 'browser',
+  'messages.page': 'browser',
+  'plans.page': 'browser',
+  'content.read': 'browser',
   'conversations.send': 'browser',
   'conversations.cancel': 'browser',
   'plans.decide': 'browser',

@@ -10,7 +10,9 @@ import {
 } from '@tilde/core';
 import type { MemoryStore } from '@tilde/linux';
 import {
+  DEFAULT_MAX_LINE_BYTES,
   FrameTooLargeError,
+  MAX_PAGE_ENVELOPE_BYTES,
   type ConnectionEvent,
   type CustomProviderConfig,
   type DaemonEvent,
@@ -19,6 +21,7 @@ import {
   type JsonRpcRequest,
   type JsonRpcResponse,
   type PlanDecision,
+  type PlanStatus,
   type TildeConfig,
   type TildeRpcMethod,
 } from '@tilde/protocol';
@@ -26,6 +29,21 @@ import {
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const ALLOWED_ELEVATION_MODES = new Set<ElevationMode>(['pkexec', 'tty_sudo', 'none']);
 const ALLOWED_PLAN_DECISIONS = new Set<PlanDecision>(['proceed', 'skip']);
+const ALLOWED_PLAN_STATUSES = new Set<PlanStatus>([
+  'pending',
+  'running',
+  'awaiting_elevation',
+  'completed',
+  'failed',
+  'skipped',
+  'interrupted',
+]);
+const LEGACY_UNBOUNDED_METHODS = new Set<string>([
+  'conversations.get',
+  'conversations.list',
+  'plans.list',
+  'tasks.list',
+]);
 const ALLOWED_CUSTOM_PROVIDER_APIS = new Set<'openai-completions' | 'openai-responses'>([
   'openai-completions',
   'openai-responses',
@@ -72,6 +90,7 @@ export const DAEMON_CAPABILITIES: readonly string[] = Object.freeze([
   'workspace.v1',
   'maintenance.fence',
   'execution.evidence',
+  'history.pages',
 ]);
 
 export interface DaemonRpcDeps {
@@ -107,6 +126,7 @@ type RpcMethodHandler = (
   params: unknown,
   sensitiveInputs: string[],
   conn: ConnectionContext,
+  requestId: string | number,
 ) => Promise<unknown>;
 
 type DispatchedRpcMethod = Exclude<TildeRpcMethod, 'events.subscribe'>;
@@ -190,6 +210,33 @@ function optionalBoolean(
   }
   if (typeof value !== 'boolean') {
     throw new InvalidRpcParamsError(`${method} "${key}" must be a boolean`);
+  }
+  return value;
+}
+
+function optionalNonNegativeInteger(
+  obj: Record<string, unknown>,
+  key: string,
+  method: string,
+): number | undefined {
+  const value = obj[key];
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    throw new InvalidRpcParamsError(`${method} "${key}" must be a non-negative integer`);
+  }
+  return value;
+}
+
+function requireNonNegativeInteger(
+  obj: Record<string, unknown>,
+  key: string,
+  method: string,
+): number {
+  const value = optionalNonNegativeInteger(obj, key, method);
+  if (value === undefined) {
+    throw new InvalidRpcParamsError(`${method} requires non-negative integer "${key}"`);
   }
   return value;
 }
@@ -572,6 +619,63 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
       const conversationId = requireNonEmptyString(obj, 'conversationId', 'conversations.get');
       return await deps.engine.getConversation(conversationId);
     },
+    'messages.page': async (params, _sensitive, _conn, requestId) => {
+      const obj = requiredParamsObject(params, 'messages.page');
+      const conversationId = requireNonEmptyString(obj, 'conversationId', 'messages.page');
+      const cursor = optionalNonEmptyString(obj, 'cursor', 'messages.page');
+      const anchor = optionalNonEmptyString(obj, 'anchor', 'messages.page');
+      if (cursor !== undefined && anchor !== undefined) {
+        throw new InvalidRpcParamsError('messages.page cannot accept both "cursor" and "anchor"');
+      }
+      const limit = optionalPositiveInteger(obj, 'limit', 'messages.page');
+      const envelopeOverhead =
+        Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id: requestId, result: {} }), 'utf8') +
+        16;
+      return await deps.engine.pageMessages(
+        {
+          conversationId,
+          ...(cursor !== undefined ? { cursor } : {}),
+          ...(anchor !== undefined ? { anchor } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+        },
+        { envelopeBudgetBytes: MAX_PAGE_ENVELOPE_BYTES - envelopeOverhead },
+      );
+    },
+    'plans.page': async (params, _sensitive, _conn, requestId) => {
+      const obj = requiredParamsObject(params, 'plans.page');
+      const conversationId = requireNonEmptyString(obj, 'conversationId', 'plans.page');
+      const statusRaw = optionalNonEmptyString(obj, 'status', 'plans.page');
+      if (statusRaw !== undefined && !ALLOWED_PLAN_STATUSES.has(statusRaw as PlanStatus)) {
+        throw new InvalidRpcParamsError(`plans.page invalid "status": ${statusRaw}`);
+      }
+      const cursor = optionalNonEmptyString(obj, 'cursor', 'plans.page');
+      const limit = optionalPositiveInteger(obj, 'limit', 'plans.page');
+      const envelopeOverhead =
+        Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id: requestId, result: {} }), 'utf8') +
+        16;
+      return await deps.engine.pagePlans(
+        {
+          conversationId,
+          ...(statusRaw !== undefined ? { status: statusRaw as PlanStatus } : {}),
+          ...(cursor !== undefined ? { cursor } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+        },
+        { envelopeBudgetBytes: MAX_PAGE_ENVELOPE_BYTES - envelopeOverhead },
+      );
+    },
+    'content.read': async (params) => {
+      const obj = requiredParamsObject(params, 'content.read');
+      const conversationId = requireNonEmptyString(obj, 'conversationId', 'content.read');
+      const ref = requireNonEmptyString(obj, 'ref', 'content.read');
+      const offset = requireNonNegativeInteger(obj, 'offset', 'content.read');
+      const limit = optionalPositiveInteger(obj, 'limit', 'content.read');
+      return await deps.engine.readContent({
+        conversationId,
+        ref,
+        offset,
+        ...(limit !== undefined ? { limit } : {}),
+      });
+    },
     'conversations.send': async (params) => {
       const obj = requiredParamsObject(params, 'conversations.send');
       const conversationId = requireNonEmptyString(obj, 'conversationId', 'conversations.send');
@@ -774,13 +878,30 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
           }
 
           const sensitiveInputs: string[] = [];
-          void handler(req.params, sensitiveInputs, connContext).then(
+          void handler(req.params, sensitiveInputs, connContext, req.id).then(
             (result) => {
-              sendSafely({
+              const response: JsonRpcResponse = {
                 jsonrpc: '2.0',
                 id: req.id,
                 result,
-              });
+              };
+              const serializedBytes = Buffer.byteLength(JSON.stringify(response), 'utf8') + 1;
+              if (
+                LEGACY_UNBOUNDED_METHODS.has(req.method) &&
+                serializedBytes > DEFAULT_MAX_LINE_BYTES
+              ) {
+                sendSafely({
+                  jsonrpc: '2.0',
+                  id: req.id,
+                  error: {
+                    code: JSON_RPC_SERVER_ERROR,
+                    message: `Response for ${req.method} exceeds the 16 MiB transport limit; upgrade to paged methods (messages.page, plans.page, content.read)`,
+                    data: { code: 'UPGRADE_REQUIRED' },
+                  },
+                });
+                return;
+              }
+              sendSafely(response);
             },
             (err) => {
               sendSafely(buildErrorResponse(req.id, err, sensitiveInputs));

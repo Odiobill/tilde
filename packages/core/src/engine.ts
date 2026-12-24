@@ -51,20 +51,46 @@ import {
 import {
   ensurePrivateDir,
   type ActivityItem,
+  type ContentReadParams,
+  type ContentReadResult,
   type ConversationMessage,
   type ConversationStatus,
   type ConversationSummary,
   type DaemonEvent,
   type ElevationMode,
   type MachineProfile,
+  type MessageRow,
+  type MessagesPageParams,
   type PlanCheckPayload,
   type PlanDecision,
+  type PlanRow,
+  type PlansPageParams,
   type RuntimePaths,
   type TaskSummary,
+  type Window,
   type WorkspaceStatusInfo,
 } from '@tilde/protocol';
 import type { AuthManager } from './auth.js';
 import type { ConfigStore } from './config.js';
+import {
+  createOpaqueTokenCodec,
+  InvalidContentRefError,
+  readUtf8Chunk,
+  truncateUtf8Preview,
+  verifyContentRefToken,
+} from './content.js';
+import {
+  computeEntryRevision,
+  computePlanRevision,
+  extractEntryTextForRef,
+  INLINE_PREVIEW_BYTES,
+  INLINE_TEXT_MAX_BYTES,
+  pageConversationMessages,
+  pageConversationPlans,
+  readEntryRangeIncremental,
+  readSingleEntry,
+  type HistoryHelpers,
+} from './history.js';
 import {
   createTildeToolsExtension,
   PLAN_DECISION_SIGNAL,
@@ -131,6 +157,15 @@ export interface TildeEngine {
     messages: ConversationMessage[];
     pendingPlans: PlanCheckPayload[];
   }>;
+  pageMessages(
+    params: MessagesPageParams,
+    options?: { envelopeBudgetBytes?: number },
+  ): Promise<Window<MessageRow>>;
+  pagePlans(
+    params: PlansPageParams,
+    options?: { envelopeBudgetBytes?: number },
+  ): Promise<Window<PlanRow>>;
+  readContent(params: ContentReadParams): Promise<ContentReadResult>;
   sendMessage(
     conversationId: string,
     content: string,
@@ -526,7 +561,23 @@ export async function createTildeEngine(
   let harness: Harness | undefined;
   let sandbox: CodemodeSandbox | undefined;
   const epoch = crypto.randomUUID();
+  const tokenCodec = createOpaqueTokenCodec(epoch);
+  const contentBufferCache = new Map<string, Buffer>();
+  const MAX_CACHED_CONTENT_BUFFERS = 2;
+  let eventSequence = 0;
   const detachController = new AbortController();
+
+  const historyHelpers: HistoryHelpers = {
+    toIso,
+    extractTextFromUserContent,
+    extractTextFromAssistantContent,
+    extractTextFromToolResultContent,
+    stripHarnessFooter,
+    classifyToolKind,
+    formatActivityTitle,
+    extractExitCode,
+    extractPlanId,
+  };
 
   const modelsByProvider = new Map<string, Models>();
   const inflightModelLoads = new Map<string, Promise<Models>>();
@@ -901,15 +952,30 @@ export async function createTildeEngine(
       if (block.text.startsWith(already) && block.text.length > already.length) {
         const delta = block.text.slice(already.length);
         state.streamedTextByBlock.set(i, block.text);
-        emit({
-          type: 'text_delta',
-          conversationId: state.id,
-          ...(state.activeSubmissionId !== undefined
-            ? { submissionId: state.activeSubmissionId }
-            : {}),
-          delta,
-          timestamp: nowIso(),
-        });
+        // Keep live text_delta frames bounded so giant single-shot responses never breach IPC framing.
+        const deltaBuf = Buffer.from(delta, 'utf8');
+        if (deltaBuf.length <= INLINE_TEXT_MAX_BYTES) {
+          emit({
+            type: 'text_delta',
+            conversationId: state.id,
+            ...(state.activeSubmissionId !== undefined
+              ? { submissionId: state.activeSubmissionId }
+              : {}),
+            delta,
+            timestamp: nowIso(),
+          });
+        } else {
+          const preview = truncateUtf8Preview(delta, INLINE_PREVIEW_BYTES, INLINE_PREVIEW_BYTES * 2);
+          emit({
+            type: 'text_delta',
+            conversationId: state.id,
+            ...(state.activeSubmissionId !== undefined
+              ? { submissionId: state.activeSubmissionId }
+              : {}),
+            delta: preview,
+            timestamp: nowIso(),
+          });
+        }
       }
     }
   }
@@ -1190,11 +1256,11 @@ export async function createTildeEngine(
         if (closing || closed) return;
 
         if (settled.status === 'done' && settled.type !== 'write') {
-          const allEntries = await scanAllEntries(conversation);
           const minId = settled.type === 'input' ? settled.entry : undefined;
-          const runEntries = allEntries.filter(
-            (e) =>
-              e.id <= settled.answer && (minId === undefined || e.id >= minId),
+          const runEntries = await readEntryRangeIncremental(
+            conversation,
+            minId,
+            settled.answer,
           );
           const built = buildMessagesFromEntries(convId, runEntries, undefined, []);
           const assistantMessages = built.filter((m) => m.role === 'assistant');
@@ -1212,11 +1278,38 @@ export async function createTildeEngine(
               .catch(() => undefined);
           }
 
+          // Bound emitted event payload so oversized assistant replies never breach framing.
+          const boundedFinalMsg: ConversationMessage | undefined = finalMsg
+            ? {
+                ...finalMsg,
+                content:
+                  Buffer.byteLength(finalMsg.content, 'utf8') > INLINE_TEXT_MAX_BYTES
+                    ? truncateUtf8Preview(finalMsg.content, INLINE_PREVIEW_BYTES, INLINE_PREVIEW_BYTES * 2)
+                    : finalMsg.content,
+                ...(finalMsg.activities
+                  ? {
+                      activities: finalMsg.activities.map((a) => ({
+                        ...a,
+                        ...(a.output && Buffer.byteLength(a.output, 'utf8') > INLINE_TEXT_MAX_BYTES
+                          ? {
+                              output: truncateUtf8Preview(
+                                a.output,
+                                INLINE_PREVIEW_BYTES,
+                                INLINE_PREVIEW_BYTES * 2,
+                              ),
+                            }
+                          : {}),
+                      })),
+                    }
+                  : {}),
+              }
+            : undefined;
+
           emit({
             type: 'run_completed',
             conversationId: convId,
             submissionId,
-            ...(finalMsg ? { message: finalMsg } : {}),
+            ...(boundedFinalMsg ? { message: boundedFinalMsg } : {}),
             timestamp: nowIso(),
           });
           await emitConversationUpdated(conversation.id);
@@ -1773,6 +1866,7 @@ export async function createTildeEngine(
           workspace = undefined;
           ownsWorkspace = false;
         }
+        contentBufferCache.clear();
 
         closed = true;
         closing = false;
@@ -1873,6 +1967,143 @@ export async function createTildeEngine(
       );
 
       return { summary, messages, pendingPlans };
+    },
+
+    async pageMessages(
+      params: MessagesPageParams,
+      pageOptions?: { envelopeBudgetBytes?: number },
+    ): Promise<Window<MessageRow>> {
+      const activeHarness = assertStarted();
+      const piId = parseConversationId(params.conversationId);
+      if (piId === undefined) {
+        throw new ConversationNotFoundError(params.conversationId);
+      }
+      const conversation = await activeHarness.conversation(piId, BACKGROUND_CONTEXT);
+      if (!conversation) {
+        throw new ConversationNotFoundError(params.conversationId);
+      }
+      const plans = await planStore.list(params.conversationId);
+      return await pageConversationMessages(conversation, params.conversationId, params, {
+        plans,
+        helpers: historyHelpers,
+        codec: tokenCodec,
+        stamp: { epoch, sequence: eventSequence },
+        envelopeBudgetBytes: pageOptions?.envelopeBudgetBytes,
+      });
+    },
+
+    async pagePlans(
+      params: PlansPageParams,
+      pageOptions?: { envelopeBudgetBytes?: number },
+    ): Promise<Window<PlanRow>> {
+      assertStarted();
+      const plans = await planStore.list(params.conversationId);
+      return pageConversationPlans(plans, params, {
+        codec: tokenCodec,
+        stamp: { epoch, sequence: eventSequence },
+        envelopeBudgetBytes: pageOptions?.envelopeBudgetBytes,
+      });
+    },
+
+    async readContent(params: ContentReadParams): Promise<ContentReadResult> {
+      const activeHarness = assertStarted();
+      const token = verifyContentRefToken(tokenCodec, params.ref, params.conversationId);
+
+      const getCachedOrLoad = async (
+        cacheKey: string,
+        loader: () => Promise<string>,
+      ): Promise<Buffer> => {
+        const cached = contentBufferCache.get(cacheKey);
+        if (cached) {
+          contentBufferCache.delete(cacheKey);
+          contentBufferCache.set(cacheKey, cached);
+          return cached;
+        }
+        const loaded = Buffer.from(await loader(), 'utf8');
+        if (contentBufferCache.size >= MAX_CACHED_CONTENT_BUFFERS) {
+          const oldestKey = contentBufferCache.keys().next().value;
+          if (oldestKey !== undefined) {
+            contentBufferCache.delete(oldestKey);
+          }
+        }
+        contentBufferCache.set(cacheKey, loaded);
+        return loaded;
+      };
+
+      if (token.source === 'entry_text' || token.source === 'entry_tool_result') {
+        const piId = parseConversationId(params.conversationId);
+        if (piId === undefined) {
+          throw new ConversationNotFoundError(params.conversationId);
+        }
+        const conversation = await activeHarness.conversation(piId, BACKGROUND_CONTEXT);
+        if (!conversation) {
+          throw new ConversationNotFoundError(params.conversationId);
+        }
+        if (!/^\d+$/.test(token.sourceId)) {
+          throw new InvalidContentRefError('Invalid entry reference ID');
+        }
+        const entryNum = Number(token.sourceId);
+        const expectedRevision = computeEntryRevision(params.conversationId, entryNum);
+        if (expectedRevision !== token.revision) {
+          throw new InvalidContentRefError('Entry reference revision mismatch');
+        }
+        const cacheKey = `${params.conversationId}:${token.source}:${token.sourceId}:${token.revision}`;
+        const buf = await getCachedOrLoad(cacheKey, async () => {
+          const entry = await readSingleEntry(conversation, entryNum as EntryId);
+          if (!entry) {
+            throw new InvalidContentRefError('Referenced entry no longer exists');
+          }
+          return extractEntryTextForRef(entry, token.source as 'entry_text' | 'entry_tool_result', historyHelpers);
+        });
+        const chunk = readUtf8Chunk(buf, params.offset, params.limit);
+        return {
+          ...chunk,
+          revision: token.revision,
+        };
+      }
+
+      const plan = await planStore.get(token.sourceId);
+      if (!plan || plan.conversationId !== params.conversationId) {
+        throw new InvalidContentRefError('Referenced plan does not exist in this conversation');
+      }
+      const currentRevision = computePlanRevision(plan);
+      if (currentRevision !== token.revision) {
+        throw new InvalidContentRefError('Plan content revision has changed');
+      }
+
+      const cacheKey = `${params.conversationId}:${token.source}:${token.sourceId}:${token.stepIndex ?? ''}:${token.field ?? ''}:${currentRevision}`;
+      const buf = await getCachedOrLoad(cacheKey, async () => {
+        if (token.source === 'plan_output') {
+          return plan.outputTail ?? '';
+        }
+        if (token.source === 'plan_step') {
+          const step =
+            token.stepIndex !== undefined ? plan.steps[token.stepIndex] : undefined;
+          if (!step) {
+            throw new InvalidContentRefError('Referenced plan step does not exist');
+          }
+          if (step.kind === 'shell' && token.field === 'command') {
+            return step.command;
+          }
+          if (step.kind === 'write_file' && token.field === 'content') {
+            return step.content;
+          }
+          if (step.kind === 'edit_file' && token.field === 'oldText') {
+            return step.oldText;
+          }
+          if (step.kind === 'edit_file' && token.field === 'newText') {
+            return step.newText;
+          }
+          throw new InvalidContentRefError('Referenced plan step field mismatch');
+        }
+        return '';
+      });
+
+      const chunk = readUtf8Chunk(buf, params.offset, params.limit);
+      return {
+        ...chunk,
+        revision: currentRevision,
+      };
     },
 
     async sendMessage(

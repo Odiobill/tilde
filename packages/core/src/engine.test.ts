@@ -2037,4 +2037,71 @@ describe('TildeEngine', () => {
     assert.equal(resolved.exitCode, 0);
     assert.match(resolved.outputTail ?? '', /delayed output/);
   });
+
+  it('bounds completion entry scans to the settled submission range instead of scanning full history', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({ defaultProvider: 'faux-range', defaultModel: 'faux-range-model' });
+    const auth = createAuthManager({ paths, config });
+    const memory = createMemoryStore(paths.memoryPath);
+
+    const backing = new MemoryStorage();
+    const recordedScans: Array<{ minEntryId?: number; maxEntryId?: number }> = [];
+    const origScanEntries = backing.scanEntries.bind(backing);
+    backing.scanEntries = async (query, limit, cursor, ctx) => {
+      recordedScans.push({
+        minEntryId: query.minEntryId as number | undefined,
+        maxEntryId: query.maxEntryId as number | undefined,
+      });
+      return await origScanEntries(query, limit, cursor, ctx);
+    };
+
+    const models = buildFauxModels('faux-range', (ctx) =>
+      fauxAssistantMessage(`reply: ${lastUserText(ctx)}`),
+    );
+
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      storage: backing,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => models,
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    const events: DaemonEvent[] = [];
+    engine.subscribe((e) => events.push(e));
+    const conv = await engine.createConversation({ title: 'Bounded Completion' });
+
+    for (let i = 1; i <= 3; i += 1) {
+      const done = waitForEvent(
+        events,
+        engine,
+        (e) => e.conversationId === conv.id && (e.message?.content ?? '').includes(`turn-${i}`),
+        'run_completed',
+      );
+      await engine.sendMessage(conv.id, `turn-${i}`);
+      await done;
+    }
+
+    // Clear recorded scans before the 4th turn and prove completion uses bounded [minEntryId, maxEntryId].
+    recordedScans.length = 0;
+    const done4 = waitForEvent(
+      events,
+      engine,
+      (e) => e.conversationId === conv.id && (e.message?.content ?? '').includes('turn-4'),
+      'run_completed',
+    );
+    await engine.sendMessage(conv.id, 'turn-4');
+    await done4;
+
+    const boundedScans = recordedScans.filter(
+      (s) => s.minEntryId !== undefined && s.maxEntryId !== undefined,
+    );
+    assert.ok(boundedScans.length >= 1, 'Expected bounded inclusive range scan on submission completion');
+    assert.ok(boundedScans[0]!.minEntryId! > 1, 'Expected completion scan to skip earlier turns');
+  });
 });

@@ -42,3 +42,10 @@ export {
   type WorkspaceErrorCode,
   type WorkspaceStore,
 } from './workspace.js';
+export {
+  InvalidContentOffsetError,
+  InvalidContentRefError,
+  StaleCursorError,
+  readUtf8Chunk,
+  truncateUtf8Preview,
+} from './content.js';

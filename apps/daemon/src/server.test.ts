@@ -104,12 +104,13 @@ async function makeTestEnv(): Promise<{ root: string; paths: RuntimePaths }> {
 function buildFauxModels(
   providerId: string,
   stepFn: (ctx: TranscriptContext) => AssistantMessage | Promise<AssistantMessage>,
-  options?: { tokensPerSecond?: number },
+  options?: { tokensPerSecond?: number; tokenSize?: { min?: number; max?: number } },
 ): Models {
   const faux = fauxProvider({
     provider: providerId,
     models: [{ id: `${providerId}-model`, name: `${providerId} Model` }],
     tokensPerSecond: options?.tokensPerSecond,
+    tokenSize: options?.tokenSize,
   });
   const nextResponse = async (ctx: TranscriptContext): Promise<AssistantMessage> => {
     faux.appendResponses([nextResponse]);
@@ -1950,5 +1951,76 @@ describe('DaemonServer & tilde-agentd IPC', () => {
         child.kill('SIGKILL');
       }
     }
+  });
+
+  it('serves bounded messages.page, plans.page, content.read and returns UPGRADE_REQUIRED for oversized legacy conversations.get', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({ defaultProvider: 'faux-big', defaultModel: 'faux-big-model' });
+    const auth = createAuthManager({ paths, config });
+    const memory = createMemoryStore(paths.memoryPath);
+
+    const bigText = 'Z'.repeat(17 * 1024 * 1024);
+    const models = buildFauxModels('faux-big', () => fauxAssistantMessage(bigText), {
+      tokenSize: { min: 2 * 1024 * 1024, max: 4 * 1024 * 1024 },
+    });
+
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => models,
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    const server = createDaemonServer({ paths, engine, config, auth, memory });
+    serversToStop.push(server);
+    await server.start();
+
+    const client = await connectRpcClient(paths.socketPath);
+    await client.call('events.subscribe');
+
+    const conv = await client.call<ConversationSummary>('conversations.create', {
+      title: 'Oversized Legacy Test',
+    });
+    const doneP = client.waitForEvent('run_completed', (e) => e.conversationId === conv.id);
+    await client.call('conversations.send', { conversationId: conv.id, content: 'send giant' });
+    await doneP;
+
+    // Legacy conversations.get must reject with structured UPGRADE_REQUIRED rather than silently truncating or blowing frame limit.
+    await assert.rejects(
+      () => client.call('conversations.get', { conversationId: conv.id }),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.equal((err as { data?: { code?: string } }).data?.code, 'UPGRADE_REQUIRED');
+        return true;
+      },
+    );
+
+    // New bounded paging works cleanly over IPC.
+    const page = await client.call<{
+      items: Array<{ id: string; contentRef?: { ref: string } }>;
+      revision: string;
+    }>('messages.page', { conversationId: conv.id });
+    assert.equal(page.items.length, 2);
+    const ref = page.items[1]?.contentRef?.ref;
+    assert.ok(ref, 'Expected contentRef on giant assistant message');
+
+    const chunk = await client.call<{ text: string; nextOffset: number; eof: boolean }>(
+      'content.read',
+      { conversationId: conv.id, ref, offset: 0, limit: 65536 },
+    );
+    assert.equal(Buffer.byteLength(chunk.text, 'utf8'), 65536);
+    assert.equal(chunk.eof, false);
+
+    const plansPage = await client.call<{ items: unknown[] }>('plans.page', {
+      conversationId: conv.id,
+    });
+    assert.deepEqual(plansPage.items, []);
+
+    await client.close();
   });
 });

@@ -1,0 +1,123 @@
+import type {
+  ActivityItem,
+  ElevationMode,
+  PlanDecision,
+  PlanOutcomeCertainty,
+  PlanStatus,
+  PlanWriterState,
+} from './types.js';
+import type { Revision, Stamp } from './workspace.js';
+
+export const DEFAULT_MESSAGES_PAGE_LIMIT = 50;
+export const DEFAULT_CONVERSATIONS_PAGE_LIMIT = 40;
+export const DEFAULT_PLANS_PAGE_LIMIT = 40;
+export const MAX_PAGE_LIMIT = 100;
+export const MAX_PAGE_ENVELOPE_BYTES = 512 * 1024;
+export const MAX_CONTENT_CHUNK_BYTES = 64 * 1024;
+
+export interface Window<T> {
+  items: T[];
+  earlier?: string;
+  later?: string;
+  revision: Revision;
+  stamp: Stamp;
+  indexing?: boolean;
+}
+
+export interface ContentRef {
+  ref: string;
+  totalBytes: number;
+  revision: Revision;
+}
+
+export interface ContentReadParams {
+  conversationId: string;
+  ref: string;
+  offset: number;
+  limit?: number;
+}
+
+export interface ContentReadResult {
+  text: string;
+  nextOffset: number;
+  eof: boolean;
+  revision: Revision;
+}
+
+export interface ActivityRow extends ActivityItem {
+  outputRef?: ContentRef;
+}
+
+export interface MessageRow {
+  id: string;
+  conversationId: string;
+  role: 'user' | 'assistant' | 'system' | 'tool';
+  content: string;
+  contentRef?: ContentRef;
+  createdAt: string;
+  revision: Revision;
+  activities?: ActivityRow[];
+  planId?: string;
+}
+
+export type PlanStepRow =
+  | {
+      kind: 'shell';
+      command: string;
+      commandRef?: ContentRef;
+      cwd?: string;
+    }
+  | {
+      kind: 'write_file';
+      path: string;
+      content: string;
+      contentRef?: ContentRef;
+    }
+  | {
+      kind: 'edit_file';
+      path: string;
+      oldText: string;
+      oldTextRef?: ContentRef;
+      newText: string;
+      newTextRef?: ContentRef;
+    };
+
+export interface PlanRow {
+  planId: string;
+  conversationId: string;
+  summary: string;
+  warning?: string;
+  requiresRoot: boolean;
+  steps: PlanStepRow[];
+  status: PlanStatus;
+  revision: Revision;
+  createdAt: string;
+  updatedAt: string;
+  decidedAt?: string;
+  completedAt?: string;
+  decision?: PlanDecision;
+  elevationMode?: ElevationMode;
+  pid?: number;
+  exitCode?: number | null;
+  outputTail?: string;
+  outputRef?: ContentRef;
+  error?: string;
+  outcomeState?: PlanOutcomeCertainty;
+  writerState?: PlanWriterState;
+  lateExitCode?: number | null;
+  lateResolvedAt?: string;
+}
+
+export interface MessagesPageParams {
+  conversationId: string;
+  cursor?: string;
+  anchor?: string;
+  limit?: number;
+}
+
+export interface PlansPageParams {
+  conversationId: string;
+  status?: PlanStatus;
+  cursor?: string;
+  limit?: number;
+}
