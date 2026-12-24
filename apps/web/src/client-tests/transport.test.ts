@@ -338,3 +338,39 @@ it('stops reconnecting when the socket closes and the session is gone', async ()
   assert.equal(root.querySelector('.workspace'), null);
   app.destroy();
 });
+
+it('preserves structured RPC conflict metadata on TransportRpcError', async () => {
+  FakeWebSocket.instances = [];
+  const transport = createWebSocketTransport({
+    location: createFakeLocation(),
+    WebSocketCtor: FakeWebSocket as unknown as typeof WebSocket,
+  });
+  const p = transport.connect();
+  const ws = FakeWebSocket.instances[0]!;
+  ws.open();
+  await p;
+
+  const callP = transport.call('conversations.update', {
+    conversationId: '1',
+    expectedRevision: 'pref:1:0',
+    patch: { pinned: true },
+  });
+  const req = JSON.parse(ws.sent.at(-1)!) as { id: number };
+  ws.receiveJson({
+    jsonrpc: '2.0',
+    id: req.id,
+    error: {
+      code: -32000,
+      message: 'REVISION_CONFLICT: mismatch',
+      data: { code: 'REVISION_CONFLICT', currentRevision: 'pref:1:2' },
+    },
+  });
+
+  await assert.rejects(callP, (err: unknown) => {
+    const e = err as { code?: string; data?: Record<string, unknown> };
+    assert.equal(e.code, 'REVISION_CONFLICT');
+    assert.equal(e.data?.currentRevision, 'pref:1:2');
+    return true;
+  });
+  transport.close();
+});

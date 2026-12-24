@@ -1,4 +1,4 @@
-import type { ConversationStatus } from '@tilde/protocol';
+import type { ConversationPageFilter, ConversationStatus, ConversationSummary } from '@tilde/protocol';
 import { el } from '../dom.js';
 import type { WebAppState } from '../state.js';
 
@@ -6,6 +6,14 @@ export interface RailCallbacks {
   onSelectConversation(id: string): void;
   onNewConversation(): void;
   onClose(): void;
+  onSearchChange?(query: string): void;
+  onFilterChange?(filter: ConversationPageFilter): void;
+  onLoadMore?(): void;
+  onRenameConversation?(conv: ConversationSummary, nextTitle: string): void;
+  onTogglePin?(conv: ConversationSummary): void;
+  onToggleArchive?(conv: ConversationSummary): void;
+  renamingConversationId?: string;
+  onStartRename?(id: string | undefined): void;
 }
 
 interface RailEntry {
@@ -13,6 +21,9 @@ interface RailEntry {
   title: string;
   status: ConversationStatus;
   updatedAt: string;
+  pinnedAt?: string;
+  archivedAt?: string;
+  summary?: ConversationSummary;
 }
 
 function isActiveTaskStatus(status: ConversationStatus): boolean {
@@ -37,8 +48,8 @@ function indicatorClassForStatus(status: ConversationStatus): string {
   }
 }
 
-function statusLabelForEntry(status: ConversationStatus): string | undefined {
-  switch (status) {
+function statusLabelForEntry(entry: RailEntry): string | undefined {
+  switch (entry.status) {
     case 'running':
       return 'Running';
     case 'awaiting_plan':
@@ -48,27 +59,40 @@ function statusLabelForEntry(status: ConversationStatus): string | undefined {
     case 'error':
       return 'Error';
     case 'idle':
+      if (entry.archivedAt) return 'Archived';
+      if (entry.pinnedAt) return 'Pinned';
       return undefined;
   }
 }
 
 function collectActiveTasks(state: WebAppState): RailEntry[] {
+  if (state.conversationsFilter === 'archived') {
+    return [];
+  }
+  const convById = new Map(state.conversations.map((c) => [c.id, c]));
   const byId = new Map<string, RailEntry>();
 
   for (const task of state.tasks) {
     if (!isActiveTaskStatus(task.status)) {
       continue;
     }
+    const conv = convById.get(task.conversationId);
+    if (conv?.archivedAt) {
+      continue;
+    }
     byId.set(task.conversationId, {
       conversationId: task.conversationId,
-      title: task.title,
+      title: conv?.title ?? task.title,
       status: task.status,
       updatedAt: task.updatedAt,
+      pinnedAt: conv?.pinnedAt,
+      archivedAt: conv?.archivedAt,
+      summary: conv,
     });
   }
 
   for (const conv of state.conversations) {
-    if (!isActiveTaskStatus(conv.status) || byId.has(conv.id)) {
+    if (conv.archivedAt || !isActiveTaskStatus(conv.status) || byId.has(conv.id)) {
       continue;
     }
     byId.set(conv.id, {
@@ -76,10 +100,21 @@ function collectActiveTasks(state: WebAppState): RailEntry[] {
       title: conv.title,
       status: conv.status,
       updatedAt: conv.updatedAt,
+      pinnedAt: conv.pinnedAt,
+      archivedAt: conv.archivedAt,
+      summary: conv,
     });
   }
 
-  return Array.from(byId.values()).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  const bucketOrder = state.capabilities.includes('workspace.pages');
+  return Array.from(byId.values()).sort((a, b) => {
+    if (bucketOrder) {
+      const aAttn = a.status === 'awaiting_plan' || a.status === 'awaiting_elevation' ? 0 : 1;
+      const bAttn = b.status === 'awaiting_plan' || b.status === 'awaiting_elevation' ? 0 : 1;
+      if (aAttn !== bAttn) return aAttn - bAttn;
+    }
+    return b.updatedAt.localeCompare(a.updatedAt);
+  });
 }
 
 function renderRailItem(
@@ -87,9 +122,58 @@ function renderRailItem(
   entry: RailEntry,
   isCurrent: boolean,
   variant: 'task' | 'conversation',
-  onSelect: (id: string) => void,
+  supportsPreferences: boolean,
+  callbacks: RailCallbacks,
 ): HTMLLIElement {
-  const statusLabel = statusLabelForEntry(entry.status);
+  const statusLabel = statusLabelForEntry(entry);
+  const conv = entry.summary;
+  const isRenaming = callbacks.renamingConversationId === entry.conversationId;
+
+  if (isRenaming && conv && callbacks.onRenameConversation) {
+    const input = el(doc, 'input', {
+      className: 'input rail-rename-input',
+      attrs: {
+        type: 'text',
+        'aria-label': 'Rename conversation',
+        'data-field': `rename-${entry.conversationId}`,
+      },
+    });
+    input.value = entry.title;
+    const saveRename = (): void => {
+      const trimmed = input.value.trim();
+      if (trimmed.length > 0) {
+        callbacks.onRenameConversation?.(conv, trimmed);
+      }
+      callbacks.onStartRename?.(undefined);
+    };
+    const form = el(
+      doc,
+      'form',
+      {
+        className: 'rail-rename-form',
+        on: {
+          submit: (event: Event) => {
+            event.preventDefault();
+            saveRename();
+          },
+        },
+      },
+      input,
+      el(doc, 'button', {
+        className: 'btn btn-secondary rail-action-btn',
+        attrs: { type: 'submit' },
+        text: 'Save',
+      }),
+      el(doc, 'button', {
+        className: 'btn btn-secondary rail-action-btn',
+        attrs: { type: 'button' },
+        text: 'Cancel',
+        on: { click: () => callbacks.onStartRename?.(undefined) },
+      }),
+    );
+    return el(doc, 'li', { className: 'rail-entry' }, form);
+  }
+
   const button = el(
     doc,
     'button',
@@ -102,9 +186,11 @@ function renderRailItem(
       dataset: {
         conversationId: entry.conversationId,
         status: entry.status,
+        ...(entry.pinnedAt ? { pinned: 'true' } : {}),
+        ...(entry.archivedAt ? { archived: 'true' } : {}),
       },
       on: {
-        click: () => onSelect(entry.conversationId),
+        click: () => callbacks.onSelectConversation(entry.conversationId),
       },
     },
     el(doc, 'span', {
@@ -120,27 +206,100 @@ function renderRailItem(
     ),
   );
 
-  return el(doc, 'li', undefined, button);
+  const hasActions =
+    conv &&
+    (callbacks.onStartRename || callbacks.onTogglePin || callbacks.onToggleArchive);
+  const archiveBlocked = !entry.archivedAt && isActiveTaskStatus(entry.status);
+  const prefDisabledReason = !supportsPreferences ? 'Requires Tilde 0.3 daemon' : undefined;
+  const archiveDisabledReason =
+    prefDisabledReason ??
+    (archiveBlocked ? 'Finish or resolve active work before archiving' : undefined);
+
+  const actionsBar = hasActions
+    ? el(
+        doc,
+        'div',
+        { className: 'rail-item-actions' },
+        callbacks.onStartRename
+          ? el(doc, 'button', {
+              className: 'rail-action-btn',
+              attrs: {
+                type: 'button',
+                'aria-label': `Rename ${entry.title || 'conversation'}`,
+                disabled: prefDisabledReason ? true : undefined,
+                title: prefDisabledReason,
+              },
+              dataset: { action: 'rename', conversationId: entry.conversationId },
+              text: 'Rename',
+              on: { click: () => callbacks.onStartRename?.(entry.conversationId) },
+            })
+          : null,
+        callbacks.onTogglePin && !entry.archivedAt
+          ? el(doc, 'button', {
+              className: 'rail-action-btn',
+              attrs: {
+                type: 'button',
+                'aria-label': `${entry.pinnedAt ? 'Unpin' : 'Pin'} ${entry.title || 'conversation'}`,
+                disabled: prefDisabledReason ? true : undefined,
+                title: prefDisabledReason,
+              },
+              dataset: { action: 'pin', conversationId: entry.conversationId },
+              text: entry.pinnedAt ? 'Unpin' : 'Pin',
+              on: { click: () => callbacks.onTogglePin?.(conv) },
+            })
+          : null,
+        callbacks.onToggleArchive
+          ? el(doc, 'button', {
+              className: 'rail-action-btn',
+              attrs: {
+                type: 'button',
+                'aria-label': `${entry.archivedAt ? 'Restore' : 'Archive'} ${entry.title || 'conversation'}`,
+                disabled: archiveDisabledReason ? true : undefined,
+                title: archiveDisabledReason,
+              },
+              dataset: { action: 'archive', conversationId: entry.conversationId },
+              text: entry.archivedAt ? 'Restore' : 'Archive',
+              on: { click: () => callbacks.onToggleArchive?.(conv) },
+            })
+          : null,
+      )
+    : null;
+
+  return el(doc, 'li', { className: 'rail-entry' }, button, actionsBar);
 }
 
 /**
- * Renders the collapsible History & Tasks rail with active/paused tasks above recent conversations.
+ * Renders the collapsible History & Tasks rail with search, archive view,
+ * active/paused tasks above pinned and recent conversations, and preference controls.
  */
 export function renderRail(
   doc: Document,
   state: WebAppState,
   callbacks: RailCallbacks,
 ): HTMLElement {
+  const supportsPreferences = state.capabilities.includes('workspace.preferences');
   const activeTasks = collectActiveTasks(state);
   const activeTaskIds = new Set(activeTasks.map((item) => item.conversationId));
-  const recentConversations: RailEntry[] = state.conversations
-    .filter((conv) => !activeTaskIds.has(conv.id))
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+  const queryLower = state.conversationsQuery.trim().toLowerCase();
+
+  const matchesQuery = (conv: ConversationSummary): boolean => {
+    if (!queryLower) return true;
+    return (
+      conv.title.toLowerCase().includes(queryLower) ||
+      (conv.lastMessagePreview?.toLowerCase().includes(queryLower) ?? false)
+    );
+  };
+
+  const remainingConversations: RailEntry[] = state.conversations
+    .filter((conv) => !activeTaskIds.has(conv.id) && matchesQuery(conv))
     .map((conv) => ({
       conversationId: conv.id,
       title: conv.title,
       status: conv.status,
       updatedAt: conv.updatedAt,
+      pinnedAt: conv.pinnedAt,
+      archivedAt: conv.archivedAt,
+      summary: conv,
     }));
 
   const header = el(
@@ -170,8 +329,68 @@ export function renderRail(
     },
   });
 
+  const searchInput = callbacks.onSearchChange
+    ? el(doc, 'input', {
+        className: 'input rail-search',
+        attrs: {
+          type: 'search',
+          placeholder: 'Search chats…',
+          'aria-label': 'Search conversations',
+          'data-field': 'rail-search',
+        },
+      })
+    : null;
+  if (searchInput) {
+    searchInput.value = state.conversationsQuery;
+    searchInput.addEventListener('input', () => {
+      callbacks.onSearchChange?.(searchInput.value);
+    });
+  }
+
+  const filterBar = callbacks.onFilterChange
+    ? el(
+        doc,
+        'div',
+        { className: 'rail-filters', attrs: { role: 'group', 'aria-label': 'Conversation filter' } },
+        el(doc, 'button', {
+          className:
+            state.conversationsFilter !== 'archived'
+              ? 'rail-filter-btn is-active'
+              : 'rail-filter-btn',
+          attrs: {
+            type: 'button',
+            'aria-pressed': state.conversationsFilter !== 'archived' ? 'true' : 'false',
+          },
+          dataset: { filter: 'all' },
+          text: 'All',
+          on: { click: () => callbacks.onFilterChange?.('all') },
+        }),
+        el(doc, 'button', {
+          className:
+            state.conversationsFilter === 'archived'
+              ? 'rail-filter-btn is-active'
+              : 'rail-filter-btn',
+          attrs: {
+            type: 'button',
+            'aria-pressed': state.conversationsFilter === 'archived' ? 'true' : 'false',
+          },
+          dataset: { filter: 'archived' },
+          text: 'Archived',
+          on: { click: () => callbacks.onFilterChange?.('archived') },
+        }),
+      )
+    : null;
+
+  const indexingNotice = state.conversationsIndexing
+    ? el(doc, 'p', {
+        className: 'rail-indexing',
+        attrs: { role: 'status' },
+        text: 'Indexing history… showing available results.',
+      })
+    : null;
+
   const tasksSection =
-    activeTasks.length > 0
+    activeTasks.length > 0 && !queryLower
       ? el(
           doc,
           'section',
@@ -191,11 +410,34 @@ export function renderRail(
                 entry,
                 entry.conversationId === state.activeConversationId,
                 'task',
-                callbacks.onSelectConversation,
+                supportsPreferences,
+                callbacks,
               ),
             ),
           ),
         )
+      : null;
+
+  const listTitle =
+    state.conversationsFilter === 'archived'
+      ? 'Archived conversations'
+      : 'Recent conversations';
+  const emptyText =
+    state.conversationsFilter === 'archived'
+      ? 'No archived conversations.'
+      : queryLower
+        ? 'No matching conversations.'
+        : 'No recent conversations yet.';
+
+  const loadMoreButton =
+    state.conversationsLater && callbacks.onLoadMore
+      ? el(doc, 'button', {
+          className: 'btn btn-secondary rail-load-more',
+          attrs: { type: 'button' },
+          dataset: { action: 'load-more-conversations' },
+          text: 'Load more',
+          on: { click: () => callbacks.onLoadMore?.() },
+        })
       : null;
 
   const recentSection = el(
@@ -204,25 +446,27 @@ export function renderRail(
     {
       className: 'rail-section rail-conversations',
       dataset: { section: 'conversations' },
-      attrs: { 'aria-label': 'Recent conversations' },
+      attrs: { 'aria-label': listTitle },
     },
-    el(doc, 'h3', { className: 'rail-section-title', text: 'Recent conversations' }),
-    recentConversations.length > 0
+    el(doc, 'h3', { className: 'rail-section-title', text: listTitle }),
+    remainingConversations.length > 0
       ? el(
           doc,
           'ul',
           { className: 'rail-list' },
-          ...recentConversations.map((entry) =>
+          ...remainingConversations.map((entry) =>
             renderRailItem(
               doc,
               entry,
               entry.conversationId === state.activeConversationId,
               'conversation',
-              callbacks.onSelectConversation,
+              supportsPreferences,
+              callbacks,
             ),
           ),
         )
-      : el(doc, 'p', { className: 'rail-empty', text: 'No recent conversations yet.' }),
+      : el(doc, 'p', { className: 'rail-empty', text: emptyText }),
+    loadMoreButton,
   );
 
   return el(
@@ -235,6 +479,9 @@ export function renderRail(
     },
     header,
     newButton,
+    searchInput,
+    filterBar,
+    indexingNotice,
     tasksSection,
     recentSection,
   );

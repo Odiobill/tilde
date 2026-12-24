@@ -97,6 +97,7 @@ export class ConversationView extends Container {
   private readonly planViews = new Map<string, PlanCheckView>();
   private readonly streamingMarkdown: Markdown;
   private readonly errorView: StyledNoticeView;
+  private readonly earlierNotice: StyledNoticeView;
   private defaultExpanded = false;
 
   constructor(theme: TuiTheme) {
@@ -106,10 +107,18 @@ export class ConversationView extends Container {
       color: theme.fg.ink,
     });
     this.errorView = new StyledNoticeView('', theme.fg.accent);
+    this.earlierNotice = new StyledNoticeView(
+      '↑ Earlier messages available — type /earlier to load',
+      theme.fg.muted,
+    );
   }
 
   sync(state: ConversationState): void {
     this.children = [];
+
+    if (state.earlierCursor) {
+      this.addChild(this.earlierNotice);
+    }
 
     const activeMessageIds = new Set<string>();
     const activeActivityIds = new Set<string>();

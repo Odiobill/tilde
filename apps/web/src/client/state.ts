@@ -1,6 +1,8 @@
 import type {
   ActivityItem,
+  ContentRef,
   ConversationMessage,
+  ConversationPageFilter,
   ConversationStatus,
   ConversationSummary,
   MachineProfile,
@@ -11,7 +13,10 @@ import type {
   TildeConfig,
   TildeEvent,
 } from '@tilde/protocol';
+import { mergeUniqueMessages } from './pages.js';
 import type { SessionView, TransportStatus } from './transport.js';
+
+export type ClientMessage = ConversationMessage & { contentRef?: ContentRef };
 
 export type ThemePreference = 'system' | 'dark' | 'light';
 
@@ -48,9 +53,17 @@ export interface WebAppState {
   providers: ProviderAuthStatus[];
   memory: string;
   conversations: ConversationSummary[];
+  conversationsFilter: ConversationPageFilter;
+  conversationsQuery: string;
+  conversationsLater?: string;
+  conversationsIndexing: boolean;
+  capabilities: string[];
   tasks: TaskSummary[];
   activeConversationId?: string;
-  messages: ConversationMessage[];
+  messages: ClientMessage[];
+  messagesEarlier?: string;
+  loadingEarlier: boolean;
+  firstVisibleMessageId?: string;
   pendingPlans: PlanCheckPayload[];
   streamingText: string;
   liveActivities: ActivityItem[];
@@ -67,9 +80,35 @@ export type WebAction =
   | {
       type: 'conversation_loaded';
       summary: ConversationSummary;
-      messages: ConversationMessage[];
+      messages: ClientMessage[];
       pendingPlans: PlanCheckPayload[];
+      earlier?: string;
+      anchor?: string;
     }
+  | {
+      type: 'messages_prepended';
+      conversationId: string;
+      messages: ClientMessage[];
+      earlier?: string;
+      anchor?: string;
+    }
+  | {
+      type: 'message_content_expanded';
+      conversationId: string;
+      messageId: string;
+      content: string;
+    }
+  | {
+      type: 'conversations_page_loaded';
+      items: ConversationSummary[];
+      later?: string;
+      append?: boolean;
+      indexing?: boolean;
+      filter: ConversationPageFilter;
+      query: string;
+    }
+  | { type: 'capabilities_set'; capabilities: string[] }
+  | { type: 'loading_earlier_set'; loading: boolean }
   | { type: 'conversation_selected'; conversationId: string | undefined }
   | { type: 'message_appended'; message: ConversationMessage }
   | { type: 'run_error_set'; conversationId?: string; error: string | undefined }
@@ -111,9 +150,17 @@ function createDefaultState(initial?: Partial<WebAppState>): WebAppState {
     providers: initial?.providers ? [...initial.providers] : [],
     memory: initial?.memory ?? '',
     conversations: initial?.conversations ? [...initial.conversations] : [],
+    conversationsFilter: initial?.conversationsFilter ?? 'all',
+    conversationsQuery: initial?.conversationsQuery ?? '',
+    conversationsLater: initial?.conversationsLater,
+    conversationsIndexing: initial?.conversationsIndexing ?? false,
+    capabilities: initial?.capabilities ? [...initial.capabilities] : [],
     tasks: initial?.tasks ? [...initial.tasks] : [],
     activeConversationId: initial?.activeConversationId,
     messages: initial?.messages ? [...initial.messages] : [],
+    messagesEarlier: initial?.messagesEarlier,
+    loadingEarlier: initial?.loadingEarlier ?? false,
+    firstVisibleMessageId: initial?.firstVisibleMessageId,
     pendingPlans: initial?.pendingPlans ? [...initial.pendingPlans] : [],
     streamingText: initial?.streamingText ?? '',
     liveActivities: initial?.liveActivities ? [...initial.liveActivities] : [],
@@ -124,8 +171,25 @@ function createDefaultState(initial?: Partial<WebAppState>): WebAppState {
   };
 }
 
+function conversationBucket(conv: ConversationSummary): number {
+  if (conv.status === 'awaiting_plan' || conv.status === 'awaiting_elevation') return 0;
+  if (conv.status === 'running') return 1;
+  if (conv.pinnedAt) return 2;
+  return 3;
+}
+
 function sortConversations(items: readonly ConversationSummary[]): ConversationSummary[] {
-  return [...items].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  return [...items].sort((a, b) => {
+    const ba = conversationBucket(a);
+    const bb = conversationBucket(b);
+    if (ba !== bb) return ba - bb;
+    if (ba === 2 && a.pinnedAt && b.pinnedAt && a.pinnedAt !== b.pinnedAt) {
+      return b.pinnedAt.localeCompare(a.pinnedAt);
+    }
+    const upd = b.updatedAt.localeCompare(a.updatedAt);
+    if (upd !== 0) return upd;
+    return Number(b.id) - Number(a.id);
+  });
 }
 
 function upsertConversation(
@@ -503,7 +567,13 @@ function reduceEvent(state: WebAppState, event: TildeEvent): WebAppState {
     }
 
     case 'conversation_updated': {
-      const conversations = upsertConversation(state.conversations, event.conversation);
+      const matchesFilter =
+        state.conversationsFilter === 'archived'
+          ? Boolean(event.conversation.archivedAt)
+          : !event.conversation.archivedAt;
+      const conversations = matchesFilter
+        ? upsertConversation(state.conversations, event.conversation)
+        : state.conversations.filter((c) => c.id !== event.conversation.id);
       const tasks = upsertTaskStatus(
         state.tasks,
         conversations,
@@ -607,7 +677,13 @@ export function reduceState(state: WebAppState, action: WebAction): WebAppState 
     case 'conversation_loaded': {
       const keepOverride = state.modelOverride && action.summary.id === state.activeConversationId &&
         (action.summary.providerId !== state.selectedProviderId || action.summary.modelId !== state.selectedModelId);
-      const conversations = upsertConversation(state.conversations, action.summary);
+      const inCurrentFilter =
+        state.conversationsFilter === 'archived'
+          ? Boolean(action.summary.archivedAt)
+          : !action.summary.archivedAt;
+      const conversations = inCurrentFilter
+        ? upsertConversation(state.conversations, action.summary)
+        : state.conversations.filter((c) => c.id !== action.summary.id);
       const tasks = upsertTaskStatus(
         state.tasks,
         conversations,
@@ -625,10 +701,71 @@ export function reduceState(state: WebAppState, action: WebAction): WebAppState 
         selectedModelId: keepOverride ? state.selectedModelId : action.summary.modelId ?? state.config?.defaultModel,
         modelOverride: !!keepOverride,
         messages: [...action.messages],
+        messagesEarlier: action.earlier,
+        loadingEarlier: false,
+        firstVisibleMessageId: action.anchor ?? action.messages[0]?.id,
         pendingPlans: [...action.pendingPlans],
         streamingText: '',
         liveActivities: [],
         runError: undefined,
+      };
+    }
+
+    case 'messages_prepended': {
+      if (action.conversationId !== state.activeConversationId) {
+        return state;
+      }
+      return {
+        ...state,
+        messages: mergeUniqueMessages(action.messages, state.messages),
+        messagesEarlier: action.earlier,
+        loadingEarlier: false,
+        ...(action.anchor !== undefined ? { firstVisibleMessageId: action.anchor } : {}),
+      };
+    }
+
+    case 'message_content_expanded': {
+      if (action.conversationId !== state.activeConversationId) {
+        return state;
+      }
+      return {
+        ...state,
+        messages: state.messages.map((msg) =>
+          msg.id === action.messageId
+            ? { ...msg, content: action.content, contentRef: undefined }
+            : msg,
+        ),
+      };
+    }
+
+    case 'conversations_page_loaded': {
+      const merged = action.append
+        ? mergeUniqueMessages(state.conversations, action.items)
+        : [...action.items];
+      return {
+        ...state,
+        conversations: merged,
+        conversationsFilter: action.filter,
+        conversationsQuery: action.query,
+        conversationsLater: action.later,
+        conversationsIndexing: Boolean(action.indexing),
+      };
+    }
+
+    case 'capabilities_set': {
+      return {
+        ...state,
+        capabilities: [...action.capabilities],
+      };
+    }
+
+    case 'loading_earlier_set': {
+      if (state.loadingEarlier === action.loading) {
+        return state;
+      }
+      return {
+        ...state,
+        loadingEarlier: action.loading,
       };
     }
 
@@ -643,6 +780,9 @@ export function reduceState(state: WebAppState, action: WebAction): WebAppState 
         selectedModelId: undefined,
         modelOverride: false,
         messages: [],
+        messagesEarlier: undefined,
+        loadingEarlier: false,
+        firstVisibleMessageId: undefined,
         pendingPlans: [],
         streamingText: '',
         liveActivities: [],

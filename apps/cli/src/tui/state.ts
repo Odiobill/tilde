@@ -1,10 +1,12 @@
 import type {
   ActivityItem,
+  ContentRef,
   ConversationMessage,
   ConversationSummary,
   PlanCheckPayload,
   TildeEvent,
 } from '@tilde/protocol';
+import { mergeUniqueMessages } from '../pages.js';
 
 export const MAX_ACTIVITY_OUTPUT_CHARS = 65_536;
 
@@ -12,9 +14,13 @@ export interface ActivityState extends ActivityItem {
   liveOutput: string;
 }
 
+export type TuiMessage = ConversationMessage & { contentRef?: ContentRef };
+
 export interface ConversationState {
   summary: ConversationSummary;
-  messages: ConversationMessage[];
+  messages: TuiMessage[];
+  earlierCursor?: string;
+  firstVisibleMessageId?: string;
   streamingText: string;
   activities: Map<string, ActivityState>;
   plans: Map<string, PlanCheckPayload>;
@@ -30,16 +36,36 @@ function clampTail(output: string): string {
 
 export function initConversationState(snapshot: {
   summary: ConversationSummary;
-  messages: ConversationMessage[];
+  messages: TuiMessage[];
   pendingPlans: PlanCheckPayload[];
+  earlierCursor?: string;
+  firstVisibleMessageId?: string;
 }): ConversationState {
   return {
     summary: snapshot.summary,
     messages: [...snapshot.messages],
+    ...(snapshot.earlierCursor !== undefined ? { earlierCursor: snapshot.earlierCursor } : {}),
+    ...(snapshot.firstVisibleMessageId !== undefined
+      ? { firstVisibleMessageId: snapshot.firstVisibleMessageId }
+      : snapshot.messages[0]
+        ? { firstVisibleMessageId: snapshot.messages[0].id }
+        : {}),
     streamingText: '',
     activities: new Map(),
     plans: new Map(snapshot.pendingPlans.map((plan) => [plan.planId, plan])),
     running: snapshot.summary.status === 'running',
+  };
+}
+
+export function prependConversationMessages(
+  state: ConversationState,
+  earlierMessages: readonly TuiMessage[],
+  earlierCursor?: string,
+): ConversationState {
+  return {
+    ...state,
+    messages: mergeUniqueMessages(earlierMessages, state.messages),
+    earlierCursor,
   };
 }
 

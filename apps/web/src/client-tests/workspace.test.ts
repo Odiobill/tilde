@@ -806,3 +806,174 @@ it('sends a preserved draft to the explicitly selected local model after wake', 
   root.querySelector('.composer')!.dispatchEvent(new FakeEvent('submit', { cancelable: true }));
   assert.deepEqual(sent, [{ conversationId: 'chat', content: 'private draft', providerId: 'local', modelId: 'private' }]);
 });
+
+it('switch during wake discards stale response and preserves anchor', async t => {
+  const { mountTildeWebApp } = await import('../client/main.js');
+  const { createPagedThreadController } = await import('../client/pages.js');
+  const doc = createFakeDocument();
+  const root = doc.createElement('div');
+  root.id = 'app';
+  doc.body.appendChild(root);
+
+  const firstId = '10';
+  const secondId = '20';
+  const anchor = 'm20-3';
+  const listeners: Array<(event: unknown) => void> = [];
+  const pendingFirstPages: Array<(val: unknown) => void> = [];
+  let staleCursorOnce = true;
+
+  const transport = {
+    async session() {
+      return { mode: 'local' as const, phase: 'local' as const, stableUrl: false };
+    },
+    async sessionAction() {},
+    async devices() {
+      return { currentId: 'd1', devices: [] };
+    },
+    onEvent(listener: (event: unknown) => void) {
+      listeners.push(listener);
+      return () => {};
+    },
+    onStatus(listener: (status: string) => void) {
+      this.connect = async () => listener('connected');
+      return () => {};
+    },
+    async connect() {},
+    close() {},
+    setVisible() {},
+    async call(method: string, params?: Record<string, unknown>) {
+      if (method === 'health') {
+        return {
+          ok: true,
+          pid: 1,
+          version: '0.3.0',
+          epoch: 'ep-1',
+          capabilities: ['history.pages', 'workspace.pages', 'workspace.preferences'],
+        };
+      }
+      if (method === 'config.get') return { defaultProvider: 'p1', defaultModel: 'm1' };
+      if (method === 'auth.listProviders') {
+        return [{ providerId: 'p1', name: 'P1', kind: 'builtin', configured: true, models: ['m1'] }];
+      }
+      if (method === 'memory.get') return { content: '' };
+      if (method === 'events.subscribe') {
+        return { ok: true, subscribed: true, stamp: { epoch: 'ep-1', sequence: 1 } };
+      }
+      if (method === 'conversations.page') {
+        return {
+          items: [
+            { id: firstId, title: 'First chat', status: 'idle', revision: 'pref:10:0', createdAt: '2026-12-20T01:00:00Z', updatedAt: '2026-12-20T02:00:00Z' },
+            { id: secondId, title: 'Second chat', status: 'idle', revision: 'pref:20:0', createdAt: '2026-12-20T01:00:00Z', updatedAt: '2026-12-20T01:30:00Z' },
+          ],
+          revision: 'gen:1',
+          stamp: { epoch: 'ep-1', sequence: 1 },
+        };
+      }
+      if (method === 'tasks.page') {
+        return { items: [], revision: 'gen:1', stamp: { epoch: 'ep-1', sequence: 1 } };
+      }
+      if (method === 'plans.page') {
+        return { items: [], revision: 'p:0', stamp: { epoch: 'ep-1', sequence: 1 } };
+      }
+      if (method === 'messages.page') {
+        const cid = params?.conversationId;
+        if (cid === firstId) {
+          return await new Promise((resolve) => pendingFirstPages.push(resolve));
+        }
+        if (cid === secondId && params?.cursor === 'cur-earlier') {
+          if (staleCursorOnce) {
+            staleCursorOnce = false;
+            const err = Object.assign(new Error('STALE_CURSOR'), { code: 'STALE_CURSOR' });
+            throw err;
+          }
+          return {
+            items: [
+              { id: 'm20-1', conversationId: secondId, role: 'user', content: 'older 1', createdAt: '2026-12-20T01:01:00Z', revision: 'e1' },
+              { id: 'm20-2', conversationId: secondId, role: 'assistant', content: 'older 2', createdAt: '2026-12-20T01:02:00Z', revision: 'e2' },
+              { id: anchor, conversationId: secondId, role: 'user', content: 'anchor msg', createdAt: '2026-12-20T01:03:00Z', revision: 'e3' },
+            ],
+            revision: 'e3',
+            stamp: { epoch: 'ep-1', sequence: 2 },
+          };
+        }
+        if (cid === secondId && params?.anchor === anchor) {
+          return {
+            items: [
+              { id: 'm20-1', conversationId: secondId, role: 'user', content: 'older 1', createdAt: '2026-12-20T01:01:00Z', revision: 'e1' },
+              { id: 'm20-2', conversationId: secondId, role: 'assistant', content: 'older 2', createdAt: '2026-12-20T01:02:00Z', revision: 'e2' },
+              { id: anchor, conversationId: secondId, role: 'user', content: 'anchor msg', createdAt: '2026-12-20T01:03:00Z', revision: 'e3' },
+              { id: 'm20-4', conversationId: secondId, role: 'assistant', content: 'latest reply', createdAt: '2026-12-20T01:04:00Z', revision: 'e4' },
+            ],
+            revision: 'e4',
+            stamp: { epoch: 'ep-1', sequence: 2 },
+          };
+        }
+        return {
+          items: [
+            { id: anchor, conversationId: secondId, role: 'user', content: 'anchor msg', createdAt: '2026-12-20T01:03:00Z', revision: 'e3' },
+            { id: 'm20-4', conversationId: secondId, role: 'assistant', content: 'latest reply', createdAt: '2026-12-20T01:04:00Z', revision: 'e4' },
+          ],
+          earlier: 'cur-earlier',
+          revision: 'e4',
+          stamp: { epoch: 'ep-1', sequence: 1 },
+        };
+      }
+      return [];
+    },
+  };
+
+  assert.equal(typeof createPagedThreadController, 'function');
+  const app = mountTildeWebApp({
+    doc: doc.asDocument(),
+    transport: transport as unknown as import('../client/transport.js').TildeTransport,
+  });
+  t.after(() => app.destroy());
+  await new Promise((r) => setImmediate(r));
+
+  const composerBefore = root.querySelector('.composer-input');
+  assert.ok(composerBefore, 'Expected composer to be mounted');
+
+  // Switch to secondId while firstId's initial wake response is still pending.
+  await app.openThread(secondId, anchor);
+
+  // Now resolve the stale firstId wake response — it MUST be discarded.
+  for (const resolve of pendingFirstPages) {
+    resolve({
+      items: [
+        { id: 'm10-stale', conversationId: firstId, role: 'assistant', content: 'STALE', createdAt: '2026-12-20T01:00:00Z', revision: 'e1' },
+      ],
+      revision: 'e1',
+      stamp: { epoch: 'ep-1', sequence: 1 },
+    });
+  }
+  await new Promise((r) => setImmediate(r));
+
+  // Trigger loadEarlier (hits STALE_CURSOR once and recovers via anchor).
+  await app.loadEarlier();
+
+  // Emit streaming delta — composer DOM node must stay mounted identically.
+  for (const l of listeners) {
+    l({
+      type: 'text_delta',
+      conversationId: secondId,
+      delta: 'streaming chunk',
+      timestamp: '2026-12-20T01:05:00Z',
+      stamp: { epoch: 'ep-1', sequence: 3 },
+    });
+  }
+  await new Promise((r) => setImmediate(r));
+
+  const composerAfter = root.querySelector('.composer-input');
+  const activeId = app.getActiveConversationId();
+  const firstVisibleId = app.getFirstVisibleMessageId();
+  const ids = root
+    .querySelectorAll('[data-message-id]')
+    .map((node) => node.getAttribute('data-message-id'));
+
+  assert.equal(activeId, secondId);
+  assert.equal(firstVisibleId, anchor);
+  assert.equal(new Set(ids).size, ids.length);
+  assert.ok(ids.includes(anchor));
+  assert.ok(!ids.includes('m10-stale'));
+  assert.equal(composerAfter, composerBefore);
+});

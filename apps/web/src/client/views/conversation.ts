@@ -1,8 +1,8 @@
 import { collectModelOptions, decodeModelValue, encodeModelValue } from './model-options.js';
-import type { ActivityItem, ConversationMessage, PlanCheckPayload } from '@tilde/protocol';
+import type { ActivityItem, ContentRef, PlanCheckPayload } from '@tilde/protocol';
 import { el } from '../dom.js';
 import { renderMarkdown } from '../markdown.js';
-import type { WebAppState } from '../state.js';
+import type { ClientMessage, WebAppState } from '../state.js';
 import { renderPlanCard } from './plan-card.js';
 
 export interface ConversationCallbacks {
@@ -13,6 +13,8 @@ export interface ConversationCallbacks {
   onPlanProceed(planId: string): void;
   onPlanSkip(planId: string): void;
   onCopyAttach(cmd: string): void;
+  onLoadEarlier?(): void;
+  onExpandContent?(messageId: string, ref: ContentRef): void;
   serverHost?: string;
   expandedPlanIds?: ReadonlySet<string>;
   expandedActivityIds?: ReadonlySet<string>;
@@ -127,9 +129,20 @@ function renderActivityList(
 
 function renderMessage(
   doc: Document,
-  message: ConversationMessage,
+  message: ClientMessage,
   callbacks: ConversationCallbacks,
 ): HTMLElement {
+  const expandRefButton =
+    message.contentRef && callbacks.onExpandContent
+      ? el(doc, 'button', {
+          className: 'btn btn-secondary message-expand-btn',
+          attrs: { type: 'button' },
+          dataset: { action: 'expand-content', messageId: message.id },
+          text: `Show full content (${Math.ceil(message.contentRef.totalBytes / 1024)} KiB)`,
+          on: { click: () => callbacks.onExpandContent?.(message.id, message.contentRef!) },
+        })
+      : null;
+
   if (message.role === 'user') {
     return el(
       doc,
@@ -139,6 +152,7 @@ function renderMessage(
         dataset: { messageId: message.id, role: 'user' },
       },
       el(doc, 'p', { className: 'message-text', text: message.content }),
+      expandRefButton,
     );
   }
 
@@ -176,6 +190,7 @@ function renderMessage(
         )
       : null,
     message.content.length > 0 ? prose : null,
+    expandRefButton,
   );
 }
 
@@ -244,11 +259,15 @@ export function renderLiveResponse(
   );
 }
 
-/**
- * Renders the single-column conversation stream, quiet activity disclosures,
- * inline Plan Check cards, streaming assistant response, and bottom composer.
- */
-export function renderConversationView(
+function isActiveConversationArchived(state: WebAppState): boolean {
+  if (!state.activeConversationId) {
+    return false;
+  }
+  const active = state.conversations.find((c) => c.id === state.activeConversationId);
+  return Boolean(active?.archivedAt);
+}
+
+export function renderConversationStream(
   doc: Document,
   state: WebAppState,
   callbacks: ConversationCallbacks,
@@ -273,6 +292,21 @@ export function renderConversationView(
     });
 
   const streamChildren: Array<Node | null> = [];
+
+  if (state.messagesEarlier && callbacks.onLoadEarlier) {
+    streamChildren.push(
+      el(doc, 'button', {
+        className: 'btn btn-secondary load-earlier-btn',
+        attrs: {
+          type: 'button',
+          disabled: state.loadingEarlier ? true : undefined,
+        },
+        dataset: { action: 'load-earlier' },
+        text: state.loadingEarlier ? 'Loading earlier…' : 'Load earlier messages',
+        on: { click: () => callbacks.onLoadEarlier?.() },
+      }),
+    );
+  }
 
   for (const message of state.messages) {
     streamChildren.push(renderMessage(doc, message, callbacks));
@@ -312,7 +346,7 @@ export function renderConversationView(
   }
 
   const hasContent = streamChildren.some((node) => node !== null);
-  const stream = hasContent
+  return hasContent
     ? el(doc, 'div', { className: 'conversation-stream' }, ...streamChildren)
     : el(
         doc,
@@ -328,8 +362,29 @@ export function renderConversationView(
           text: 'Ask to inspect services, diagnose errors, edit configs, or install packages. Sensitive changes stop for a Plan Check first.',
         }),
       );
+}
 
-  const scrollRegion = el(doc, 'div', { className: 'conversation-scroll' }, stream);
+export interface PersistentComposerHandle {
+  readonly element: HTMLElement;
+  readonly textarea: HTMLTextAreaElement;
+  sync(state: WebAppState): void;
+  setDraft(value: string): void;
+}
+
+/**
+ * Creates a persistently mounted composer region so streaming and history prepends
+ * never remount the textarea or lose keyboard focus / selection.
+ */
+export function createPersistentComposer(
+  doc: Document,
+  initialState: WebAppState,
+  callbacks: Pick<
+    ConversationCallbacks,
+    'onSendMessage' | 'onCancelRun' | 'onSelectModel' | 'composerDraft' | 'onComposerDraftChange'
+  >,
+): PersistentComposerHandle {
+  let latestState = initialState;
+  let lastOptionsKey = '';
 
   const textarea = el(doc, 'textarea', {
     className: 'composer-input',
@@ -342,7 +397,7 @@ export function renderConversationView(
   textarea.value = callbacks.composerDraft ?? '';
 
   const submitMessage = (): void => {
-    if (running) {
+    if (isConversationRunning(latestState) || isActiveConversationArchived(latestState)) {
       return;
     }
     const trimmed = textarea.value.trim();
@@ -368,44 +423,10 @@ export function renderConversationView(
     }
   });
 
-  const modelOptions = collectModelOptions(state.providers, state.selectedProviderId, state.selectedModelId);
-  const selectedValue =
-    state.selectedProviderId && state.selectedModelId
-      ? encodeModelValue(state.selectedProviderId, state.selectedModelId)
-      : modelOptions[0]?.value;
-
-  const modelSelect = el(
-    doc,
-    'select',
-    {
-      className: 'composer-model-select',
-      attrs: {
-        'aria-label': 'Model',
-        disabled: modelOptions.length === 0 ? true : undefined,
-      },
-    },
-    ...(modelOptions.length > 0
-      ? modelOptions.map((opt) =>
-          el(doc, 'option', {
-            attrs: {
-              value: opt.value,
-              disabled: opt.unavailable || undefined,
-              selected: opt.value === selectedValue ? true : undefined,
-            },
-            text: opt.label,
-          }),
-        )
-      : [el(doc, 'option', { attrs: { value: '' }, text: 'No models configured' })]),
-  );
-
-  // Set value explicitly for environments (including fake DOM) that rely on select.value
-  for (const child of modelSelect.children) {
-    const opt = child as HTMLOptionElement;
-    if (opt.value === '') {
-      opt.value = opt.getAttribute('value') ?? '';
-    }
-  }
-  modelSelect.value = selectedValue ?? '';
+  const modelSelect = el(doc, 'select', {
+    className: 'composer-model-select',
+    attrs: { 'aria-label': 'Model' },
+  });
 
   modelSelect.addEventListener('change', () => {
     const decoded = decodeModelValue(modelSelect.value);
@@ -414,24 +435,26 @@ export function renderConversationView(
     }
   });
 
-  const cancelButton = running
-    ? el(doc, 'button', {
-        className: 'btn btn-secondary composer-cancel-btn',
-        attrs: { type: 'button' },
-        dataset: { action: 'cancel' },
-        text: 'Cancel',
-        on: { click: () => callbacks.onCancelRun() },
-      })
-    : null;
+  const cancelButton = el(doc, 'button', {
+    className: 'btn btn-secondary composer-cancel-btn',
+    attrs: { type: 'button' },
+    dataset: { action: 'cancel' },
+    text: 'Cancel',
+    on: { click: () => callbacks.onCancelRun() },
+  });
 
   const sendButton = el(doc, 'button', {
     className: 'btn btn-accent composer-send-btn',
-    attrs: {
-      type: 'submit',
-      disabled: running ? true : undefined,
-    },
+    attrs: { type: 'submit' },
     dataset: { action: 'send' },
     text: 'Send',
+  });
+
+  const actionsContainer = el(doc, 'div', { className: 'composer-actions' }, sendButton);
+  const archivedNotice = el(doc, 'p', {
+    className: 'composer-archived-notice',
+    attrs: { role: 'status', hidden: true },
+    text: 'Conversation is archived — restore it from the rail before sending.',
   });
 
   const form = el(
@@ -446,23 +469,123 @@ export function renderConversationView(
         },
       },
     },
+    archivedNotice,
     textarea,
-    el(
-      doc,
-      'div',
-      { className: 'composer-toolbar' },
-      modelSelect,
-      el(doc, 'div', { className: 'composer-actions' }, cancelButton, sendButton),
-    ),
+    el(doc, 'div', { className: 'composer-toolbar' }, modelSelect, actionsContainer),
   );
 
-  const composerRegion = el(doc, 'div', { className: 'composer-region' }, form);
+  const element = el(doc, 'div', { className: 'composer-region' }, form);
+
+  const sync = (state: WebAppState): void => {
+    latestState = state;
+    const running = isConversationRunning(state);
+    const archived = isActiveConversationArchived(state);
+
+    if (archived) {
+      archivedNotice.removeAttribute('hidden');
+    } else {
+      archivedNotice.setAttribute('hidden', '');
+    }
+
+    if (running || archived) {
+      sendButton.setAttribute('disabled', '');
+    } else {
+      sendButton.removeAttribute('disabled');
+    }
+    if (archived) {
+      sendButton.setAttribute('title', 'Unarchive conversation before sending');
+    } else {
+      sendButton.removeAttribute('title');
+    }
+
+    if (running && cancelButton.parentNode !== actionsContainer) {
+      actionsContainer.insertBefore(cancelButton, sendButton);
+    } else if (!running && cancelButton.parentNode === actionsContainer) {
+      actionsContainer.removeChild(cancelButton);
+    }
+
+    const modelOptions = collectModelOptions(
+      state.providers,
+      state.selectedProviderId,
+      state.selectedModelId,
+    );
+    const selectedValue =
+      state.selectedProviderId && state.selectedModelId
+        ? encodeModelValue(state.selectedProviderId, state.selectedModelId)
+        : modelOptions[0]?.value ?? '';
+    const optionsKey = JSON.stringify({
+      selectedValue,
+      options: modelOptions.map((o) => [o.value, o.label, Boolean(o.unavailable)]),
+    });
+    if (optionsKey !== lastOptionsKey) {
+      lastOptionsKey = optionsKey;
+      while (modelSelect.firstChild) {
+        modelSelect.removeChild(modelSelect.firstChild);
+      }
+      if (modelOptions.length === 0) {
+        modelSelect.setAttribute('disabled', '');
+        const emptyOpt = el(doc, 'option', {
+          attrs: { value: '' },
+          text: 'No models configured',
+        });
+        emptyOpt.value = '';
+        modelSelect.appendChild(emptyOpt);
+      } else {
+        modelSelect.removeAttribute('disabled');
+        for (const opt of modelOptions) {
+          const optEl = el(doc, 'option', {
+            attrs: {
+              value: opt.value,
+              disabled: opt.unavailable || undefined,
+              selected: opt.value === selectedValue ? true : undefined,
+            },
+            text: opt.label,
+          });
+          optEl.value = opt.value;
+          modelSelect.appendChild(optEl);
+        }
+      }
+      modelSelect.value = selectedValue;
+    }
+  };
+
+  sync(initialState);
+
+  return {
+    element,
+    textarea,
+    sync,
+    setDraft(value: string): void {
+      if (textarea.value !== value) {
+        textarea.value = value;
+        resizeTextarea(textarea);
+      }
+    },
+  };
+}
+
+/**
+ * Renders the single-column conversation stream, quiet activity disclosures,
+ * inline Plan Check cards, streaming assistant response, and bottom composer.
+ */
+export function renderConversationView(
+  doc: Document,
+  state: WebAppState,
+  callbacks: ConversationCallbacks,
+): HTMLElement {
+  const scrollRegion = el(
+    doc,
+    'div',
+    { className: 'conversation-scroll' },
+    renderConversationStream(doc, state, callbacks),
+  );
+  const composer = createPersistentComposer(doc, state, callbacks);
 
   return el(
     doc,
     'main',
     { className: 'conversation-view workspace-main' },
     scrollRegion,
-    composerRegion,
+    composer.element,
   );
 }

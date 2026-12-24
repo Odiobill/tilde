@@ -2,25 +2,27 @@ import type {
   ConversationMessage,
   ConversationSummary,
   DaemonEvent,
+  MessageRow,
   PlanCheckPayload,
+  Stamp,
   TildeEvent,
 } from '@tilde/protocol';
 import type { CliCommand } from '../args.js';
-import { DaemonRpcError } from '../client.js';
+import { DaemonRpcError, type DaemonClient } from '../client.js';
 import { ExitCode, type CliContext } from '../context.js';
 import { formatActivityLine, formatPlanText, type Style } from '../format.js';
+import {
+  detectCliCapabilities,
+  fetchConversationPlansPaged,
+  isMethodNotFoundError,
+  streamContentRef,
+  streamConversationPages,
+} from '../pages.js';
 
 interface ConversationHistory {
   summary: ConversationSummary;
   messages: ConversationMessage[];
   pendingPlans: PlanCheckPayload[];
-}
-
-function isMethodNotFoundError(err: unknown): boolean {
-  return (
-    err instanceof DaemonRpcError &&
-    (err.rpcCode === -32601 || err.code === 'METHOD_NOT_FOUND')
-  );
 }
 
 function isDaemonEventForConversation(
@@ -130,6 +132,109 @@ function renderHistory(
   }
 }
 
+async function renderStreamedMessage(
+  ctx: CliContext,
+  client: DaemonClient,
+  msg: MessageRow,
+  planMap: Map<string, PlanCheckPayload>,
+  renderedPlanIds: Set<string>,
+  shouldStop: () => boolean,
+): Promise<void> {
+  if (msg.role === 'user') {
+    if (msg.contentRef) {
+      let firstChunk = true;
+      await streamContentRef(
+        client,
+        msg.conversationId,
+        msg.contentRef.ref,
+        (chunk) => {
+          if (firstChunk) {
+            firstChunk = false;
+            ctx.stdout.write(`${ctx.style.bold('›')} ${ctx.style.ink(chunk)}`);
+          } else {
+            ctx.stdout.write(ctx.style.ink(chunk));
+          }
+        },
+        shouldStop,
+      );
+      ctx.stdout.write('\n');
+    } else {
+      const lines = msg.content.split('\n');
+      ctx.stdout.write(`${ctx.style.bold('›')} ${ctx.style.ink(lines[0] ?? '')}\n`);
+      for (let i = 1; i < lines.length; i++) {
+        ctx.stdout.write(`  ${ctx.style.ink(lines[i]!)}\n`);
+      }
+    }
+  } else if (msg.role === 'assistant') {
+    if (msg.contentRef) {
+      let endsWithNl = false;
+      await streamContentRef(
+        client,
+        msg.conversationId,
+        msg.contentRef.ref,
+        (chunk) => {
+          endsWithNl = chunk.endsWith('\n');
+          ctx.stdout.write(ctx.style.ink(chunk));
+        },
+        shouldStop,
+      );
+      if (!endsWithNl) {
+        ctx.stdout.write('\n');
+      }
+    } else if (msg.content.length > 0) {
+      const suffix = msg.content.endsWith('\n') ? '' : '\n';
+      ctx.stdout.write(`${ctx.style.ink(msg.content)}${suffix}`);
+    }
+  } else if (msg.role === 'system') {
+    if (msg.content.length > 0) {
+      const suffix = msg.content.endsWith('\n') ? '' : '\n';
+      ctx.stdout.write(`${ctx.style.muted(msg.content)}${suffix}`);
+    }
+  } else if (msg.role === 'tool') {
+    if (msg.contentRef) {
+      await streamContentRef(
+        client,
+        msg.conversationId,
+        msg.contentRef.ref,
+        (chunk) => {
+          ctx.stdout.write(formatIndentedOutput(chunk, ctx.style));
+        },
+        shouldStop,
+      );
+      ctx.stdout.write('\n');
+    } else if (msg.content.length > 0) {
+      ctx.stdout.write(`${formatIndentedOutput(msg.content, ctx.style)}\n`);
+    }
+  }
+
+  if (msg.activities) {
+    for (const activity of msg.activities) {
+      ctx.stdout.write(`${formatActivityLine(activity, ctx.style)}\n`);
+      if (activity.outputRef) {
+        await streamContentRef(
+          client,
+          msg.conversationId,
+          activity.outputRef.ref,
+          (chunk) => {
+            ctx.stdout.write(`${formatIndentedOutput(chunk, ctx.style)}\n`);
+          },
+          shouldStop,
+        );
+      } else if (activity.output && activity.output.length > 0) {
+        ctx.stdout.write(`${formatIndentedOutput(activity.output, ctx.style)}\n`);
+      }
+    }
+  }
+
+  if (msg.planId) {
+    const plan = planMap.get(msg.planId);
+    if (plan && !renderedPlanIds.has(plan.planId)) {
+      ctx.stdout.write(`${formatPlanWithTail(plan, ctx.style)}\n`);
+      renderedPlanIds.add(plan.planId);
+    }
+  }
+}
+
 /**
  * Runs `tilde logs [--follow] [--json] <conversation-id>`.
  */
@@ -225,6 +330,7 @@ export async function runLogs(
       }
     };
 
+    let subscribedStamp: Stamp | undefined;
     if (cmd.follow) {
       onSigInt = (): void => {
         interrupted = true;
@@ -252,33 +358,91 @@ export async function runLogs(
       });
 
       // Subscribe before reading history so no live event is lost between snapshot and stream.
-      await client.call('events.subscribe', { conversationId: cmd.conversationId });
+      const subRes = await client.call('events.subscribe', { conversationId: cmd.conversationId });
+      subscribedStamp = subRes?.stamp;
       if (interrupted) {
         return ExitCode.Interrupted;
       }
     }
 
-    const history = await client.call('conversations.get', { conversationId: cmd.conversationId });
-    if (interrupted) {
-      return ExitCode.Interrupted;
-    }
+    const capabilities =
+      cmd.follow && !subscribedStamp
+        ? { historyPages: false, workspacePages: false, preferences: false, raw: [] }
+        : await detectCliCapabilities(client);
+    let watermark: Stamp | undefined = subscribedStamp;
 
-    if (cmd.json) {
-      const serialized = cmd.follow ? JSON.stringify(history) : JSON.stringify(history, null, 2);
-      ctx.stdout.write(`${serialized}\n`);
-    } else {
-      let allPlans: PlanCheckPayload[] = [];
-      try {
-        allPlans = await client.call('plans.list', { conversationId: cmd.conversationId });
-      } catch (err) {
-        if (!isMethodNotFoundError(err)) {
-          throw err;
+    if (capabilities.historyPages) {
+      const plans = await fetchConversationPlansPaged(client, cmd.conversationId).catch((err) => {
+        if (isMethodNotFoundError(err)) return [] as PlanCheckPayload[];
+        throw err;
+      });
+      if (interrupted) {
+        return ExitCode.Interrupted;
+      }
+
+      const planMap = new Map<string, PlanCheckPayload>(plans.map((p) => [p.planId, p]));
+      const renderedPlanIds = new Set<string>();
+      const seenMessageIds = new Set<string>();
+
+      const { stamp } = await streamConversationPages(
+        client,
+        cmd.conversationId,
+        async (page) => {
+          for (const msg of page.items) {
+            if (seenMessageIds.has(msg.id)) continue;
+            seenMessageIds.add(msg.id);
+            if (cmd.json) {
+              ctx.stdout.write(`${JSON.stringify(msg)}\n`);
+            } else {
+              await renderStreamedMessage(
+                ctx,
+                client,
+                msg,
+                planMap,
+                renderedPlanIds,
+                () => interrupted,
+              );
+            }
+          }
+        },
+        () => interrupted,
+      );
+      watermark = stamp;
+      if (interrupted) {
+        return ExitCode.Interrupted;
+      }
+
+      if (!cmd.json) {
+        const remainingPlans = [...planMap.values()]
+          .filter((plan) => !renderedPlanIds.has(plan.planId))
+          .sort(compareCreatedAtAsc);
+        for (const plan of remainingPlans) {
+          ctx.stdout.write(`${formatPlanWithTail(plan, ctx.style)}\n`);
         }
       }
+    } else {
+      const history = await client.call('conversations.get', { conversationId: cmd.conversationId });
       if (interrupted) {
         return ExitCode.Interrupted;
       }
-      renderHistory(ctx, history, allPlans);
+
+      if (cmd.json) {
+        const serialized = cmd.follow ? JSON.stringify(history) : JSON.stringify(history, null, 2);
+        ctx.stdout.write(`${serialized}\n`);
+      } else {
+        let allPlans: PlanCheckPayload[] = [];
+        try {
+          allPlans = await client.call('plans.list', { conversationId: cmd.conversationId });
+        } catch (err) {
+          if (!isMethodNotFoundError(err)) {
+            throw err;
+          }
+        }
+        if (interrupted) {
+          return ExitCode.Interrupted;
+        }
+        renderHistory(ctx, history, allPlans);
+      }
     }
 
     if (!cmd.follow || !followDone) {
@@ -287,6 +451,14 @@ export async function runLogs(
 
     streaming = true;
     for (const event of bufferedEvents.splice(0)) {
+      if (
+        watermark &&
+        event.stamp &&
+        event.stamp.epoch === watermark.epoch &&
+        event.stamp.sequence <= watermark.sequence
+      ) {
+        continue;
+      }
       writeLiveEvent(event);
     }
 

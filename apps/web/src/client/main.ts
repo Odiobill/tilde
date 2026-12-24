@@ -1,15 +1,29 @@
 import type {
+  ContentRef,
+  ConversationPageFilter,
+  ConversationSummary,
   CustomProviderConfig,
   LocalModelCandidate,
   PiAuthStatus,
+  TaskSummary,
   TildeEvent,
 } from '@tilde/protocol';
 import { clearElement, el } from './dom.js';
+import {
+  createPagedThreadController,
+  detectCapabilities,
+  isErrorCode,
+  type DaemonCapabilities,
+} from './pages.js';
 import { createAppStore, type ThemePreference, type WebAction, type WebAppState } from './state.js';
 import { renderDevices } from './views/devices.js';
 import { renderLogin, warning } from './views/login.js';
 import { createWebSocketTransport, SessionError, type SessionView, type TildeTransport } from './transport.js';
-import { renderConversationView, renderLiveResponse } from './views/conversation.js';
+import {
+  createPersistentComposer,
+  renderConversationStream,
+  renderLiveResponse,
+} from './views/conversation.js';
 import {
   renderOnboarding,
   type OnboardingAuthMode,
@@ -282,18 +296,38 @@ function shouldNotifyEvent(event: TildeEvent): { title: string; body: string } |
   }
 }
 
+export interface TildeWebAppHandle {
+  destroy(): void;
+  openThread(id: string, anchor?: string): Promise<void>;
+  loadEarlier(): Promise<void>;
+  getActiveConversationId(): string | undefined;
+  getFirstVisibleMessageId(): string | undefined;
+}
+
 /**
  * Mounts the Tilde local web UI shell into `#app` and connects it to the bridge transport.
  */
-export function mountTildeWebApp(deps?: MountTildeWebAppDeps): { destroy(): void } {
+export function mountTildeWebApp(deps?: MountTildeWebAppDeps): TildeWebAppHandle {
   const doc = deps?.doc ?? (typeof document !== 'undefined' ? document : undefined);
   const win = deps?.win ?? (typeof window !== 'undefined' ? window : undefined);
   if (!doc) {
-    return { destroy: () => undefined };
+    return {
+      destroy: () => undefined,
+      openThread: async () => undefined,
+      loadEarlier: async () => undefined,
+      getActiveConversationId: () => undefined,
+      getFirstVisibleMessageId: () => undefined,
+    };
   }
   const mountRoot = doc.getElementById('app');
   if (!mountRoot) {
-    return { destroy: () => undefined };
+    return {
+      destroy: () => undefined,
+      openThread: async () => undefined,
+      loadEarlier: async () => undefined,
+      getActiveConversationId: () => undefined,
+      getFirstVisibleMessageId: () => undefined,
+    };
   }
 
   const transport = deps?.transport ?? createWebSocketTransport(win ? { location: win.location } : undefined);
@@ -467,20 +501,34 @@ function mountSession(doc: Document, win: Window | undefined, root: HTMLElement,
   win?.addEventListener?.('pagehide', clear);
   win?.addEventListener?.('pageshow', pageShow);
   restart();
-  return { destroy() {
-    disposed = true;
-    manifest.parentNode?.removeChild(manifest);
-    viewport?.removeEventListener('resize', fitViewport);
-    if (viewport) root.style.removeProperty('--visible-height');
-    network?.removeEventListener('change', wake);
-    doc.removeEventListener('visibilitychange', wake);
-    win?.removeEventListener?.('online', wake);
-    win?.removeEventListener?.('offline', offline);
-    win?.removeEventListener?.('pagehide', clear);
-    win?.removeEventListener?.('pageshow', pageShow);
-    clear();
-    clearElement(root);
-  } };
+  return {
+    openThread: async (id: string, anchor?: string) => {
+      if (workspace) {
+        await workspace.openThread(id, anchor);
+      }
+    },
+    loadEarlier: async () => {
+      if (workspace) {
+        await workspace.loadEarlier();
+      }
+    },
+    getActiveConversationId: () => workspace?.getActiveConversationId(),
+    getFirstVisibleMessageId: () => workspace?.getFirstVisibleMessageId(),
+    destroy() {
+      disposed = true;
+      manifest.parentNode?.removeChild(manifest);
+      viewport?.removeEventListener('resize', fitViewport);
+      if (viewport) root.style.removeProperty('--visible-height');
+      network?.removeEventListener('change', wake);
+      doc.removeEventListener('visibilitychange', wake);
+      win?.removeEventListener?.('online', wake);
+      win?.removeEventListener?.('offline', offline);
+      win?.removeEventListener?.('pagehide', clear);
+      win?.removeEventListener?.('pageshow', pageShow);
+      clear();
+      clearElement(root);
+    },
+  };
 }
 
 function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLElement,
@@ -501,6 +549,14 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
 
   let destroyed = false;
   let refreshRevision = 0;
+  let capabilities: DaemonCapabilities = {
+    historyPages: false,
+    workspacePages: false,
+    preferences: false,
+    raw: [],
+  };
+  let renamingConversationId: string | undefined;
+  let searchSeq = 0;
 
   // Local UI state (never stores API keys or session tokens)
   let composerDraft = '';
@@ -606,29 +662,180 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
     }
   };
 
-  const loadConversation = async (conversationId: string): Promise<void> => {
-    const revision = refreshRevision;
-    store.dispatch({ type: 'conversation_selected', conversationId });
+  const threadController = createPagedThreadController({
+    transport,
+    getCapabilities: () => capabilities,
+    getConversationSummary: (id) => store.getState().conversations.find((c) => c.id === id),
+    onSelectPending: (id) => {
+      store.dispatch({ type: 'conversation_selected', conversationId: id });
+    },
+    onThreadLoaded: (snapshot) => {
+      if (destroyed) return;
+      store.dispatch({
+        type: 'conversation_loaded',
+        summary: snapshot.summary,
+        messages: snapshot.messages,
+        pendingPlans: snapshot.pendingPlans,
+        earlier: snapshot.earlier,
+        anchor: snapshot.anchor,
+      });
+    },
+    onEarlierLoaded: (payload) => {
+      if (destroyed) return;
+      store.dispatch({
+        type: 'messages_prepended',
+        conversationId: payload.conversationId,
+        messages: payload.messages,
+        earlier: payload.earlier,
+        anchor: payload.anchor,
+      });
+    },
+    onLoadingEarlierChange: (loading) => {
+      if (destroyed) return;
+      store.dispatch({ type: 'loading_earlier_set', loading });
+    },
+    onEventReady: (event) => {
+      if (destroyed) return;
+      if (event.type === 'oauth_completed' || event.type === 'oauth_failed') {
+        if (
+          oauthView?.status !== 'pending' ||
+          oauthView.sessionId !== event.sessionId ||
+          oauthView.providerId !== event.providerId
+        ) {
+          return;
+        }
+        onboardingAuthError = undefined;
+        oauthView =
+          event.type === 'oauth_completed'
+            ? { ...oauthView, status: 'completed' }
+            : { ...oauthView, status: 'failed', error: event.error };
+      }
+      store.dispatch({ type: 'event', event });
+      if (event.type === 'oauth_completed') void refreshProviders();
+      else emitBrowserNotification(event);
+    },
+    onResyncNeeded: () => {
+      if (destroyed) return;
+      const activeId = store.getState().activeConversationId;
+      const anchor = threadController.getFirstVisibleId();
+      void hydrate(activeId, anchor);
+    },
+  });
+
+  const loadConversationsList = async (options?: {
+    filter?: ConversationPageFilter;
+    query?: string;
+    cursor?: string;
+    append?: boolean;
+  }): Promise<ConversationSummary[] | undefined> => {
+    const seq = ++searchSeq;
+    const state = store.getState();
+    const filter = options?.filter ?? state.conversationsFilter;
+    const query = options?.query ?? state.conversationsQuery;
+    if (capabilities.workspacePages) {
+      const page = await transport.call('conversations.page', {
+        filter,
+        ...(query.trim().length > 0 ? { query } : {}),
+        ...(options?.cursor ? { cursor: options.cursor } : {}),
+      });
+      if (destroyed || seq !== searchSeq) return undefined;
+      store.dispatch({
+        type: 'conversations_page_loaded',
+        items: page.items,
+        later: page.later,
+        append: options?.append,
+        indexing: page.indexing,
+        filter,
+        query,
+      });
+      return page.items;
+    }
+    const list = await transport.call('conversations.list', undefined);
+    if (destroyed || seq !== searchSeq) return undefined;
+    store.dispatch({
+      type: 'conversations_page_loaded',
+      items: list,
+      filter,
+      query,
+    });
+    return list;
+  };
+
+  const openThread = async (conversationId: string, anchor?: string): Promise<void> => {
+    await threadController.openThread(conversationId, anchor);
+  };
+
+  const loadEarlier = async (): Promise<void> => {
+    await threadController.loadEarlier();
+  };
+
+  const handleUpdateConversation = async (
+    conv: ConversationSummary,
+    patch: { title?: string; pinned?: boolean; archived?: boolean },
+  ): Promise<void> => {
+    if (!capabilities.preferences) return;
+    const expectedRevision = conv.revision ?? `pref:${conv.id}:0`;
     try {
-      const result = await transport.call('conversations.get', { conversationId });
-      if (destroyed || revision !== refreshRevision || store.getState().activeConversationId !== conversationId) {
+      const updated = await transport.call('conversations.update', {
+        conversationId: conv.id,
+        expectedRevision,
+        patch,
+      });
+      if (destroyed) return;
+      store.dispatch({
+        type: 'event',
+        event: {
+          type: 'conversation_updated',
+          conversation: updated,
+          timestamp: updated.updatedAt,
+        },
+      });
+      await loadConversationsList().catch(() => undefined);
+    } catch (err) {
+      if (destroyed) return;
+      if (isErrorCode(err, 'REVISION_CONFLICT')) {
+        await loadConversationsList().catch(() => undefined);
+        store.dispatch({
+          type: 'run_error_set',
+          error: 'Conversation was updated on another device; refreshed list.',
+        });
         return;
       }
       store.dispatch({
-        type: 'conversation_loaded',
-        summary: result.summary,
-        messages: result.messages,
-        pendingPlans: result.pendingPlans,
+        type: 'run_error_set',
+        error: errorMessage(err),
       });
-    } catch {
-      // Keep selection; user can retry selecting from the rail.
     }
   };
 
   // Always start a new snapshot on wake, even if a pre-sleep RPC is still pending.
-  const hydrate = async (): Promise<boolean> => {
+  const hydrate = async (preferredConvId?: string, preferredAnchor?: string): Promise<boolean> => {
     if (destroyed) return false;
     const revision = ++refreshRevision;
+
+    // Subscribe BEFORE taking snapshots so no event is missed between subscribe and fetch.
+    const [subRes, healthRes] = await Promise.allSettled([
+      transport.call('events.subscribe', {}),
+      transport.call('health', undefined),
+    ]);
+    if (destroyed || revision !== refreshRevision) {
+      return false;
+    }
+    if (healthRes.status === 'fulfilled' && healthRes.value && typeof healthRes.value === 'object') {
+      const healthObj = healthRes.value as { version?: string; capabilities?: unknown };
+      if (typeof healthObj.version === 'string') {
+        version = healthObj.version;
+      }
+      capabilities = detectCapabilities(healthObj);
+      store.dispatch({ type: 'capabilities_set', capabilities: capabilities.raw });
+    } else {
+      capabilities = detectCapabilities(undefined);
+    }
+    void subRes;
+
+    const currentFilter = store.getState().conversationsFilter;
+    const currentQuery = store.getState().conversationsQuery;
+
     const [configRes, profileRes, providersRes, piAuthRes, memoryRes, convsRes, tasksRes] =
       await Promise.allSettled([
         transport.call('config.get', undefined),
@@ -636,9 +843,15 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
         transport.call('auth.listProviders', undefined),
         transport.call('auth.detectPi', undefined),
         transport.call('memory.get', undefined),
-        transport.call('conversations.list', undefined),
-        transport.call('tasks.list', undefined),
-        transport.call('events.subscribe', {}),
+        capabilities.workspacePages
+          ? transport.call('conversations.page', {
+              filter: currentFilter,
+              ...(currentQuery.trim().length > 0 ? { query: currentQuery } : {}),
+            })
+          : transport.call('conversations.list', undefined),
+        capabilities.workspacePages
+          ? transport.call('tasks.page', { filter: 'active' })
+          : transport.call('tasks.list', undefined),
       ]);
 
     if (destroyed || revision !== refreshRevision) {
@@ -664,7 +877,46 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
         onboardingModelId = model || provider.defaultModel || provider.models?.[0];
       }
     }
-    const conversations = convsRes.status === 'fulfilled' ? convsRes.value : undefined;
+
+    let conversations: ConversationSummary[] | undefined;
+    let conversationsLater: string | undefined;
+    let conversationsIndexing = false;
+    if (convsRes.status === 'fulfilled') {
+      const val = convsRes.value as ConversationSummary[] | { items: ConversationSummary[]; later?: string; indexing?: boolean };
+      if (Array.isArray(val)) {
+        conversations = val;
+      } else if (val && Array.isArray(val.items)) {
+        conversations = val.items;
+        conversationsLater = val.later;
+        conversationsIndexing = Boolean(val.indexing);
+      }
+    }
+
+    let tasks: TaskSummary[] | undefined;
+    if (tasksRes.status === 'fulfilled') {
+      const val = tasksRes.value as TaskSummary[] | { items: Array<{ conversationId: string; title: string; state: string; activePlanId?: string; updatedAt: string }> };
+      if (Array.isArray(val)) {
+        tasks = val;
+      } else if (val && Array.isArray(val.items)) {
+        tasks = val.items.map((t) => ({
+          conversationId: t.conversationId,
+          title: t.title,
+          status:
+            t.state === 'approval_needed'
+              ? 'awaiting_plan'
+              : t.state === 'auth_needed'
+                ? 'awaiting_elevation'
+                : t.state === 'running' || t.state === 'queued' || t.state === 'cancelling'
+                  ? 'running'
+                  : t.state === 'failed' || t.state === 'outcome_unknown'
+                    ? 'error'
+                    : 'idle',
+          ...(t.activePlanId ? { activePlanId: t.activePlanId } : {}),
+          updatedAt: t.updatedAt,
+        }));
+      }
+    }
+
     store.dispatch({
       type: 'hydrate',
       snapshot: {
@@ -673,9 +925,19 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
         providers: providersRes.status === 'fulfilled' ? providersRes.value : undefined,
         memory: memoryContent,
         conversations,
-        tasks: tasksRes.status === 'fulfilled' ? tasksRes.value : undefined,
+        tasks,
       },
     });
+    if (conversations !== undefined && capabilities.workspacePages) {
+      store.dispatch({
+        type: 'conversations_page_loaded',
+        items: conversations,
+        later: conversationsLater,
+        indexing: conversationsIndexing,
+        filter: currentFilter,
+        query: currentQuery,
+      });
+    }
 
     if ((managingProvider || onboardingStep === 2) && !store.getState().onboardingOpen) {
       store.dispatch({ type: 'onboarding_set', open: true });
@@ -697,14 +959,12 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
         currentState.config?.defaultModel ?? provider?.defaultModel ?? provider?.models?.[0];
     }
 
-    if (currentState.activeConversationId) {
-      await loadConversation(currentState.activeConversationId);
-    } else if (conversations && conversations.length > 0) {
-      const sorted = [...conversations].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-      const newest = sorted[0];
-      if (newest) {
-        await loadConversation(newest.id);
-      }
+    const targetConvId =
+      preferredConvId ??
+      currentState.activeConversationId ??
+      (conversations && conversations.length > 0 ? conversations[0]?.id : undefined);
+    if (targetConvId) {
+      await openThread(targetConvId, preferredAnchor);
     }
     return !destroyed && revision === refreshRevision;
   };
@@ -946,97 +1206,203 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
     },
   };
 
+  // Persistent workspace DOM shell so the composer remains mounted across streaming & prepends.
+  const topbarSlot = el(doc, 'div', { className: 'slot-topbar' });
+  const railSlot = el(doc, 'div', { className: 'slot-rail' });
+  const bannerSlot = el(doc, 'div', { className: 'slot-banner' });
+  const scrollRegion = el(doc, 'div', { className: 'conversation-scroll' });
+  const persistentComposer = createPersistentComposer(doc, store.getState(), {
+    composerDraft,
+    onComposerDraftChange: (value) => {
+      composerDraft = value;
+    },
+    onSendMessage: (text) => {
+      void handleSendMessage(text);
+    },
+    onCancelRun: () => {
+      const activeId = store.getState().activeConversationId;
+      if (activeId) {
+        void transport.call('conversations.cancel', { conversationId: activeId }).catch(() => undefined);
+      }
+    },
+    onSelectModel: (providerId, modelId) => {
+      store.dispatch({ type: 'model_selected', providerId, modelId });
+    },
+  });
+  const conversationViewEl = el(
+    doc,
+    'main',
+    { className: 'conversation-view workspace-main' },
+    bannerSlot,
+    scrollRegion,
+    persistentComposer.element,
+  );
+  const workspaceEl = el(
+    doc,
+    'div',
+    { className: 'workspace' },
+    topbarSlot,
+    railSlot,
+    el(doc, 'div', {
+      className: 'rail-backdrop',
+      on: { click: () => store.dispatch({ type: 'rail_set', open: false }) },
+    }),
+    conversationViewEl,
+  );
+  workspaceSlot.appendChild(workspaceEl);
+
+  const handleExpandContent = (messageId: string, ref: ContentRef): void => {
+    const activeId = store.getState().activeConversationId;
+    if (!activeId) return;
+    void threadController
+      .readFullContent(activeId, ref.ref)
+      .then((content) => {
+        if (destroyed) return;
+        store.dispatch({
+          type: 'message_content_expanded',
+          conversationId: activeId,
+          messageId,
+          content,
+        });
+      })
+      .catch((err) => {
+        if (!destroyed) {
+          store.dispatch({ type: 'run_error_set', conversationId: activeId, error: errorMessage(err) });
+        }
+      });
+  };
+
   let renderedConversationId: string | undefined;
   const renderWorkspaceSlot = (state: WebAppState, action?: WebAction): void => {
-    const scroll = workspaceSlot.querySelector<HTMLElement>('.conversation-scroll');
-    const followEnd = !scroll || renderedConversationId !== state.activeConversationId ||
-      scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 24;
-    const top = scroll?.scrollTop ?? 0;
+    workspaceEl.className = state.railOpen ? 'workspace rail-open' : 'workspace';
+    persistentComposer.sync(state);
+
+    const followEnd =
+      renderedConversationId !== state.activeConversationId ||
+      scrollRegion.scrollHeight - scrollRegion.clientHeight - scrollRegion.scrollTop <= 24;
+    const top = scrollRegion.scrollTop ?? 0;
+    const anchorId = state.firstVisibleMessageId ?? threadController.getFirstVisibleId();
+    const anchorBeforeEl =
+      action?.type === 'messages_prepended' && anchorId
+        ? scrollRegion.querySelector<HTMLElement>(`[data-message-id="${anchorId}"]`)
+        : null;
+    const anchorBeforeOffset =
+      anchorBeforeEl && typeof anchorBeforeEl.offsetTop === 'number'
+        ? anchorBeforeEl.offsetTop
+        : undefined;
     renderedConversationId = state.activeConversationId;
 
-    if (scroll && action?.type === 'event' && (
-      action.event.type === 'text_delta' || action.event.type === 'activity_output' ||
-      action.event.type === 'activity_started' || action.event.type === 'activity_completed'
-    )) {
-      const live = scroll.querySelector('.message--streaming');
+    if (
+      action?.type === 'event' &&
+      (action.event.type === 'text_delta' ||
+        action.event.type === 'activity_output' ||
+        action.event.type === 'activity_started' ||
+        action.event.type === 'activity_completed')
+    ) {
+      const live = scrollRegion.querySelector('.message--streaming');
       if (live?.parentNode) {
         const parent = live.parentNode;
         parent.insertBefore(renderLiveResponse(doc, state, activityCallbacks), live);
         parent.removeChild(live);
-        scroll.scrollTop = followEnd ? scroll.scrollHeight : top;
+        scrollRegion.scrollTop = followEnd ? scrollRegion.scrollHeight : top;
         return;
       }
     }
 
-    const focusSnapshot = captureFocusState(workspaceSlot, doc);
-    const conversationView = renderConversationView(doc, state, {
-      serverHost,
-      expandedPlanIds,
-      ...activityCallbacks,
-      composerDraft,
-      onComposerDraftChange: (value) => {
-        composerDraft = value;
-      },
-      onSendMessage: (text) => {
-        void handleSendMessage(text);
-      },
-      onCancelRun: () => {
-        const activeId = store.getState().activeConversationId;
-        if (activeId) {
-          void transport.call('conversations.cancel', { conversationId: activeId }).catch(() => undefined);
-        }
-      },
-      onSelectModel: (providerId, modelId) => {
-        store.dispatch({ type: 'model_selected', providerId, modelId });
-      },
-      onPlanToggleInspect: (planId) => {
-        if (expandedPlanIds.has(planId)) {
-          expandedPlanIds.delete(planId);
-        } else {
-          expandedPlanIds.add(planId);
-        }
-        renderWorkspaceSlot(store.getState());
-      },
-      onPlanProceed: (planId) => {
-        void handlePlanDecision(planId, 'proceed');
-      },
-      onPlanSkip: (planId) => {
-        void handlePlanDecision(planId, 'skip');
-      },
-      onCopyAttach: (cmd) => copyText(cmd),
-    });
-    const connectionBanner = renderConnectionBanner(state);
-    if (connectionBanner) {
-      conversationView.insertBefore(connectionBanner, conversationView.firstChild);
-    }
+    const railFocus = captureFocusState(railSlot, doc);
 
-    const workspace = el(
-      doc,
-      'div',
-      { className: state.railOpen ? 'workspace rail-open' : 'workspace' },
-      renderTopbar(state),
+    clearElement(topbarSlot);
+    topbarSlot.appendChild(renderTopbar(state));
+
+    clearElement(railSlot);
+    railSlot.appendChild(
       renderRail(doc, state, {
+        renamingConversationId,
+        onStartRename: (id) => {
+          renamingConversationId = id;
+          renderWorkspaceSlot(store.getState());
+        },
         onSelectConversation: (id) => {
           store.dispatch({ type: 'rail_set', open: false });
-          void loadConversation(id);
+          void openThread(id);
         },
         onNewConversation: () => {
           void handleNewConversation();
         },
         onClose: () => store.dispatch({ type: 'rail_set', open: false }),
+        onSearchChange: (query) => {
+          void loadConversationsList({ query }).catch(() => undefined);
+        },
+        onFilterChange: (filter) => {
+          void loadConversationsList({ filter }).catch(() => undefined);
+        },
+        onLoadMore: () => {
+          const later = store.getState().conversationsLater;
+          if (later) {
+            void loadConversationsList({ cursor: later, append: true }).catch(() => undefined);
+          }
+        },
+        onRenameConversation: (conv, nextTitle) => {
+          void handleUpdateConversation(conv, { title: nextTitle });
+        },
+        onTogglePin: (conv) => {
+          void handleUpdateConversation(conv, { pinned: !conv.pinnedAt });
+        },
+        onToggleArchive: (conv) => {
+          void handleUpdateConversation(conv, { archived: !conv.archivedAt });
+        },
       }),
-      el(doc, 'div', {
-        className: 'rail-backdrop',
-        on: { click: () => store.dispatch({ type: 'rail_set', open: false }) },
+    );
+    restoreFocusState(railSlot, railFocus);
+
+    clearElement(bannerSlot);
+    const connectionBanner = renderConnectionBanner(state);
+    if (connectionBanner) {
+      bannerSlot.appendChild(connectionBanner);
+    }
+
+    clearElement(scrollRegion);
+    scrollRegion.appendChild(
+      renderConversationStream(doc, state, {
+        serverHost,
+        expandedPlanIds,
+        ...activityCallbacks,
+        onSendMessage: (text) => void handleSendMessage(text),
+        onCancelRun: () => {
+          const activeId = store.getState().activeConversationId;
+          if (activeId) {
+            void transport.call('conversations.cancel', { conversationId: activeId }).catch(() => undefined);
+          }
+        },
+        onSelectModel: (providerId, modelId) => {
+          store.dispatch({ type: 'model_selected', providerId, modelId });
+        },
+        onPlanToggleInspect: (planId) => {
+          if (expandedPlanIds.has(planId)) {
+            expandedPlanIds.delete(planId);
+          } else {
+            expandedPlanIds.add(planId);
+          }
+          renderWorkspaceSlot(store.getState());
+        },
+        onPlanProceed: (planId) => void handlePlanDecision(planId, 'proceed'),
+        onPlanSkip: (planId) => void handlePlanDecision(planId, 'skip'),
+        onCopyAttach: (cmd) => copyText(cmd),
+        onLoadEarlier: () => void loadEarlier(),
+        onExpandContent: handleExpandContent,
       }),
-      conversationView,
     );
 
-    clearElement(workspaceSlot);
-    workspaceSlot.appendChild(workspace);
-    restoreFocusState(workspaceSlot, focusSnapshot);
-    const nextScroll = conversationView.querySelector<HTMLElement>('.conversation-scroll');
-    if (nextScroll) nextScroll.scrollTop = followEnd ? nextScroll.scrollHeight : top;
+    if (action?.type === 'messages_prepended' && anchorId && anchorBeforeOffset !== undefined) {
+      const anchorAfterEl = scrollRegion.querySelector<HTMLElement>(`[data-message-id="${anchorId}"]`);
+      if (anchorAfterEl && typeof anchorAfterEl.offsetTop === 'number') {
+        scrollRegion.scrollTop = top + (anchorAfterEl.offsetTop - anchorBeforeOffset);
+      } else {
+        scrollRegion.scrollTop = top;
+      }
+    } else {
+      scrollRegion.scrollTop = followEnd ? scrollRegion.scrollHeight : top;
+    }
   };
 
   let security: HTMLElement | undefined;
@@ -1520,17 +1886,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
     }
   });
   const unsubEvents = transport.onEvent((event) => {
-    if (event.type === 'oauth_completed' || event.type === 'oauth_failed') {
-      if (oauthView?.status !== 'pending' || oauthView.sessionId !== event.sessionId ||
-          oauthView.providerId !== event.providerId) return;
-      onboardingAuthError = undefined;
-      oauthView = event.type === 'oauth_completed'
-        ? { ...oauthView, status: 'completed' }
-        : { ...oauthView, status: 'failed', error: event.error };
-    }
-    store.dispatch({ type: 'event', event });
-    if (event.type === 'oauth_completed') void refreshProviders();
-    else emitBrowserNotification(event);
+    threadController.handleEvent(event);
   });
 
   doc.addEventListener('visibilitychange', onVisibilityChange);
@@ -1541,6 +1897,11 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
   void transport.connect(beforeReconnect).catch(() => { if (!destroyed) connecting(); });
 
   return {
+    openThread,
+    loadEarlier,
+    getActiveConversationId: () => store.getState().activeConversationId,
+    getFirstVisibleMessageId: () =>
+      store.getState().firstVisibleMessageId ?? threadController.getFirstVisibleId(),
     async resume() {
       transport.setVisible(!isDocHidden());
       if (store.getState().transportStatus !== 'connected') return false;
@@ -1551,6 +1912,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
         return;
       }
       destroyed = true;
+      threadController.reset();
       doc.removeEventListener('visibilitychange', onVisibilityChange);
       doc.removeEventListener('keydown', onKeyDown);
       unsubStore();

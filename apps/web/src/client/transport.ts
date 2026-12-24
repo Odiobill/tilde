@@ -56,12 +56,21 @@ export interface WebSocketTransportDeps {
 export class TransportRpcError extends Error {
   readonly rpcCode: number;
   readonly code?: string;
+  readonly data?: Record<string, unknown>;
 
-  constructor(message: string, rpcCode: number, code?: string) {
+  constructor(
+    message: string,
+    rpcCode: number,
+    code?: string,
+    data?: Record<string, unknown>,
+  ) {
     super(message);
     this.name = 'TransportRpcError';
     this.rpcCode = rpcCode;
     this.code = code;
+    if (data !== undefined) {
+      this.data = data;
+    }
   }
 }
 
@@ -197,7 +206,8 @@ export function createWebSocketTransport(deps?: WebSocketTransportDeps): TildeTr
           isPlainObject(parsed.error.data) && typeof parsed.error.data.code === 'string'
             ? parsed.error.data.code
             : undefined;
-        pending.reject(new TransportRpcError(message, rpcCode, dataCode));
+        const data = isPlainObject(parsed.error.data) ? parsed.error.data : undefined;
+        pending.reject(new TransportRpcError(message, rpcCode, dataCode, data));
       } else {
         pending.resolve(parsed.result);
       }

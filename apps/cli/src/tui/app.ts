@@ -17,6 +17,7 @@ import {
 import type {
   ConversationSummary,
   PlanCheckPayload,
+  Stamp,
   TaskSummary,
   TildeConfig,
   TildeEvent,
@@ -32,8 +33,21 @@ import {
   type HandoffRequest,
   type HandoffResult,
 } from '../handoff.js';
+import {
+  detectCliCapabilities,
+  isErrorCode,
+  isMethodNotFoundError,
+  messageRowToCliMessage,
+  planRowToPayload,
+  type CliDaemonCapabilities,
+} from '../pages.js';
 import { ConversationView } from './conversation-view.js';
-import { initConversationState, reduceEvent, type ConversationState } from './state.js';
+import {
+  initConversationState,
+  prependConversationMessages,
+  reduceEvent,
+  type ConversationState,
+} from './state.js';
 import { buildSwitcherItems, createSwitcher } from './switcher.js';
 import { TaskBar } from './task-bar.js';
 import {
@@ -56,8 +70,9 @@ const CANCEL_CONFIRM_NOTICE = 'Press ctrl+c again to cancel this task';
 const BACKGROUND_TASKS_EXIT_NOTICE =
   'Tasks keep running in the background · tilde tasks';
 const HELP_NOTICE =
-  'Commands: /new · /switch · /cancel · /help · /quit  |  Keys: ctrl+t switch · ctrl+n new · ctrl+o details · ctrl+c cancel · ctrl+d leave';
+  'Commands: /new · /switch · /earlier · /rename <title> · /pin · /unpin · /archive · /unarchive · /cancel · /help · /quit  |  Keys: ctrl+t switch · ctrl+n new · ctrl+o details · ctrl+c cancel · ctrl+d leave';
 
+const MAX_EVENT_BUFFER = 256;
 const DEFAULT_RECONNECT_INTERVAL_MS = 1000;
 const DEFAULT_RECONNECT_TIMEOUT_MS = 30_000;
 const DEFAULT_TASK_REFRESH_DEBOUNCE_MS = 250;
@@ -65,7 +80,13 @@ const DEFAULT_CANCEL_CONFIRM_MS = 2000;
 
 const SLASH_COMMANDS: SlashCommand[] = [
   { name: 'new', description: 'Start a new conversation' },
-  { name: 'switch', description: 'Switch conversation' },
+  { name: 'switch', description: 'Switch or search conversations' },
+  { name: 'earlier', description: 'Load earlier messages in this conversation' },
+  { name: 'rename', description: 'Rename the current conversation' },
+  { name: 'pin', description: 'Pin the current conversation' },
+  { name: 'unpin', description: 'Unpin the current conversation' },
+  { name: 'archive', description: 'Archive the current conversation' },
+  { name: 'unarchive', description: 'Restore an archived conversation' },
   { name: 'cancel', description: 'Cancel the running task' },
   { name: 'help', description: 'Show shortcuts and commands' },
   { name: 'quit', description: 'Leave without cancelling tasks' },
@@ -150,12 +171,20 @@ class FooterLine implements Component {
 }
 
 class SwitcherOverlay implements Component {
-  private readonly list: SelectList;
+  private list: SelectList;
   private readonly theme: TuiTheme;
+  private query = '';
+  private archived = false;
+  private readonly onFilterChange: (query: string, archived: boolean) => SelectList;
 
-  constructor(list: SelectList, theme: TuiTheme) {
+  constructor(
+    list: SelectList,
+    theme: TuiTheme,
+    onFilterChange: (query: string, archived: boolean) => SelectList,
+  ) {
     this.list = list;
     this.theme = theme;
+    this.onFilterChange = onFilterChange;
   }
 
   invalidate(): void {
@@ -163,6 +192,27 @@ class SwitcherOverlay implements Component {
   }
 
   handleInput(data: string): void {
+    if (data === '\t') {
+      this.archived = !this.archived;
+      this.list = this.onFilterChange(this.query, this.archived);
+      this.invalidate();
+      return;
+    }
+    if (data === '\x7f' || data === '\b') {
+      if (this.query.length > 0) {
+        this.query = this.query.slice(0, -1);
+        this.list = this.onFilterChange(this.query, this.archived);
+        this.invalidate();
+      }
+      return;
+    }
+    // Single printable ASCII/UTF-8 character (exclude navigation escape sequences and enter/esc).
+    if (data.length === 1 && data >= ' ' && data !== '\x7f') {
+      this.query += data;
+      this.list = this.onFilterChange(this.query, this.archived);
+      this.invalidate();
+      return;
+    }
     this.list.handleInput?.(data);
   }
 
@@ -174,14 +224,19 @@ class SwitcherOverlay implements Component {
     if (width <= 0) {
       return [];
     }
+    const modeLabel = this.archived ? 'Archived' : 'Active & recent';
+    const filterLine = this.query
+      ? `Filter (${modeLabel}): ${this.query}`
+      : `Filter (${modeLabel}): type to search · tab toggle archive`;
     const lines: string[] = [
       this.theme.fg.muted(clampToWidth('Switch conversation', width)),
+      this.theme.fg.ink(clampToWidth(filterLine, width)),
     ];
     for (const line of this.list.render(width)) {
       lines.push(clampToWidth(line, width));
     }
     lines.push(
-      this.theme.fg.muted(clampToWidth('enter select · esc close', width)),
+      this.theme.fg.muted(clampToWidth('enter select · tab archive · esc close', width)),
     );
     return lines;
   }
@@ -255,9 +310,19 @@ export class TildeTuiApp {
   private removeInputListener: (() => void) | undefined;
 
   private config: TildeConfig = {};
+  private capabilities: CliDaemonCapabilities = {
+    historyPages: false,
+    workspacePages: false,
+    preferences: false,
+    raw: [],
+  };
+  private knownConversations = new Map<string, ConversationSummary>();
   private state: ConversationState | undefined;
   private tasks: TaskSummary[] = [];
   private allExpanded = false;
+  private watermark: Stamp | undefined;
+  private bufferOverflowed = false;
+  private loadingEarlier = false;
 
   private readonly ownedElevationPlanIds = new Set<string>();
   private readonly handoffRequests = new Map<string, HandoffRequest>();
@@ -335,27 +400,24 @@ export class TildeTuiApp {
       this.attachClient(initialClient);
       this.loadingConversation = true;
       this.bufferedEvents.length = 0;
+      this.bufferOverflowed = false;
 
       // Subscribe to all conversations before loading snapshots so no event is missed.
       await initialClient.call('events.subscribe', undefined);
-      this.tasks = await initialClient.call('tasks.list', undefined);
+      this.capabilities = await detectCliCapabilities(initialClient);
+      this.tasks = await this.fetchActiveTasks(initialClient);
 
-      if (this.options.initialConversationId) {
-        const snapshot = await initialClient.call('conversations.get', {
-          conversationId: this.options.initialConversationId,
-        });
-        this.state = initConversationState(snapshot);
-      } else if (this.options.newConversation) {
-        this.state = undefined;
-      } else {
-        const conversations = await initialClient.call('conversations.list', undefined);
+      let initialConvId = this.options.initialConversationId;
+      if (!initialConvId && !this.options.newConversation) {
+        const conversations = await this.fetchConversations(initialClient);
         const latest = [...conversations].sort(compareUpdatedDesc)[0];
-        if (latest) {
-          const snapshot = await initialClient.call('conversations.get', {
-            conversationId: latest.id,
-          });
-          this.state = initConversationState(snapshot);
-        }
+        initialConvId = latest?.id;
+      }
+
+      if (initialConvId) {
+        await this.fetchAndApplyThread(initialClient, initialConvId, undefined, this.loadToken);
+      } else {
+        this.state = undefined;
       }
 
       this.loadingConversation = false;
@@ -534,6 +596,30 @@ export class TildeTuiApp {
       await this.openSwitcher();
       return;
     }
+    if (text === '/earlier') {
+      await this.loadEarlier();
+      return;
+    }
+    if (text.startsWith('/rename ')) {
+      await this.updateCurrentConversation({ title: text.slice('/rename '.length) });
+      return;
+    }
+    if (text === '/pin') {
+      await this.updateCurrentConversation({ pinned: true });
+      return;
+    }
+    if (text === '/unpin') {
+      await this.updateCurrentConversation({ pinned: false });
+      return;
+    }
+    if (text === '/archive') {
+      await this.updateCurrentConversation({ archived: true });
+      return;
+    }
+    if (text === '/unarchive') {
+      await this.updateCurrentConversation({ archived: false });
+      return;
+    }
     if (text === '/cancel') {
       await this.cancelCurrentConversation();
       return;
@@ -588,24 +674,70 @@ export class TildeTuiApp {
   }
 
   private handleEvent(event: TildeEvent): void {
+    if (event.type === 'events_resync') {
+      if (this.state?.summary.id) {
+        void this.openThread(this.state.summary.id, this.state.firstVisibleMessageId);
+      }
+      return;
+    }
+
     if (shouldRefreshTasks(event)) {
       this.scheduleTaskRefresh();
     }
 
     if (this.loadingConversation) {
+      if (this.bufferedEvents.length >= MAX_EVENT_BUFFER) {
+        this.bufferOverflowed = true;
+        this.bufferedEvents.shift();
+      }
       this.bufferedEvents.push(event);
       return;
+    }
+
+    if (
+      this.watermark &&
+      event.type !== 'oauth_completed' &&
+      event.type !== 'oauth_failed' &&
+      event.stamp
+    ) {
+      if (event.stamp.epoch !== this.watermark.epoch) {
+        if (this.state?.summary.id) {
+          void this.openThread(this.state.summary.id, this.state.firstVisibleMessageId);
+        }
+        return;
+      }
+      if (event.stamp.sequence <= this.watermark.sequence) {
+        return;
+      }
     }
 
     this.applyEvent(event);
   }
 
   private replayBufferedEvents(): void {
+    if (this.bufferOverflowed) {
+      this.bufferOverflowed = false;
+      this.bufferedEvents.length = 0;
+      if (this.state?.summary.id) {
+        void this.openThread(this.state.summary.id, this.state.firstVisibleMessageId);
+      }
+      return;
+    }
     if (this.bufferedEvents.length === 0) {
       return;
     }
     const events = this.bufferedEvents.splice(0);
     for (const event of events) {
+      if (
+        this.watermark &&
+        event.type !== 'oauth_completed' &&
+        event.type !== 'oauth_failed' &&
+        event.stamp &&
+        event.stamp.epoch === this.watermark.epoch &&
+        event.stamp.sequence <= this.watermark.sequence
+      ) {
+        continue;
+      }
       this.applyEvent(event);
     }
   }
@@ -659,13 +791,177 @@ export class TildeTuiApp {
     }, this.taskRefreshDebounceMs);
   }
 
+  private async fetchActiveTasks(client: DaemonClient): Promise<TaskSummary[]> {
+    if (this.capabilities.workspacePages) {
+      try {
+        const page = await client.call('tasks.page', { filter: 'active' });
+        return page.items.map((t) => ({
+          conversationId: t.conversationId,
+          title: t.title,
+          status:
+            t.state === 'approval_needed'
+              ? 'awaiting_plan'
+              : t.state === 'auth_needed'
+                ? 'awaiting_elevation'
+                : t.state === 'running' || t.state === 'queued' || t.state === 'cancelling'
+                  ? 'running'
+                  : t.state === 'failed' || t.state === 'outcome_unknown'
+                    ? 'error'
+                    : 'idle',
+          ...(t.activePlanId ? { activePlanId: t.activePlanId } : {}),
+          updatedAt: t.updatedAt,
+        }));
+      } catch (err) {
+        if (!isMethodNotFoundError(err)) throw err;
+      }
+    }
+    return await client.call('tasks.list', undefined);
+  }
+
+  private async fetchConversations(
+    client: DaemonClient,
+    options?: { query?: string; archived?: boolean },
+  ): Promise<ConversationSummary[]> {
+    if (this.capabilities.workspacePages) {
+      try {
+        const page = await client.call('conversations.page', {
+          filter: options?.archived ? 'archived' : 'all',
+          ...(options?.query?.trim() ? { query: options.query } : {}),
+        });
+        for (const item of page.items) {
+          this.knownConversations.set(item.id, item);
+        }
+        return page.items;
+      } catch (err) {
+        if (!isMethodNotFoundError(err)) throw err;
+      }
+    }
+    const list = await client.call('conversations.list', undefined);
+    for (const item of list) {
+      this.knownConversations.set(item.id, item);
+    }
+    return list;
+  }
+
+  private async fetchAndApplyThread(
+    client: DaemonClient,
+    conversationId: string,
+    anchor: string | undefined,
+    token: number,
+  ): Promise<boolean> {
+    if (this.capabilities.historyPages) {
+      try {
+        const [msgPage, plansPage] = await Promise.all([
+          client.call('messages.page', {
+            conversationId,
+            ...(anchor !== undefined ? { anchor } : {}),
+          }),
+          client.call('plans.page', { conversationId }).catch(() => ({
+            items: [],
+            revision: '',
+            stamp: { epoch: '', sequence: 0 },
+          })),
+        ]);
+        if (this.exiting || token !== this.loadToken || this.client !== client) {
+          return false;
+        }
+        const messages = msgPage.items.map(messageRowToCliMessage);
+        const pendingPlans = plansPage.items
+          .filter((p) => p.status === 'pending' || p.status === 'awaiting_elevation')
+          .map(planRowToPayload);
+        const existing = this.knownConversations.get(conversationId);
+        const now = new Date().toISOString();
+        const summary: ConversationSummary = existing ?? {
+          id: conversationId,
+          title: `Conversation #${conversationId}`,
+          status: pendingPlans.some((p) => p.status === 'awaiting_elevation')
+            ? 'awaiting_elevation'
+            : pendingPlans.length > 0
+              ? 'awaiting_plan'
+              : 'idle',
+          createdAt: messages[0]?.createdAt ?? now,
+          updatedAt: messages[messages.length - 1]?.createdAt ?? now,
+        };
+        this.watermark = msgPage.stamp;
+        this.state = initConversationState({
+          summary,
+          messages,
+          pendingPlans,
+          earlierCursor: msgPage.earlier,
+          firstVisibleMessageId: anchor ?? messages[0]?.id,
+        });
+        return true;
+      } catch (err) {
+        if (!isMethodNotFoundError(err)) {
+          throw err;
+        }
+      }
+    }
+    const snapshot = await client.call('conversations.get', { conversationId });
+    if (this.exiting || token !== this.loadToken || this.client !== client) {
+      return false;
+    }
+    this.knownConversations.set(snapshot.summary.id, snapshot.summary);
+    this.state = initConversationState(snapshot);
+    return true;
+  }
+
+  private async updateCurrentConversation(patch: {
+    title?: string;
+    pinned?: boolean;
+    archived?: boolean;
+  }): Promise<void> {
+    if (!this.capabilities.preferences) {
+      this.footer.setNotice('Conversation preferences require a Tilde 0.3 daemon.');
+      this.requestRender();
+      return;
+    }
+    const client = this.client;
+    const summary = this.state?.summary;
+    if (!client || !summary || this.exiting || this.reconnecting) {
+      this.footer.setNotice('Open a conversation first.');
+      this.requestRender();
+      return;
+    }
+    try {
+      const updated = await client.call('conversations.update', {
+        conversationId: summary.id,
+        expectedRevision: summary.revision ?? `pref:${summary.id}:0`,
+        patch,
+      });
+      if (this.exiting || this.client !== client) return;
+      this.knownConversations.set(updated.id, updated);
+      if (this.state && this.state.summary.id === updated.id) {
+        this.state = { ...this.state, summary: updated };
+        this.syncHeader();
+      }
+      this.footer.setNotice(
+        patch.archived === true
+          ? 'Conversation archived.'
+          : patch.archived === false
+            ? 'Conversation restored.'
+            : patch.pinned === true
+              ? 'Conversation pinned.'
+              : patch.pinned === false
+                ? 'Conversation unpinned.'
+                : `Renamed to "${updated.title}".`,
+      );
+      this.requestRender();
+    } catch (err) {
+      if (!this.exiting && !this.reconnecting) {
+        this.footer.setNotice(`Could not update conversation: ${errorMessage(err)}`);
+        this.requestRender();
+      }
+    }
+  }
+
   private async refreshTasks(): Promise<void> {
     const client = this.client;
     if (!client || this.exiting || this.reconnecting) {
       return;
     }
     try {
-      const tasks = await client.call('tasks.list', undefined);
+      const tasks = await this.fetchActiveTasks(client);
       if (this.exiting || this.client !== client) {
         return;
       }
@@ -680,7 +976,9 @@ export class TildeTuiApp {
   private startNewConversation(): void {
     this.loadToken += 1;
     this.loadingConversation = false;
+    this.loadingEarlier = false;
     this.bufferedEvents.length = 0;
+    this.bufferOverflowed = false;
     this.deferredKeys.clear();
     this.clearCancelConfirm();
     this.state = undefined;
@@ -690,23 +988,82 @@ export class TildeTuiApp {
     this.requestRender();
   }
 
-  private async loadConversation(conversationId: string): Promise<void> {
+  async openThread(conversationId: string, anchor?: string): Promise<void> {
+    await this.loadConversation(conversationId, anchor);
+  }
+
+  async loadEarlier(): Promise<void> {
+    const client = this.client;
+    const current = this.state;
+    if (
+      !client ||
+      !current ||
+      !current.earlierCursor ||
+      this.loadingEarlier ||
+      this.loadingConversation ||
+      this.exiting ||
+      this.reconnecting
+    ) {
+      return;
+    }
+    const token = this.loadToken;
+    const convId = current.summary.id;
+    const anchor = current.firstVisibleMessageId;
+    this.loadingEarlier = true;
+    try {
+      const page = await client.call('messages.page', {
+        conversationId: convId,
+        cursor: current.earlierCursor,
+      });
+      if (
+        this.exiting ||
+        token !== this.loadToken ||
+        this.client !== client ||
+        this.state?.summary.id !== convId
+      ) {
+        return;
+      }
+      this.state = prependConversationMessages(
+        this.state,
+        page.items.map(messageRowToCliMessage),
+        page.earlier,
+      );
+      this.syncView();
+      this.requestRender();
+    } catch (err) {
+      if (token === this.loadToken && isErrorCode(err, 'STALE_CURSOR')) {
+        await this.openThread(convId, anchor);
+        return;
+      }
+      if (!this.exiting && !this.reconnecting) {
+        this.footer.setNotice(`Could not load earlier messages: ${errorMessage(err)}`);
+        this.requestRender();
+      }
+    } finally {
+      if (token === this.loadToken) {
+        this.loadingEarlier = false;
+      }
+    }
+  }
+
+  private async loadConversation(conversationId: string, anchor?: string): Promise<void> {
     const client = this.client;
     if (!client || this.exiting || this.reconnecting) {
       return;
     }
     const token = ++this.loadToken;
     this.loadingConversation = true;
+    this.loadingEarlier = false;
     this.bufferedEvents.length = 0;
+    this.bufferOverflowed = false;
     this.deferredKeys.clear();
     this.clearCancelConfirm();
 
     try {
-      const snapshot = await client.call('conversations.get', { conversationId });
-      if (this.exiting || token !== this.loadToken || this.client !== client) {
+      const applied = await this.fetchAndApplyThread(client, conversationId, anchor, token);
+      if (!applied) {
         return;
       }
-      this.state = initConversationState(snapshot);
       this.loadingConversation = false;
       this.replayBufferedEvents();
       this.syncHeader();
@@ -732,34 +1089,40 @@ export class TildeTuiApp {
     }
     const seq = ++this.switcherOpenSeq;
     try {
-      const [tasks, conversations] = await Promise.all([
-        client.call('tasks.list', undefined),
-        client.call('conversations.list', undefined),
+      const [tasks, activeConversations, archivedConversations] = await Promise.all([
+        this.fetchActiveTasks(client),
+        this.fetchConversations(client, { archived: false }),
+        this.capabilities.workspacePages
+          ? this.fetchConversations(client, { archived: true }).catch(() => [] as ConversationSummary[])
+          : Promise.resolve([] as ConversationSummary[]),
       ]);
       if (this.exiting || seq !== this.switcherOpenSeq || this.client !== client) {
         return;
       }
+      const allConversations = [...activeConversations, ...archivedConversations];
       this.tasks = tasks;
       this.taskBar.setTasks(this.tasks, this.state?.summary.id);
-      const items = buildSwitcherItems(tasks, conversations);
+      const makeList = (query: string, archived: boolean): SelectList => {
+        const items = buildSwitcherItems(tasks, allConversations, { query, archived });
+        return createSwitcher(
+          items,
+          this.theme,
+          (value) => {
+            this.closeSwitcher();
+            if (value === 'new') {
+              this.startNewConversation();
+            } else {
+              void this.openThread(value);
+            }
+          },
+          () => {
+            this.closeSwitcher();
+            this.requestRender();
+          },
+        );
+      };
       this.closeSwitcher();
-      const list = createSwitcher(
-        items,
-        this.theme,
-        (value) => {
-          this.closeSwitcher();
-          if (value === 'new') {
-            this.startNewConversation();
-          } else {
-            void this.loadConversation(value);
-          }
-        },
-        () => {
-          this.closeSwitcher();
-          this.requestRender();
-        },
-      );
-      const overlay = new SwitcherOverlay(list, this.theme);
+      const overlay = new SwitcherOverlay(makeList('', false), this.theme, makeList);
       this.switcherOverlay = this.tui.showOverlay(overlay, {
         width: '80%',
         maxHeight: '60%',
@@ -1131,16 +1494,20 @@ export class TildeTuiApp {
         this.attachClient(candidate);
         this.loadingConversation = true;
         this.bufferedEvents.length = 0;
+        this.bufferOverflowed = false;
 
         await candidate.call('events.subscribe', undefined);
-        const tasks = await candidate.call('tasks.list', undefined);
+        this.capabilities = await detectCliCapabilities(candidate);
+        const tasks = await this.fetchActiveTasks(candidate);
 
         if (targetConversationId) {
           try {
-            const snapshot = await candidate.call('conversations.get', {
-              conversationId: targetConversationId,
-            });
-            this.state = initConversationState(snapshot);
+            await this.fetchAndApplyThread(
+              candidate,
+              targetConversationId,
+              this.state?.firstVisibleMessageId,
+              this.loadToken,
+            );
           } catch (err) {
             if (err instanceof DaemonRpcError) {
               this.state = undefined;

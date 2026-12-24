@@ -314,4 +314,91 @@ describe('tilde logs', () => {
       await cleanup();
     }
   });
+
+  it('streams paged messages and large content.read chunks in order without calling legacy conversations.get', async () => {
+    const fake = new FakeDaemonClient();
+    let getCalls = 0;
+    const hugeChunkA = 'A'.repeat(65_536);
+    const hugeChunkB = 'B'.repeat(1024);
+
+    fake.respond('health', () => ({
+      ok: true as const,
+      pid: 1,
+      version: '0.3.0',
+      epoch: 'ep-logs',
+      capabilities: ['history.pages', 'workspace.pages'],
+    }));
+    fake.respond('conversations.get', () => {
+      getCalls += 1;
+      throw new DaemonRpcError('UPGRADE_REQUIRED', -32000, 'UPGRADE_REQUIRED');
+    });
+    fake.respond('plans.page', () => ({
+      items: [],
+      revision: 'p0',
+      stamp: { epoch: 'ep-logs', sequence: 1 },
+    }));
+    fake.respond('messages.page', (params) => {
+      const p = params as { conversationId: string; cursor?: string };
+      if (p.cursor === 'cur-oldest') {
+        return {
+          items: [
+            {
+              id: 'm1',
+              conversationId: '9',
+              role: 'user' as const,
+              content: 'first message',
+              createdAt: '2026-12-20T01:00:00Z',
+              revision: 'e1',
+            },
+          ],
+          later: 'cur-newest',
+          revision: 'e2',
+          stamp: { epoch: 'ep-logs', sequence: 1 },
+        };
+      }
+      return {
+        items: [
+          {
+            id: 'm2',
+            conversationId: '9',
+            role: 'assistant' as const,
+            content: 'preview...',
+            contentRef: { ref: 'ref-big', totalBytes: hugeChunkA.length + hugeChunkB.length, revision: 'e2' },
+            createdAt: '2026-12-20T01:01:00Z',
+            revision: 'e2',
+          },
+        ],
+        earlier: 'cur-oldest',
+        revision: 'e2',
+        stamp: { epoch: 'ep-logs', sequence: 1 },
+      };
+    });
+    fake.respond('content.read', (params) => {
+      const p = params as { offset: number };
+      if (p.offset === 0) {
+        return { text: hugeChunkA, nextOffset: hugeChunkA.length, eof: false, revision: 'e2' };
+      }
+      return { text: hugeChunkB, nextOffset: hugeChunkA.length + hugeChunkB.length, eof: true, revision: 'e2' };
+    });
+
+    const { ctx, getStdout, cleanup } = await makeCtx(fake);
+    try {
+      const code = await runLogs(ctx, {
+        kind: 'logs',
+        conversationId: '9',
+        follow: false,
+        json: false,
+      });
+      assert.equal(code, ExitCode.Ok);
+      assert.equal(getCalls, 0);
+      const out = getStdout();
+      const idxFirst = out.indexOf('first message');
+      const idxBig = out.indexOf(hugeChunkA);
+      assert.ok(idxFirst >= 0, 'Expected oldest page message');
+      assert.ok(idxBig > idxFirst, 'Expected chronological order oldest -> newest');
+      assert.ok(out.includes(hugeChunkB), 'Expected full streamed content.read chunks');
+    } finally {
+      await cleanup();
+    }
+  });
 });

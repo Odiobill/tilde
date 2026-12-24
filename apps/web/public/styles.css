@@ -1744,3 +1744,97 @@ dialog.panel::backdrop { background-color: rgba(0, 0, 0, 0.48); }
   .composer-model-select { flex: 1 1 0; }
   .composer { padding-block: 4px; gap: 4px; }
 }
+
+/* Workspace search, archive filters, preference actions, and paged history */
+.rail-search {
+  width: 100%;
+  margin-bottom: 8px;
+}
+
+.rail-filters {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.rail-filter-btn {
+  flex: 1 1 0;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border);
+  background: transparent;
+  color: var(--color-muted);
+  font-size: 0.78rem;
+  cursor: pointer;
+}
+
+.rail-filter-btn.is-active {
+  border-color: var(--color-accent-border);
+  color: var(--color-ink);
+  background: var(--color-surface);
+}
+
+.rail-indexing {
+  margin: 0 0 8px;
+  font-size: 0.78rem;
+  color: var(--color-muted);
+}
+
+.rail-entry {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.rail-item-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding-left: 18px;
+}
+
+.rail-action-btn {
+  padding: 2px 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border);
+  background: transparent;
+  color: var(--color-muted);
+  font-size: 0.72rem;
+  cursor: pointer;
+}
+
+.rail-action-btn:hover:not(:disabled) {
+  color: var(--color-ink);
+  border-color: var(--color-accent-border);
+}
+
+.rail-action-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.rail-rename-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 4px 0;
+}
+
+.rail-rename-input {
+  flex: 1 1 120px;
+  min-width: 0;
+}
+
+.rail-load-more,
+.load-earlier-btn,
+.message-expand-btn {
+  align-self: center;
+  margin: 6px 0;
+  font-size: 0.82rem;
+}
+
+.composer-archived-notice {
+  margin: 0 0 6px;
+  font-size: 0.82rem;
+  color: var(--color-muted);
+}

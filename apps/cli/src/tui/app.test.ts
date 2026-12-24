@@ -1401,4 +1401,99 @@ describe('TildeTuiApp', () => {
     assert.equal(code, ExitCode.Usage);
     assert.equal(errText, 'attach needs a terminal; try: tilde logs 42 --follow\n');
   });
+
+  it('uses paged history with openThread/loadEarlier, Ctrl+T filter, and discards stale responses', async () => {
+    const terminal = new FakeTerminal(72, 24);
+    let resolveSlowFirst!: (val: unknown) => void;
+    const slowFirstP = new Promise((r) => {
+      resolveSlowFirst = r;
+    });
+    const client = new FakeDaemonClient(async (method, params) => {
+      if (method === 'health') {
+        return {
+          ok: true,
+          pid: 1,
+          version: '0.3.0',
+          epoch: 'ep-tui',
+          capabilities: ['history.pages', 'workspace.pages', 'workspace.preferences'],
+        };
+      }
+      if (method === 'config.get') {
+        return { defaultProvider: 'p1', defaultModel: 'm1' };
+      }
+      if (method === 'events.subscribe') {
+        return { ok: true, subscribed: true, stamp: { epoch: 'ep-tui', sequence: 1 } };
+      }
+      if (method === 'tasks.page') {
+        return { items: [], revision: 'g1', stamp: { epoch: 'ep-tui', sequence: 1 } };
+      }
+      if (method === 'conversations.page') {
+        const p = params as { query?: string; filter?: string } | undefined;
+        const all = [
+          { id: '1', title: 'First slow chat', status: 'idle', revision: 'pref:1:0', createdAt: '2026-12-20T01:00:00Z', updatedAt: '2026-12-20T02:00:00Z' },
+          { id: '2', title: 'Backup timer', status: 'idle', revision: 'pref:2:0', createdAt: '2026-12-20T01:00:00Z', updatedAt: '2026-12-20T01:30:00Z' },
+        ];
+        const q = (p?.query ?? '').toLowerCase();
+        const items = q ? all.filter((c) => c.title.toLowerCase().includes(q)) : all;
+        return { items, revision: 'g1', stamp: { epoch: 'ep-tui', sequence: 1 } };
+      }
+      if (method === 'plans.page') {
+        return { items: [], revision: 'p0', stamp: { epoch: 'ep-tui', sequence: 1 } };
+      }
+      if (method === 'messages.page') {
+        const p = params as { conversationId: string; cursor?: string };
+        if (p.conversationId === '1') {
+          return await slowFirstP;
+        }
+        if (p.cursor === 'cur-old') {
+          return {
+            items: [
+              { id: 'm2-1', conversationId: '2', role: 'user', content: 'earlier prompt', createdAt: '2026-12-20T01:01:00Z', revision: 'e1' },
+            ],
+            revision: 'e1',
+            stamp: { epoch: 'ep-tui', sequence: 2 },
+          };
+        }
+        return {
+          items: [
+            { id: 'm2-2', conversationId: '2', role: 'assistant', content: 'latest backup check', createdAt: '2026-12-20T01:02:00Z', revision: 'e2' },
+          ],
+          earlier: 'cur-old',
+          revision: 'e2',
+          stamp: { epoch: 'ep-tui', sequence: 1 },
+        };
+      }
+      return [];
+    });
+
+    const app = new TildeTuiApp({
+      connect: async () => client,
+      terminal,
+      theme: createTuiTheme('dark', 'none'),
+      initialConversationId: '2',
+      handoff: async () => ({ status: 'started', pid: 1234 }),
+    });
+    const runP = app.run();
+    await waitFor(() => terminal.plainOutput().includes('latest backup check'));
+
+    // Load earlier page via public loadEarlier()
+    await app.loadEarlier();
+    await waitFor(() => terminal.plainOutput().includes('earlier prompt'));
+
+    // Start slow switch to '1', immediately switch back to '2', then resolve slow '1' -> must be discarded!
+    const staleOpen = app.openThread('1');
+    await app.openThread('2');
+    resolveSlowFirst({
+      items: [{ id: 'm1-stale', conversationId: '1', role: 'assistant', content: 'STALE_THREAD_1', createdAt: '2026-12-20T01:00:00Z', revision: 'e1' }],
+      revision: 'e1',
+      stamp: { epoch: 'ep-tui', sequence: 1 },
+    });
+    await staleOpen;
+    await flushTicks(4);
+
+    assert.ok(!terminal.plainOutput().includes('STALE_THREAD_1'));
+
+    terminal.type('\x04');
+    assert.equal(await runP, ExitCode.Ok);
+  });
 });
