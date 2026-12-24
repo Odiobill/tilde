@@ -10,6 +10,7 @@ import { runDaemonCommand } from './commands/daemon.js';
 import { runDoctor } from './commands/doctor.js';
 import { runLogs } from './commands/logs.js';
 import { runMemory } from './commands/memory.js';
+import { runRestoreCommand } from './commands/restore.js';
 import { runSetup } from './commands/setup.js';
 import { runTasks } from './commands/tasks.js';
 import { runWebCommand } from './commands/web.js';
@@ -32,6 +33,8 @@ async function dispatchCommand(cmd: CliCommand, ctx: CliContext): Promise<number
       return await runWebCommand(ctx, cmd);
     case 'backup':
       return await runBackupCommand(ctx, cmd);
+    case 'restore':
+      return await runRestoreCommand(ctx, cmd);
     case 'tasks':
       return await runTasks(ctx, cmd);
     case 'logs':

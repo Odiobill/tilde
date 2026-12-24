@@ -1,0 +1,293 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { afterEach, describe, it } from 'node:test';
+import { resolveRuntimePaths, type RuntimePaths } from '@tilde/protocol';
+import { PlanStore } from './plans.js';
+import {
+  assertRestoreNotPending,
+  checkSnapshot,
+  readWebRestorePending,
+  recoverInterruptedRestore,
+  RestoreInterruptedError,
+  restoreJournalPath,
+  restoreSnapshot,
+  SnapshotValidationError,
+} from './restore.js';
+import { captureSnapshot } from './snapshot.js';
+
+const tempDirs: string[] = [];
+
+async function makeEnv(prefix = 'tilde-restore-test-'): Promise<{ root: string; paths: RuntimePaths }> {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  tempDirs.push(root);
+  const paths = resolveRuntimePaths({
+    HOME: path.join(root, 'home'),
+    XDG_DATA_HOME: path.join(root, 'data'),
+    XDG_CONFIG_HOME: path.join(root, 'config'),
+    XDG_RUNTIME_DIR: path.join(root, 'runtime'),
+  });
+  await fs.mkdir(paths.dataDir, { recursive: true, mode: 0o700 });
+  await fs.mkdir(paths.configDir, { recursive: true, mode: 0o700 });
+  await fs.mkdir(paths.socketDir, { recursive: true, mode: 0o700 });
+  return { root, paths };
+}
+
+async function seedGeneration(
+  paths: RuntimePaths,
+  label: string,
+  options?: { withWebProxy?: boolean },
+): Promise<void> {
+  await fs.mkdir(paths.dataDir, { recursive: true, mode: 0o700 });
+  await fs.mkdir(paths.configDir, { recursive: true, mode: 0o700 });
+
+  await fs.rm(paths.stateDbPath, { force: true });
+  const db = new DatabaseSync(paths.stateDbPath);
+  db.exec('CREATE TABLE gen (id INTEGER PRIMARY KEY, label TEXT NOT NULL);');
+  db.prepare('INSERT INTO gen (id, label) VALUES (1, ?)').run(label);
+  db.close();
+  await fs.chmod(paths.stateDbPath, 0o600);
+
+  await fs.writeFile(paths.memoryPath, `# Memory ${label}\n`, { mode: 0o600 });
+  await fs.writeFile(
+    paths.configPath,
+    JSON.stringify({ defaultProvider: `provider-${label}`, defaultModel: `model-${label}` }),
+    { mode: 0o600 },
+  );
+
+  if (options?.withWebProxy) {
+    await fs.rm(paths.webAccessPath, { force: true });
+    const webDb = new DatabaseSync(paths.webAccessPath);
+    webDb.exec(
+      'CREATE TABLE access(id INTEGER PRIMARY KEY, json TEXT NOT NULL, checksum TEXT NOT NULL); CREATE TABLE sessions(id TEXT PRIMARY KEY, digest TEXT NOT NULL);',
+    );
+    webDb
+      .prepare('INSERT INTO access VALUES (1, ?, ?)')
+      .run(
+        JSON.stringify({
+          policy: { mode: 'proxy', bind: '127.0.0.1', port: 8787, origin: 'https://tilde.example' },
+          owner: { salt: 's', hash: 'h' },
+        }),
+        'chk',
+      );
+    webDb.prepare('INSERT INTO sessions VALUES (?, ?)').run('sess-old', 'digest-old');
+    webDb.close();
+    await fs.chmod(paths.webAccessPath, 0o600);
+    await fs.writeFile(paths.webAccessMarkerPath, `"${'a'.repeat(64)}"`, { mode: 0o600 });
+  }
+}
+
+function readGenLabel(paths: RuntimePaths): { dataGen: string; configGen: string } {
+  const db = new DatabaseSync(paths.stateDbPath, { readOnly: true });
+  const row = db.prepare('SELECT label FROM gen WHERE id = 1').get() as { label: string };
+  db.close();
+  const cfg = JSON.parse(
+    // readFileSync via fs/promises isn't sync, use small helper below
+    '{}',
+  ) as { defaultProvider?: string };
+  return { dataGen: row.label, configGen: cfg.defaultProvider ?? '' };
+}
+
+async function readGenerationPair(paths: RuntimePaths): Promise<{ dataGen: string; configGen: string }> {
+  const { dataGen } = readGenLabel(paths);
+  const cfg = JSON.parse(await fs.readFile(paths.configPath, 'utf8')) as {
+    defaultProvider: string;
+  };
+  return { dataGen, configGen: cfg.defaultProvider.replace(/^provider-/, '') };
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe('checkSnapshot and restoreSnapshot', () => {
+  it('interrupted restore never serves anonymous traffic or replays work', async () => {
+    const { root: srcRoot, paths: srcPaths } = await makeEnv('tilde-restore-src-');
+    await seedGeneration(srcPaths, 'new', { withWebProxy: true });
+
+    // Add a completed plan to source so we verify no launch permits are ever restored.
+    const srcPlans = new PlanStore(srcPaths.runsDir);
+    const completed = await srcPlans.create({
+      conversationId: '1',
+      summary: 'Completed check',
+      requiresRoot: true,
+      steps: [{ kind: 'shell', command: 'echo ok' }],
+    });
+    await srcPlans.transition(completed.planId, 'pending', {
+      status: 'completed',
+      decision: 'proceed',
+      exitCode: 0,
+    });
+
+    const snapshotDir = path.join(srcRoot, 'snap-new');
+    await captureSnapshot(srcPaths, snapshotDir, 'backup');
+
+    // Target installation starts at generation 'old' with existing proxy sessions.
+    const { paths: dstPaths } = await makeEnv('tilde-restore-dst-');
+    await seedGeneration(dstPaths, 'old', { withWebProxy: true });
+
+    // 1. checkSnapshot makes zero writes to target installation.
+    const beforeDataFiles = (await fs.readdir(dstPaths.dataDir)).sort();
+    const beforeCfgFiles = (await fs.readdir(dstPaths.configDir)).sort();
+    const checked = await checkSnapshot(snapshotDir, dstPaths);
+    assert.equal(checked.mode, 'backup');
+    const afterDataFiles = (await fs.readdir(dstPaths.dataDir)).sort();
+    const afterCfgFiles = (await fs.readdir(dstPaths.configDir)).sort();
+    const checkWrites =
+      (JSON.stringify(beforeDataFiles) === JSON.stringify(afterDataFiles) ? 0 : 1) +
+      (JSON.stringify(beforeCfgFiles) === JSON.stringify(afterCfgFiles) ? 0 : 1);
+    assert.equal(checkWrites, 0);
+
+    // 2. Crash BETWEEN switching dataDir and configDir -> must never leave mixed state;
+    //    recovery restores coherent 'old' generation!
+    await assert.rejects(
+      () =>
+        restoreSnapshot(snapshotDir, dstPaths, {
+          onCrashBetweenDataAndConfig: () => {
+            throw new Error('CRASH_BETWEEN_ROOTS');
+          },
+        }),
+      /CRASH_BETWEEN_ROOTS/,
+    );
+
+    await recoverInterruptedRestore(dstPaths);
+    const afterRollback = await readGenerationPair(dstPaths);
+    assert.equal(afterRollback.dataGen, 'old');
+    assert.equal(afterRollback.configGen, 'old');
+
+    // 3. Clean restore switches BOTH roots coherently to 'new', invalidates web sessions,
+    //    sets web-restore-pending marker, and creates zero launch permits.
+    await restoreSnapshot(snapshotDir, dstPaths);
+    const afterRestore = await readGenerationPair(dstPaths);
+    assert.equal(afterRestore.dataGen, 'new');
+    assert.equal(afterRestore.configGen, 'new');
+
+    const visibleGenerations = [afterRollback.dataGen, afterRestore.dataGen];
+    assert.deepEqual(visibleGenerations, ['old', 'new']);
+
+    // Verify zero launch permits (.ready/.claimed/.sh) were restored.
+    const runFiles = await fs.readdir(dstPaths.runsDir).catch(() => [] as string[]);
+    const automaticLaunches = runFiles.filter(
+      (f) => f.endsWith('.ready') || f.endsWith('.claimed') || f.endsWith('.sh'),
+    ).length;
+    assert.equal(automaticLaunches, 0);
+
+    // Verify old web-access sessions are cleared and restore-pending requires host claim.
+    const webDbExists = await fs
+      .lstat(dstPaths.webAccessPath)
+      .then(() => true)
+      .catch(() => false);
+    const restoredWebSessions = webDbExists ? 1 : 0;
+    assert.equal(restoredWebSessions, 0);
+
+    const pendingClaim = await readWebRestorePending(dstPaths);
+    assert.ok(pendingClaim, 'Expected web-restore-pending marker after restoring proxy backup');
+    assert.equal(pendingClaim.requiresHostClaim, true);
+    assert.equal(pendingClaim.expectedPolicy?.mode, 'proxy');
+  });
+
+  it('rejects tampered digests, unrecognized files, symlinks, and path traversal in checkSnapshot', async () => {
+    const { root, paths } = await makeEnv('tilde-tamper-');
+    await seedGeneration(paths, 'clean');
+    const snap = path.join(root, 'snap');
+    await captureSnapshot(paths, snap, 'backup');
+
+    // 1. Extra unrecognized file inside snapshot -> rejected.
+    const extraPath = path.join(snap, 'data', 'rogue.txt');
+    await fs.writeFile(extraPath, 'rogue', { mode: 0o600 });
+    await assert.rejects(() => checkSnapshot(snap, paths), SnapshotValidationError);
+    await fs.unlink(extraPath);
+
+    // 2. Tampered file contents (digest mismatch) -> rejected.
+    const memPath = path.join(snap, 'data', 'memory.md');
+    const origMem = await fs.readFile(memPath, 'utf8');
+    await fs.writeFile(memPath, `${origMem}tampered`, { mode: 0o600 });
+    await assert.rejects(() => checkSnapshot(snap, paths), SnapshotValidationError);
+    await fs.writeFile(memPath, origMem, { mode: 0o600 });
+
+    // 3. Path traversal in manifest -> rejected.
+    const manifestPath = path.join(snap, 'manifest.json');
+    const manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8')) as {
+      files: Array<{ root: string; relativePath: string }>;
+    };
+    const origRel = manifest.files[0]!.relativePath;
+    manifest.files[0]!.relativePath = '../escape.txt';
+    await fs.writeFile(manifestPath, JSON.stringify(manifest), { mode: 0o600 });
+    await assert.rejects(() => checkSnapshot(snap, paths), SnapshotValidationError);
+    manifest.files[0]!.relativePath = origRel;
+    await fs.writeFile(manifestPath, JSON.stringify(manifest), { mode: 0o600 });
+
+    // 4. Symlink inside snapshot -> rejected.
+    const linkPath = path.join(snap, 'data', 'evil-link');
+    await fs.symlink('/etc/hosts', linkPath);
+    await assert.rejects(() => checkSnapshot(snap, paths), SnapshotValidationError);
+    await fs.unlink(linkPath);
+  });
+
+  it('recovers crash after preserve, crash before commit, and stays fenced on failed rollback', async () => {
+    const { root: srcRoot, paths: srcPaths } = await makeEnv('tilde-crash-src-');
+    await seedGeneration(srcPaths, 'new');
+    const snap = path.join(srcRoot, 'snap');
+    await captureSnapshot(srcPaths, snap, 'backup');
+
+    const { paths: dstPaths } = await makeEnv('tilde-crash-dst-');
+    await seedGeneration(dstPaths, 'old');
+
+    // Crash right after preserve -> journal fences startup; recovery restores coherent 'old'.
+    await assert.rejects(
+      () =>
+        restoreSnapshot(snap, dstPaths, {
+          onCrashAfterPreserve: () => {
+            throw new Error('CRASH_AFTER_PRESERVE');
+          },
+        }),
+      /CRASH_AFTER_PRESERVE/,
+    );
+    await assert.rejects(() => assertRestoreNotPending(dstPaths), RestoreInterruptedError);
+    const r1 = await recoverInterruptedRestore(dstPaths);
+    assert.equal(r1.recovered, true);
+    assert.equal(r1.action, 'rolled_back');
+    assert.deepEqual(await readGenerationPair(dstPaths), { dataGen: 'old', configGen: 'old' });
+    await assertRestoreNotPending(dstPaths);
+
+    // Crash right before commit -> recovery rolls back cleanly to coherent 'old'.
+    await assert.rejects(
+      () =>
+        restoreSnapshot(snap, dstPaths, {
+          onCrashBeforeCommit: () => {
+            throw new Error('CRASH_BEFORE_COMMIT');
+          },
+        }),
+      /CRASH_BEFORE_COMMIT/,
+    );
+    const r2 = await recoverInterruptedRestore(dstPaths);
+    assert.equal(r2.recovered, true);
+    assert.deepEqual(await readGenerationPair(dstPaths), { dataGen: 'old', configGen: 'old' });
+
+    // Failed rollback: crash between roots, then corrupt/delete dataPrevDir -> must fail closed and stay fenced.
+    await assert.rejects(
+      () =>
+        restoreSnapshot(snap, dstPaths, {
+          onCrashBetweenDataAndConfig: () => {
+            throw new Error('CRASH_FOR_FAILED_ROLLBACK');
+          },
+        }),
+      /CRASH_FOR_FAILED_ROLLBACK/,
+    );
+    const journal = JSON.parse(await fs.readFile(restoreJournalPath(dstPaths), 'utf8')) as {
+      dataPrevDir: string;
+    };
+    await fs.rm(journal.dataPrevDir, { recursive: true, force: true });
+
+    await assert.rejects(() => recoverInterruptedRestore(dstPaths), RestoreInterruptedError);
+    // Journal must remain in place so startup stays fenced.
+    await assert.rejects(() => assertRestoreNotPending(dstPaths), RestoreInterruptedError);
+  });
+});

@@ -7,7 +7,7 @@ import {
   type TildeEngine,
   type WorkspaceStore,
 } from '@tilde/core';
-import { createMemoryStore } from '@tilde/linux';
+import { assertRestoreNotPending, createMemoryStore } from '@tilde/linux';
 import { assertAvailable, resolveRuntimePaths } from '@tilde/protocol';
 import { acquireDaemonLock, type DaemonLock } from './lock.js';
 import { DAEMON_VERSION } from './rpc.js';
@@ -68,6 +68,7 @@ async function main(): Promise<void> {
 
   const paths = resolveRuntimePaths(process.env);
   await assertAvailable(paths);
+  await assertRestoreNotPending(paths);
 
   let lock: DaemonLock;
   try {
@@ -116,6 +117,7 @@ async function main(): Promise<void> {
 
   try {
     await assertAvailable(paths);
+    await assertRestoreNotPending(paths);
     await assertDaemonSocketAvailable(paths);
 
     // Check and open versioned workspace store before opening any other writable stores.

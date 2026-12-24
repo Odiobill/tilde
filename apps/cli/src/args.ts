@@ -19,6 +19,7 @@ export type CliCommand =
       json: boolean;
     })
   | { kind: 'backup'; directory: string; json: boolean }
+  | { kind: 'restore'; directory: string; check: boolean; json: boolean }
   | { kind: 'help'; topic?: string }
   | { kind: 'version' };
 
@@ -394,6 +395,33 @@ function parseBackup(args: string[]): CliCommand {
   };
 }
 
+function parseRestore(args: string[]): CliCommand {
+  const { values, positionals } = runParseArgs(
+    args,
+    {
+      check: { type: 'boolean' },
+      json: { type: 'boolean' },
+      help: { type: 'boolean', short: 'h' },
+    },
+    true,
+  );
+  if (values.help) {
+    return { kind: 'help', topic: 'restore' };
+  }
+  if (positionals.length === 0) {
+    throw new UsageError('restore requires a snapshot directory');
+  }
+  if (positionals.length > 1) {
+    throw new UsageError(`Unexpected argument "${positionals[1]}" for restore`);
+  }
+  return {
+    kind: 'restore',
+    directory: positionals[0]!,
+    check: Boolean(values.check),
+    json: Boolean(values.json),
+  };
+}
+
 function parseHelp(args: string[]): CliCommand {
   const { positionals } = runParseArgs(
     args,
@@ -424,6 +452,7 @@ const SUBCOMMAND_PARSERS: Record<string, (args: string[]) => CliCommand> = {
   daemon: parseDaemon,
   web: parseWeb,
   backup: parseBackup,
+  restore: parseRestore,
   help: parseHelp,
 };
 
@@ -580,6 +609,17 @@ const TOPIC_HELP: Record<string, string> = {
     '      --json               Emit JSON output',
     '  -h, --help               Show this help',
   ].join('\n'),
+  restore: [
+    'Usage: tilde restore [options] <directory>',
+    '',
+    'Check or restore a verified Tilde snapshot across data and config roots.',
+    'Explicit restore leaves web serving stopped and requires fresh host claim for network access.',
+    '',
+    'Options:',
+    '      --check              Validate snapshot integrity without modifying anything',
+    '      --json               Emit JSON output',
+    '  -h, --help               Show this help',
+  ].join('\n'),
 };
 
 export function helpText(topic?: string): string {
@@ -603,6 +643,7 @@ export function helpText(topic?: string): string {
     '  daemon [action]          Manage the background daemon (start|stop|status|foreground)',
     '  web [action]             Manage the local web UI bridge (start|stop|status)',
     '  backup <directory>       Create a verified private offline backup',
+    '  restore <directory>      Check or restore a verified Tilde snapshot',
     '  help [command]           Show help for a command',
     '',
     'Options:',

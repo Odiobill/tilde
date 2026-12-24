@@ -60,34 +60,65 @@ describe('upgrade fixture seeding', () => {
     await assert.rejects(() => seedRelease('v0.1.0', root), /Unsupported release tag/);
   });
 
-  it('refuses snapshotting a seeded fixture with an unresolved legacy interrupted plan until verified boot change', async () => {
-    const root = await makeTempRoot('tilde-v021-snap-');
-    await seedRelease('v0.2.1', root);
-    const { captureSnapshot, SnapshotBusyError, PlanStore } = await import(
+  it('refuses snapshotting a seeded fixture with an unresolved legacy interrupted plan until verified boot change for both v0.2.0 and v0.2.1', async () => {
+    const { captureSnapshot, checkSnapshot, restoreSnapshot, SnapshotBusyError, PlanStore } = await import(
       '../packages/linux/dist/index.js'
     );
     const { resolveRuntimePaths } = await import('../packages/protocol/dist/index.js');
     const { buildFixtureEnv } = await import('./upgrade-fixture.mjs');
-
-    const paths = resolveRuntimePaths(buildFixtureEnv(root));
-    const target = path.join(root, 'backup-out');
-
-    // Legacy interrupted plan lacks bootId -> blocks snapshot on current boot.
-    await assert.rejects(
-      () => captureSnapshot(paths, target, 'backup', { currentBootId: 'boot-1' }),
-      SnapshotBusyError,
+    const { createAuthManager, createConfigStore, createTildeEngine } = await import(
+      '../packages/core/dist/index.js'
     );
+    const { createMemoryStore } = await import('../packages/linux/dist/index.js');
 
-    // Quiesce checkpoint on boot-1, then after verified boot change to boot-2, snapshot succeeds.
-    const planStore = new PlanStore(paths.runsDir);
-    const interrupted = (await planStore.list()).find((p) => p.status === 'interrupted');
-    assert.ok(interrupted);
-    await planStore.recordQuiescedBootCheckpoint(interrupted.planId, 'boot-1');
+    for (const tag of ['v0.2.0', 'v0.2.1']) {
+      const root = await makeTempRoot(`tilde-${tag}-snap-`);
+      await seedRelease(tag, root);
 
-    const manifest = await captureSnapshot(paths, target, 'backup', {
-      currentBootId: 'boot-2',
-    });
-    assert.equal(manifest.mode, 'backup');
-    assert.equal(manifest.includesWebAccessState, false);
+      const paths = resolveRuntimePaths(buildFixtureEnv(root));
+      const target = path.join(root, 'backup-out');
+
+      // Legacy interrupted plan lacks bootId -> blocks snapshot on current boot.
+      await assert.rejects(
+        () => captureSnapshot(paths, target, 'backup', { currentBootId: 'boot-1' }),
+        SnapshotBusyError,
+      );
+
+      // Quiesce checkpoint on boot-1, then after verified boot change to boot-2, snapshot succeeds.
+      const planStore = new PlanStore(paths.runsDir);
+      const interrupted = (await planStore.list()).find((p) => p.status === 'interrupted');
+      assert.ok(interrupted);
+      await planStore.recordQuiescedBootCheckpoint(interrupted.planId, 'boot-1');
+
+      const manifest = await captureSnapshot(paths, target, 'backup', {
+        currentBootId: 'boot-2',
+      });
+      assert.equal(manifest.mode, 'backup');
+      assert.equal(manifest.includesWebAccessState, false);
+
+      // Restore the verified backup into a fresh isolated root and confirm both oldest & newest chats survive.
+      const restoredRoot = await makeTempRoot(`tilde-${tag}-restored-`);
+      const restoredPaths = resolveRuntimePaths(buildFixtureEnv(restoredRoot));
+      await checkSnapshot(target, restoredPaths);
+      await restoreSnapshot(target, restoredPaths, { currentBootId: 'boot-2' });
+
+      const cfg = createConfigStore(restoredPaths);
+      const eng = await createTildeEngine({
+        paths: restoredPaths,
+        config: cfg,
+        auth: createAuthManager({ paths: restoredPaths, config: cfg }),
+        memory: createMemoryStore(restoredPaths.memoryPath),
+        legacyPreflightVerified: true,
+      });
+      try {
+        await eng.start();
+        const convs = await eng.listConversations();
+        assert.equal(convs.length, 2, `${tag} should restore both oldest and newest chats`);
+        const titles = convs.map((c) => c.title).sort();
+        assert.deepEqual(titles, ['Newest synthetic chat', 'Oldest synthetic chat']);
+      } finally {
+        await eng.close();
+      }
+    }
   });
 });

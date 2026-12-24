@@ -57,6 +57,7 @@ async function withTempInstallEnv(fn) {
     const env = {
       ...process.env,
       HOME: homeDir,
+      XDG_DATA_HOME: path.join(homeDir, '.local', 'share'),
       XDG_CONFIG_HOME: path.join(homeDir, '.config'),
       PATH: `${fakeBin}:${path.dirname(process.execPath)}:${process.env.PATH ?? '/usr/bin:/bin'}`,
     };
@@ -218,6 +219,7 @@ test('--system-node fails clearly when system node is older than 22.19.0 without
     const env = {
       ...process.env,
       HOME: homeDir,
+      XDG_DATA_HOME: path.join(homeDir, '.local', 'share'),
       XDG_CONFIG_HOME: path.join(homeDir, '.config'),
       PATH: `${oldBin}:/usr/bin:/bin`,
       TILDE_NODE_DIST_URL: 'http://127.0.0.1:1',
@@ -273,6 +275,7 @@ test('fetches checksum-verified portable Node 22 when system node is v20 and reu
       const env = {
         ...process.env,
         HOME: homeDir,
+        XDG_DATA_HOME: path.join(homeDir, '.local', 'share'),
         XDG_CONFIG_HOME: path.join(homeDir, '.config'),
         PATH: `${oldBin}:/usr/bin:/bin`,
         TILDE_NODE_DIST_URL: `http://127.0.0.1:${port}`,
@@ -330,6 +333,7 @@ test('rejects portable Node tarball when SHA-256 checksum does not match', async
       const env = {
         ...process.env,
         HOME: homeDir,
+        XDG_DATA_HOME: path.join(homeDir, '.local', 'share'),
         XDG_CONFIG_HOME: path.join(homeDir, '.config'),
         PATH: '/usr/bin:/bin',
         TILDE_NODE_DIST_URL: `http://127.0.0.1:${port}`,
@@ -387,5 +391,17 @@ if [ "$*" = "web stop" ]; then rm -f "${tmpDir}/running"; fi
     assert.match(actions, /is-active --quiet tilde-web\.service.*web stop.*daemon-reload.*--user start tilde-web\.service/s);
     await fs.access(path.join(tmpDir, 'running'));
     assert.doesNotMatch(actions, / enable .*tilde-web|linger/);
+  });
+});
+
+test('install.sh refuses to bypass backup on a populated legacy 0.2.x data root', async () => {
+  await withTempInstallEnv(async ({ tmpDir, homeDir, prefixDir, env }) => {
+    const dataDir = path.join(homeDir, '.local', 'share', 'tilde');
+    await fs.mkdir(dataDir, { recursive: true, mode: 0o700 });
+    await fs.writeFile(path.join(dataDir, 'state.sqlite'), 'legacy-sqlite-placeholder', { mode: 0o600 });
+
+    const result = runInstall(['--prefix', prefixDir, '--no-systemd'], env);
+    assert.notEqual(result.status, 0, 'Expected installer to refuse upgrading populated legacy root without verified backup');
+    assert.match(result.stderr, /backup/i);
   });
 });

@@ -69,6 +69,28 @@ export {
   type SnapshotWebPolicySummary,
 } from './snapshot.js';
 export {
+  RESTORE_JOURNAL_FILENAME,
+  SUPPORTED_WORKSPACE_SCHEMA,
+  WEB_RESTORE_PENDING_FILENAME,
+  RestoreInterruptedError,
+  SnapshotValidationError,
+  WebRestoreClaimRequiredError,
+  assertRestoreNotPending,
+  checkSnapshot,
+  clearWebRestorePending,
+  readWebRestorePending,
+  recoverInterruptedRestore,
+  restoreJournalPath,
+  restoreSnapshot,
+  webRestorePendingPath,
+  type CheckSnapshotOptions,
+  type RecoverInterruptedRestoreResult,
+  type RestoreJournal,
+  type RestoreJournalPhase,
+  type RestoreSnapshotOptions,
+  type WebRestorePendingRecord,
+} from './restore.js';
+export {
   ElevationBroker,
   type ElevationBrokerOptions,
   type ExecutePlanOptions,

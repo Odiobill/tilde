@@ -1,5 +1,14 @@
 export { resolveWebPolicy, validateWebPolicy, type WebOptions, type WebPolicy } from './access-policy.js';
 export {
+  assertWebRestoreReady,
+  clearWebRestorePendingFile,
+  hasRestoreJournal,
+  hasWebRestorePending,
+  openAccessStore,
+  type AccessStore,
+  type OpenAccessStoreOptions,
+} from './access-store.js';
+export {
   createDesktopNotifier,
   type CreateDesktopNotifierOptions,
   type DesktopNotifier,

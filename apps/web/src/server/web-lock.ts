@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import { connect, createServer } from 'node:net';
 import { assertAvailable, ensurePrivateDir, type RuntimePaths } from '@tilde/protocol';
 import { readWebState, removeWebState } from './state-file.js';
-import type { AccessStore } from './access-store.js';
+import type { AccessStore, OpenAccessStoreOptions } from './access-store.js';
 
 export class WebBusyError extends Error {
   constructor() { super('Web gateway already running or being configured. Stop it first.'); }
@@ -134,12 +134,14 @@ export async function acquireWebLock(
 }
 
 export async function withStoppedWebStore<T>(
-  paths: RuntimePaths, action: (store: AccessStore) => T | Promise<T>,
+  paths: RuntimePaths,
+  action: (store: AccessStore) => T | Promise<T>,
+  options?: OpenAccessStoreOptions,
 ): Promise<T> {
   const release = await acquireWebLock(paths);
   try {
     const { openAccessStore } = await import('./access-store.js');
-    const store = await openAccessStore(paths);
+    const store = await openAccessStore(paths, undefined, options);
     try { return await action(store); } finally { store.close(); }
   } finally { await release(); }
 }

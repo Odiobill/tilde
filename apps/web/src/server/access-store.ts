@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
-import { lstatSync, readFileSync, writeFileSync } from 'node:fs';
+import { lstatSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { ensurePrivateDir, type RuntimePaths } from '@tilde/protocol';
 import { resolveWebPolicy, validateWebPolicy, type WebPolicy } from './access-policy.js';
@@ -45,7 +46,51 @@ function denied(): never {
   throw new Error('Invalid or expired credentials');
 }
 
-export async function openAccessStore(paths: RuntimePaths, clock: () => number = Date.now) {
+export interface OpenAccessStoreOptions {
+  /** Allow opening the store while explicitly reconfiguring web policy after a restore. */
+  allowRestoreReconfigure?: boolean;
+}
+
+export function hasRestoreJournal(paths: RuntimePaths): boolean {
+  return Boolean(lstatSync(path.join(paths.configDir, 'restore-journal.json'), { throwIfNoEntry: false }));
+}
+
+export function hasWebRestorePending(paths: RuntimePaths): boolean {
+  return Boolean(lstatSync(path.join(paths.configDir, 'web-restore-pending.json'), { throwIfNoEntry: false }));
+}
+
+export function clearWebRestorePendingFile(paths: RuntimePaths): void {
+  try {
+    unlinkSync(path.join(paths.configDir, 'web-restore-pending.json'));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw err;
+    }
+  }
+}
+
+export function assertWebRestoreReady(
+  paths: RuntimePaths,
+  options?: OpenAccessStoreOptions,
+): void {
+  if (hasRestoreJournal(paths)) {
+    throw new Error(
+      'RESTORE_INTERRUPTED: An interrupted restore is pending recovery. Refusing to serve web traffic.',
+    );
+  }
+  if (!options?.allowRestoreReconfigure && hasWebRestorePending(paths)) {
+    throw new Error(
+      'WEB_RESTORE_CLAIM_REQUIRED: Web access was cleared by restore. Reconfigure explicitly with --public-url, --bind --allow-insecure-http, or --local and claim ownership before starting.',
+    );
+  }
+}
+
+export async function openAccessStore(
+  paths: RuntimePaths,
+  clock: () => number = Date.now,
+  options?: OpenAccessStoreOptions,
+) {
+  assertWebRestoreReady(paths, options);
   const { webAccessPath: file, webAccessMarkerPath: marker } = paths;
   await ensurePrivateDir(paths.dataDir);
   await ensurePrivateDir(paths.configDir);

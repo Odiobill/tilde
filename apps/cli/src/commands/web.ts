@@ -7,7 +7,9 @@ import path from 'node:path';
 import { isPidAlive } from '@tilde/linux';
 import { assertAvailable, ensurePrivateDir, type RuntimePaths } from '@tilde/protocol';
 import {
+  clearWebRestorePendingFile,
   createWebBridgeServer,
+  hasWebRestorePending,
   resolveWebPolicy,
   type WebPolicy,
   withStoppedWebStore,
@@ -533,28 +535,44 @@ export function showClaimInstructions(ctx: CliContext, start: WebStart): void {
 // The child asserts this policy again under its own lock to catch intervening changes.
 export async function prepareWebStart(ctx: CliContext, cmd: WebCommand, managed = cmd.action === 'enable'): Promise<WebStart> {
   const requested = resolveWebPolicy(cmd);
+  const restorePending = hasWebRestorePending(ctx.paths);
+  const explicitPolicyChoice = Boolean(
+    cmd.local || cmd.publicUrl !== undefined || cmd.bind !== undefined,
+  );
+  if (restorePending && !explicitPolicyChoice) {
+    throw new Error(
+      'WEB_RESTORE_CLAIM_REQUIRED: Web access was cleared by restore. Reconfigure explicitly with --public-url, --bind --allow-insecure-http, or --local and claim ownership before starting.',
+    );
+  }
   if (cmd.local) ctx.stderr.write('Warning: remove any previous proxy before switching to local mode. Local access has no login.\n');
-  return withStoppedWebStore(ctx.paths, store => {
-    const revision = store.revision;
-    if (managed && requested.mode === 'local' && (cmd.local || store.policy.mode === 'local')) {
-      const port = cmd.port ?? (store.policy.port || 8787);
-      if (!port) throw new Error('Web service requires a stable port');
-      store.setPolicy(resolveWebPolicy({ port }));
-    } else if (cmd.local || requested.mode !== 'local') {
-      store.setPolicy(requested);
-    } else if (store.policy.mode !== 'local' &&
-      (cmd.bind !== undefined || (cmd.port !== undefined && cmd.port !== store.policy.port))) {
-      throw new Error('Options conflict with saved network settings. Supply full network options or explicitly use --local.');
-    }
-    const policy = store.policy;
-    if (policy.mode === 'direct') ctx.stderr.write(HTTP_WARNING);
-    if (policy.mode === 'local' || store.claimed) return { policy };
-    if (store.recovering) return { policy, pending: 'reset-password' };
-    if (store.revision !== revision && !cmd.json && interactive(ctx)) {
-      return { policy, code: store.issueCode('claim') };
-    }
-    return { policy, pending: 'setup-code' };
-  });
+  return withStoppedWebStore(
+    ctx.paths,
+    store => {
+      const revision = store.revision;
+      if (managed && requested.mode === 'local' && (cmd.local || store.policy.mode === 'local')) {
+        const port = cmd.port ?? (store.policy.port || 8787);
+        if (!port) throw new Error('Web service requires a stable port');
+        store.setPolicy(resolveWebPolicy({ port }));
+      } else if (cmd.local || requested.mode !== 'local') {
+        store.setPolicy(requested);
+      } else if (store.policy.mode !== 'local' &&
+        (cmd.bind !== undefined || (cmd.port !== undefined && cmd.port !== store.policy.port))) {
+        throw new Error('Options conflict with saved network settings. Supply full network options or explicitly use --local.');
+      }
+      if (restorePending) {
+        clearWebRestorePendingFile(ctx.paths);
+      }
+      const policy = store.policy;
+      if (policy.mode === 'direct') ctx.stderr.write(HTTP_WARNING);
+      if (policy.mode === 'local' || store.claimed) return { policy };
+      if (store.recovering) return { policy, pending: 'reset-password' };
+      if ((store.revision !== revision || restorePending) && !cmd.json && interactive(ctx)) {
+        return { policy, code: store.issueCode('claim') };
+      }
+      return { policy, pending: 'setup-code' };
+    },
+    restorePending ? { allowRestoreReconfigure: true } : undefined,
+  );
 }
 
 async function runForeground(
