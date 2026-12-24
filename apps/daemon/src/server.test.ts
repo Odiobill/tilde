@@ -1932,7 +1932,7 @@ describe('DaemonServer & tilde-agentd IPC', () => {
       assert.ok(health.capabilities!.includes('workspace.v1'));
 
       const wsStatus = await clientAfter.call<{ schema: number; phase: string }>('workspace.status');
-      assert.equal(wsStatus.schema, 1);
+      assert.ok(wsStatus.schema >= 2);
       assert.equal(wsStatus.phase, 'ready');
 
       await clientAfter.close();
@@ -2144,5 +2144,103 @@ describe('DaemonServer & tilde-agentd IPC', () => {
 
     await c1.close();
     await c2.close();
+  });
+
+  it('validates conversations.update over IPC with revision conflicts, search, and archive guards', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({ defaultProvider: 'faux-upd', defaultModel: 'faux-upd-model' });
+    const auth = createAuthManager({ paths, config });
+    const memory = createMemoryStore(paths.memoryPath);
+    const models = buildFauxModels('faux-upd', () => fauxAssistantMessage('done'));
+
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => models,
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    const server = createDaemonServer({ paths, engine, config, auth, memory });
+    serversToStop.push(server);
+    await server.start();
+
+    const client = await connectRpcClient(paths.socketPath);
+    const conv = await client.call<ConversationSummary>('conversations.create', {});
+    const page0 = await client.call<{
+      items: Array<ConversationSummary & { revision: string; pinnedAt?: string; archivedAt?: string }>;
+    }>('conversations.page', { filter: 'all' });
+    const row0 = page0.items.find((c) => c.id === conv.id);
+    assert.ok(row0?.revision);
+
+    // Reject empty title via RPC validation.
+    await assert.rejects(
+      () =>
+        client.call('conversations.update', {
+          conversationId: conv.id,
+          expectedRevision: row0.revision,
+          patch: { title: '   ' },
+        }),
+      (err: unknown) => {
+        assert.equal((err as { data?: { code?: string } }).data?.code, 'INVALID_PARAMS');
+        return true;
+      },
+    );
+
+    // Valid rename + pin over IPC.
+    const updated = await client.call<
+      ConversationSummary & { revision: string; pinnedAt?: string; archivedAt?: string }
+    >('conversations.update', {
+      conversationId: conv.id,
+      expectedRevision: row0.revision,
+      patch: { title: '  Nightly Backups  ', pinned: true },
+    });
+    assert.equal(updated.title, 'Nightly Backups');
+    assert.ok(updated.pinnedAt);
+    assert.notEqual(updated.revision, row0.revision);
+
+    // Stale revision returns REVISION_CONFLICT with currentRevision metadata.
+    await assert.rejects(
+      () =>
+        client.call('conversations.update', {
+          conversationId: conv.id,
+          expectedRevision: row0.revision,
+          patch: { pinned: false },
+        }),
+      (err: unknown) => {
+        const data = (err as { data?: { code?: string; currentRevision?: string } }).data;
+        assert.equal(data?.code, 'REVISION_CONFLICT');
+        assert.equal(data?.currentRevision, updated.revision);
+        return true;
+      },
+    );
+
+    // Archive and verify search excludes archived unless filter='archived'.
+    const archived = await client.call<
+      ConversationSummary & { revision: string; archivedAt?: string }
+    >('conversations.update', {
+      conversationId: conv.id,
+      expectedRevision: updated.revision,
+      patch: { archived: true },
+    });
+    assert.ok(archived.archivedAt);
+
+    const searchDefault = await client.call<{ items: ConversationSummary[] }>('conversations.page', {
+      query: 'nightly',
+    });
+    assert.equal(searchDefault.items.length, 0);
+
+    const searchArchived = await client.call<{ items: ConversationSummary[] }>('conversations.page', {
+      filter: 'archived',
+      query: 'nightly',
+    });
+    assert.equal(searchArchived.items.length, 1);
+    assert.equal(searchArchived.items[0]?.id, conv.id);
+
+    await client.close();
   });
 });

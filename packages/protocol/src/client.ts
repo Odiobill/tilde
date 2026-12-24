@@ -19,13 +19,22 @@ export interface DaemonClient {
 export class DaemonRpcError extends Error {
   readonly rpcCode: number;
   readonly code?: string;
+  readonly data?: Record<string, unknown>;
 
-  constructor(message: string, rpcCode: number, code?: string) {
+  constructor(
+    message: string,
+    rpcCode: number,
+    code?: string,
+    data?: Record<string, unknown>,
+  ) {
     super(message);
     this.name = 'DaemonRpcError';
     this.rpcCode = rpcCode;
     if (code !== undefined) {
       this.code = code;
+    }
+    if (data !== undefined) {
+      this.data = data;
     }
   }
 }
@@ -105,7 +114,8 @@ function createConnectedClient(socket: net.Socket): DaemonClient {
         const message =
           typeof raw.error.message === 'string' ? raw.error.message : 'Unknown RPC error';
         const code = extractRpcDataCode(raw.error.data);
-        pending.reject(new DaemonRpcError(message, rpcCode, code));
+        const data = isPlainObject(raw.error.data) ? raw.error.data : undefined;
+        pending.reject(new DaemonRpcError(message, rpcCode, code, data));
         return;
       }
 

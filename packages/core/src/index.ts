@@ -54,6 +54,17 @@ export {
   INLINE_TEXT_MAX_BYTES,
 } from './history.js';
 export {
+  ConversationArchivedError,
+  ConversationHasOpenWorkError,
+  InvalidPreferenceError,
+  RevisionConflictError,
+  createPreferencesStore,
+  initialPreferenceRevision,
+  validateAndTrimTitle,
+  type ConversationPreferencesRecord,
+  type PreferencesStore,
+} from './preferences.js';
+export {
   createWorkspaceProjector,
   deriveTaskFromPlans,
   type BackfillBatchItem,

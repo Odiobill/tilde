@@ -178,6 +178,9 @@ export interface ConversationSummary {
   providerId?: string;
   modelId?: string;
   contextRevision?: Revision;
+  revision?: Revision;
+  pinnedAt?: string;
+  archivedAt?: string;
   createdAt: string;
   updatedAt: string;
   lastMessagePreview?: string;

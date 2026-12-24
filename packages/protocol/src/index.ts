@@ -45,6 +45,7 @@ export {
   type ContentReadResult,
   type ContentRef,
   type ConversationPageFilter,
+  type ConversationRow,
   type ConversationSummaryPage,
   type ConversationsPageParams,
   type MessageRow,
@@ -65,14 +66,17 @@ export {
   type TildeRpcMethod,
   type TildeRpcMethods,
 } from './rpc-methods.js';
-export type {
-  Revision,
-  RpcExposure,
-  Stamp,
-  WorkspaceCheckpoint,
-  WorkspaceManifest,
-  WorkspaceMigrationPhase,
-  WorkspaceStatusInfo,
+export {
+  CURRENT_WORKSPACE_SCHEMA,
+  type ConversationUpdateParams,
+  type ConversationUpdatePatch,
+  type Revision,
+  type RpcExposure,
+  type Stamp,
+  type WorkspaceCheckpoint,
+  type WorkspaceManifest,
+  type WorkspaceMigrationPhase,
+  type WorkspaceStatusInfo,
 } from './workspace.js';
 export type {
   ActivityItem,

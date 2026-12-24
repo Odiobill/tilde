@@ -758,12 +758,28 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
         },
         (err: unknown) => {
           if (err instanceof DaemonRpcError) {
-            const errorObj: { code: number; message: string; data?: { code: string } } = {
+            const errorObj: {
+              code: number;
+              message: string;
+              data?: Record<string, string>;
+            } = {
               code: err.rpcCode,
               message: authStore.redact(err.message, extraSecrets),
             };
+            const safeData: Record<string, string> = {};
             if (err.code !== undefined) {
-              errorObj.data = { code: authStore.redact(err.code, extraSecrets) };
+              safeData.code = authStore.redact(err.code, extraSecrets);
+            }
+            if (err.data) {
+              for (const key of ['currentRevision', 'updatedAt', 'editedAt', 'contextRevision'] as const) {
+                const val = err.data[key];
+                if (typeof val === 'string' && val.length > 0) {
+                  safeData[key] = authStore.redact(val, extraSecrets);
+                }
+              }
+            }
+            if (Object.keys(safeData).length > 0) {
+              errorObj.data = safeData;
             }
             sendWsJson({ jsonrpc: '2.0', id, error: errorObj }, extraSecrets);
             return;

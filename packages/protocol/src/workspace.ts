@@ -1,3 +1,5 @@
+export const CURRENT_WORKSPACE_SCHEMA = 2;
+
 export type Revision = string;
 
 export interface Stamp {
@@ -31,3 +33,15 @@ export interface WorkspaceStatusInfo {
 }
 
 export type RpcExposure = 'browser' | 'socket_only';
+
+export interface ConversationUpdatePatch {
+  title?: string;
+  pinned?: boolean;
+  archived?: boolean;
+}
+
+export interface ConversationUpdateParams {
+  conversationId: string;
+  expectedRevision: Revision;
+  patch: ConversationUpdatePatch;
+}

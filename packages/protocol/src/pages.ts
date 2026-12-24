@@ -176,5 +176,11 @@ export interface TasksPageParams {
   limit?: number;
 }
 
-export type ConversationSummaryPage = Window<ConversationSummary>;
+export interface ConversationRow extends ConversationSummary {
+  revision: Revision;
+  pinnedAt?: string;
+  archivedAt?: string;
+}
+
+export type ConversationSummaryPage = Window<ConversationRow>;
 export type TaskRowPage = Window<TaskRow>;

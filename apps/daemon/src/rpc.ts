@@ -15,6 +15,7 @@ import {
   MAX_PAGE_ENVELOPE_BYTES,
   type ConnectionEvent,
   type ConversationPageFilter,
+  type ConversationUpdatePatch,
   type CustomProviderConfig,
   type DaemonEvent,
   type ElevationMode,
@@ -67,6 +68,7 @@ const ALLOWED_CUSTOM_PROVIDER_APIS = new Set<'openai-completions' | 'openai-resp
   'openai-completions',
   'openai-responses',
 ]);
+const ALLOWED_CONVERSATION_PATCH_KEYS = new Set(['title', 'pinned', 'archived']);
 const ALLOWED_CONFIG_KEYS = new Set([
   'defaultProvider',
   'defaultModel',
@@ -111,6 +113,7 @@ export const DAEMON_CAPABILITIES: readonly string[] = Object.freeze([
   'execution.evidence',
   'history.pages',
   'workspace.pages',
+  'workspace.preferences',
   'submissions.idempotent',
 ]);
 
@@ -414,14 +417,25 @@ function parseProbeEndpoints(raw: unknown): LocalProbeEndpoint[] | undefined {
   });
 }
 
-function extractErrorCode(err: unknown): string | undefined {
-  if (typeof err === 'object' && err !== null && 'code' in err) {
-    const code = (err as { code?: unknown }).code;
-    if (typeof code === 'string' && code.length > 0) {
-      return code;
+function extractErrorData(
+  err: unknown,
+  sensitiveInputs: readonly string[],
+): Record<string, unknown> | undefined {
+  if (typeof err !== 'object' || err === null) {
+    return undefined;
+  }
+  const rec = err as Record<string, unknown>;
+  const data: Record<string, unknown> = {};
+  if (typeof rec.code === 'string' && rec.code.length > 0) {
+    data.code = rec.code;
+  }
+  for (const key of ['currentRevision', 'updatedAt', 'editedAt', 'contextRevision'] as const) {
+    const val = rec[key];
+    if (typeof val === 'string' && val.length > 0) {
+      data[key] = redactSecrets(val, sensitiveInputs);
     }
   }
-  return undefined;
+  return Object.keys(data).length > 0 ? data : undefined;
 }
 
 function buildErrorResponse(
@@ -443,7 +457,7 @@ function buildErrorResponse(
 
   const rawMessage = err instanceof Error ? err.message : String(err);
   const safeMessage = redactSecrets(rawMessage, sensitiveInputs);
-  const errCode = extractErrorCode(err);
+  const errData = extractErrorData(err, sensitiveInputs);
 
   return {
     jsonrpc: '2.0',
@@ -451,7 +465,7 @@ function buildErrorResponse(
     error: {
       code: JSON_RPC_SERVER_ERROR,
       message: safeMessage,
-      ...(errCode !== undefined ? { data: { code: errCode } } : {}),
+      ...(errData !== undefined ? { data: errData } : {}),
     },
   };
 }
@@ -686,6 +700,54 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
           stamp: eventBroker.currentStamp(),
         },
       );
+    },
+    'conversations.update': async (params) => {
+      const obj = requiredParamsObject(params, 'conversations.update');
+      const conversationId = requireNonEmptyString(obj, 'conversationId', 'conversations.update');
+      const expectedRevision = requireNonEmptyString(
+        obj,
+        'expectedRevision',
+        'conversations.update',
+      );
+      if (!isPlainObject(obj.patch)) {
+        throw new InvalidRpcParamsError('conversations.update requires object "patch"');
+      }
+      const patchObj = obj.patch;
+      const patch: ConversationUpdatePatch = {};
+      for (const [key, value] of Object.entries(patchObj)) {
+        if (FORBIDDEN_KEYS.has(key) || !ALLOWED_CONVERSATION_PATCH_KEYS.has(key)) {
+          throw new InvalidRpcParamsError(`conversations.update unknown patch field "${key}"`);
+        }
+        if (key === 'title' && value !== undefined) {
+          if (typeof value !== 'string' || value.trim().length === 0) {
+            throw new InvalidRpcParamsError(
+              'conversations.update patch "title" must be a non-empty string',
+            );
+          }
+          patch.title = value;
+        } else if ((key === 'pinned' || key === 'archived') && value !== undefined) {
+          if (typeof value !== 'boolean') {
+            throw new InvalidRpcParamsError(
+              `conversations.update patch "${key}" must be a boolean`,
+            );
+          }
+          patch[key] = value;
+        }
+      }
+      if (
+        patch.title === undefined &&
+        patch.pinned === undefined &&
+        patch.archived === undefined
+      ) {
+        throw new InvalidRpcParamsError(
+          'conversations.update "patch" must include at least one of title, pinned, or archived',
+        );
+      }
+      return await deps.engine.updateConversation({
+        conversationId,
+        expectedRevision,
+        patch,
+      });
     },
     'conversations.create': async (params) => {
       const obj = optionalParamsObject(params, 'conversations.create');

@@ -5,6 +5,7 @@ import {
   MAX_PAGE_ENVELOPE_BYTES,
   MAX_PAGE_LIMIT,
   type ConversationPageFilter,
+  type ConversationRow,
   type ConversationsPageParams,
   type ConversationSummary,
   type PlanCheckPayload,
@@ -16,6 +17,7 @@ import {
   type Window,
 } from '@tilde/protocol';
 import { StaleCursorError, type OpaqueTokenCodec } from './content.js';
+import { initialPreferenceRevision } from './preferences.js';
 import type { WorkspaceStore } from './workspace.js';
 
 const PROJECTION_CHECKPOINT_NAME = 'workspace_projections';
@@ -28,6 +30,8 @@ interface ConversationsCursorPayload {
   filter: ConversationPageFilter;
   query: string;
   generation: string;
+  lastBucket: number;
+  lastSortTs: string;
   lastUpdatedAt: string;
   lastNumericId: number;
   exp: number;
@@ -63,7 +67,7 @@ export interface WorkspaceProjector {
     params: ConversationsPageParams,
     stamp: Stamp,
     options?: { envelopeBudgetBytes?: number },
-  ): Window<ConversationSummary>;
+  ): Window<ConversationRow>;
   pageTasks(
     params: TasksPageParams,
     stamp: Stamp,
@@ -198,37 +202,50 @@ function upsertConversationRowTx(
   plans: readonly PlanCheckPayload[],
 ): void {
   const { needsAttention, isActive } = deriveConversationFlags(summary, plans);
-  const existing = db
-    .prepare('SELECT pinned_at, archived_at FROM conversation_projections WHERE conversation_id = ?')
-    .get(summary.id) as { pinned_at?: string | null; archived_at?: string | null } | undefined;
+  const pref = db
+    .prepare(
+      `SELECT explicit_title, pending_title, pinned_at, archived_at, revision
+       FROM conversation_preferences
+       WHERE conversation_id = ?`,
+    )
+    .get(summary.id) as
+    | {
+        explicit_title: string | null;
+        pending_title: string | null;
+        pinned_at: string | null;
+        archived_at: string | null;
+        revision: string;
+      }
+    | undefined;
 
-  const rev = `conv:${summary.id}:${crypto
-    .createHash('sha256')
-    .update(JSON.stringify(summary))
-    .digest('hex')
-    .slice(0, 12)}`;
+  const effectiveTitle = pref?.pending_title ?? pref?.explicit_title ?? summary.title;
+  const pinnedAt = pref?.pinned_at ?? summary.pinnedAt ?? null;
+  const archivedAt = pref?.archived_at ?? summary.archivedAt ?? null;
+  const rev = pref?.revision ?? summary.revision ?? initialPreferenceRevision(summary.id);
+  const searchText = `${effectiveTitle}\n${summary.lastMessagePreview ?? ''}`.toLowerCase();
 
   db.prepare(
     `INSERT OR REPLACE INTO conversation_projections (
       conversation_id, numeric_id, title, status, provider_id, model_id,
       created_at, updated_at, last_message_preview, pinned_at, archived_at,
-      needs_attention, is_active, revision
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      needs_attention, is_active, revision, search_text
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     summary.id,
     numericConvId(summary.id),
-    summary.title,
+    effectiveTitle,
     summary.status,
     summary.providerId ?? null,
     summary.modelId ?? null,
     summary.createdAt,
     summary.updatedAt,
     summary.lastMessagePreview ?? null,
-    existing?.pinned_at ?? null,
-    existing?.archived_at ?? null,
+    pinnedAt,
+    archivedAt,
     needsAttention ? 1 : 0,
     isActive ? 1 : 0,
     rev,
+    searchText,
   );
 
   // Reconcile every plan row for this conversation so settled plans clear attention immediately
@@ -322,7 +339,7 @@ export function createWorkspaceProjector(
       params: ConversationsPageParams,
       stamp: Stamp,
       options?: { envelopeBudgetBytes?: number },
-    ): Window<ConversationSummary> {
+    ): Window<ConversationRow> {
       const filter: ConversationPageFilter = params.filter ?? 'all';
       const queryText = (params.query ?? '').trim().toLowerCase();
       const requestedLimit = params.limit ?? DEFAULT_CONVERSATIONS_PAGE_LIMIT;
@@ -336,6 +353,8 @@ export function createWorkspaceProjector(
       );
 
       const gen = ensureGeneration();
+      let afterBucket: number | undefined;
+      let afterSortTs: string | undefined;
       let afterUpdatedAt: string | undefined;
       let afterNumericId: number | undefined;
 
@@ -352,9 +371,33 @@ export function createWorkspaceProjector(
         ) {
           throw new StaleCursorError('Conversation page cursor is stale or mismatched');
         }
+        afterBucket = decoded.lastBucket;
+        afterSortTs = decoded.lastSortTs;
         afterUpdatedAt = decoded.lastUpdatedAt;
         afterNumericId = decoded.lastNumericId;
       }
+
+      const bucketExpr =
+        filter === 'all'
+          ? `CASE
+               WHEN needs_attention = 1 THEN 0
+               WHEN is_active = 1 THEN 1
+               WHEN pinned_at IS NOT NULL THEN 2
+               ELSE 3
+             END`
+          : filter === 'active'
+            ? `CASE WHEN needs_attention = 1 THEN 0 ELSE 1 END`
+            : '0';
+
+      const sortTsExpr =
+        filter === 'all'
+          ? `CASE
+               WHEN needs_attention = 0 AND is_active = 0 AND pinned_at IS NOT NULL THEN pinned_at
+               ELSE updated_at
+             END`
+          : filter === 'pinned'
+            ? 'pinned_at'
+            : 'updated_at';
 
       const rows = workspace.transaction((db) => {
         const clauses: string[] = [];
@@ -375,27 +418,62 @@ export function createWorkspaceProjector(
 
         if (queryText.length > 0) {
           clauses.push(
-            `(LOWER(title) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(last_message_preview, '')) LIKE ? ESCAPE '\\')`,
+            `COALESCE(search_text, LOWER(title) || char(10) || LOWER(COALESCE(last_message_preview, ''))) LIKE ? ESCAPE '\\'`,
           );
           const escaped = `%${queryText.replace(/[\\%_]/g, '\\$&')}%`;
-          bindings.push(escaped, escaped);
+          bindings.push(escaped);
         }
 
-        if (afterUpdatedAt !== undefined && afterNumericId !== undefined) {
-          clauses.push('(updated_at < ? OR (updated_at = ? AND numeric_id < ?))');
-          bindings.push(afterUpdatedAt, afterUpdatedAt, afterNumericId);
+        const keysetClauses: string[] = [];
+        const keysetBindings: Array<string | number> = [];
+        if (
+          afterBucket !== undefined &&
+          afterSortTs !== undefined &&
+          afterUpdatedAt !== undefined &&
+          afterNumericId !== undefined
+        ) {
+          keysetClauses.push(
+            `(sort_bucket > ?
+              OR (sort_bucket = ? AND sort_ts < ?)
+              OR (sort_bucket = ? AND sort_ts = ? AND updated_at < ?)
+              OR (sort_bucket = ? AND sort_ts = ? AND updated_at = ? AND numeric_id < ?))`,
+          );
+          keysetBindings.push(
+            afterBucket,
+            afterBucket,
+            afterSortTs,
+            afterBucket,
+            afterSortTs,
+            afterUpdatedAt,
+            afterBucket,
+            afterSortTs,
+            afterUpdatedAt,
+            afterNumericId,
+          );
         }
 
-        const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+        const baseWhereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+        const keysetWhereSql =
+          keysetClauses.length > 0 ? `WHERE ${keysetClauses.join(' AND ')}` : '';
         const sql = `
+          WITH ranked AS (
+            SELECT conversation_id, numeric_id, title, status, provider_id, model_id,
+                   created_at, updated_at, last_message_preview, pinned_at, archived_at,
+                   revision,
+                   ${bucketExpr} AS sort_bucket,
+                   ${sortTsExpr} AS sort_ts
+            FROM conversation_projections
+            ${baseWhereSql}
+          )
           SELECT conversation_id, numeric_id, title, status, provider_id, model_id,
-                 created_at, updated_at, last_message_preview
-          FROM conversation_projections
-          ${whereSql}
-          ORDER BY updated_at DESC, numeric_id DESC
+                 created_at, updated_at, last_message_preview, pinned_at, archived_at,
+                 revision, sort_bucket, sort_ts
+          FROM ranked
+          ${keysetWhereSql}
+          ORDER BY sort_bucket ASC, sort_ts DESC, updated_at DESC, numeric_id DESC
           LIMIT ?
         `;
-        return db.prepare(sql).all(...bindings, limit + 1) as Array<{
+        return db.prepare(sql).all(...bindings, ...keysetBindings, limit + 1) as Array<{
           conversation_id: string;
           numeric_id: number;
           title: string;
@@ -405,6 +483,11 @@ export function createWorkspaceProjector(
           created_at: string;
           updated_at: string;
           last_message_preview: string | null;
+          pinned_at: string | null;
+          archived_at: string | null;
+          revision: string;
+          sort_bucket: number;
+          sort_ts: string;
         }>;
       });
 
@@ -414,7 +497,7 @@ export function createWorkspaceProjector(
       const baseBytes = Buffer.byteLength(
         JSON.stringify({
           items: [],
-          later: 'x'.repeat(240),
+          later: 'x'.repeat(280),
           revision: gen,
           stamp,
           indexing,
@@ -422,16 +505,20 @@ export function createWorkspaceProjector(
         'utf8',
       );
       let usedBytes = baseBytes;
-      const items: ConversationSummary[] = [];
+      const items: ConversationRow[] = [];
+      let lastMeta: { bucket: number; sortTs: string; updatedAt: string; numericId: number } | undefined;
       let truncatedByBytes = false;
 
       for (const r of candidateRows) {
-        const item: ConversationSummary = {
+        const item: ConversationRow = {
           id: r.conversation_id,
           title: r.title,
           status: r.status,
+          revision: r.revision,
           ...(r.provider_id !== null ? { providerId: r.provider_id } : {}),
           ...(r.model_id !== null ? { modelId: r.model_id } : {}),
+          ...(r.pinned_at !== null ? { pinnedAt: r.pinned_at } : {}),
+          ...(r.archived_at !== null ? { archivedAt: r.archived_at } : {}),
           createdAt: r.created_at,
           updatedAt: r.updated_at,
           ...(r.last_message_preview !== null
@@ -444,19 +531,26 @@ export function createWorkspaceProjector(
           break;
         }
         items.push(item);
+        lastMeta = {
+          bucket: r.sort_bucket,
+          sortTs: r.sort_ts,
+          updatedAt: r.updated_at,
+          numericId: r.numeric_id,
+        };
         usedBytes += itemBytes;
       }
 
-      const lastItem = items[items.length - 1];
       const later =
-        lastItem && (hasMoreRaw || truncatedByBytes)
+        lastMeta && (hasMoreRaw || truncatedByBytes)
           ? codec.sign<ConversationsCursorPayload>({
               kind: 'conversations_cursor',
               filter,
               query: queryText,
               generation: gen,
-              lastUpdatedAt: lastItem.updatedAt,
-              lastNumericId: numericConvId(lastItem.id),
+              lastBucket: lastMeta.bucket,
+              lastSortTs: lastMeta.sortTs,
+              lastUpdatedAt: lastMeta.updatedAt,
+              lastNumericId: lastMeta.numericId,
             })
           : undefined;
 

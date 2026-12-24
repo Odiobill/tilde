@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
+  CURRENT_WORKSPACE_SCHEMA,
   MaintenanceError,
   UnsafePrivateDirError,
   type RuntimePaths,
@@ -12,7 +13,7 @@ import {
   type WorkspaceStatusInfo,
 } from '@tilde/protocol';
 
-export const WORKSPACE_SCHEMA_VERSION = 1;
+export const WORKSPACE_SCHEMA_VERSION = CURRENT_WORKSPACE_SCHEMA;
 
 export type WorkspaceErrorCode =
   | 'WORKSPACE_MISSING'
@@ -389,6 +390,26 @@ const MIGRATIONS: readonly MigrationDefinition[] = [
           context_revision TEXT NOT NULL,
           updated_at TEXT NOT NULL
         ) STRICT;
+      `);
+    },
+  },
+  {
+    version: 2,
+    name: 'conversation_preferences_and_search',
+    apply(db: DatabaseSync): void {
+      db.exec(`
+        CREATE TABLE conversation_preferences (
+          conversation_id TEXT PRIMARY KEY,
+          explicit_title TEXT,
+          pending_title TEXT,
+          pinned_at TEXT,
+          archived_at TEXT,
+          rev_seq INTEGER NOT NULL DEFAULT 0,
+          revision TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        ) STRICT;
+
+        ALTER TABLE conversation_projections ADD COLUMN search_text TEXT;
       `);
     },
   },

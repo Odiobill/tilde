@@ -54,8 +54,10 @@ import {
   type ContentReadParams,
   type ContentReadResult,
   type ConversationMessage,
+  type ConversationRow,
   type ConversationStatus,
   type ConversationSummary,
+  type ConversationUpdateParams,
   type ConversationsPageParams,
   type DaemonEvent,
   type ElevationMode,
@@ -95,6 +97,13 @@ import {
   readSingleEntry,
   type HistoryHelpers,
 } from './history.js';
+import {
+  ConversationArchivedError,
+  ConversationHasOpenWorkError,
+  createPreferencesStore,
+  initialPreferenceRevision,
+  type PreferencesStore,
+} from './preferences.js';
 import {
   createWorkspaceProjector,
   type BackfillOptions,
@@ -159,6 +168,8 @@ export interface CreateTildeEngineOptions {
   onAfterReserveBeforeSubmit?: () => void;
   /** Test-only injection hook invoked after Pi commits a submission and before workspace ack. */
   onAfterSubmitBeforeAck?: () => void;
+  /** Test-only injection hook invoked after persisting rename intent and before Pi meta commit. */
+  onAfterRenameIntentBeforeMetaCommit?: () => void;
 }
 
 export interface TildeEngine {
@@ -189,7 +200,8 @@ export interface TildeEngine {
   pageConversations(
     params?: ConversationsPageParams,
     options?: { envelopeBudgetBytes?: number; stamp?: Stamp },
-  ): Promise<Window<ConversationSummary>>;
+  ): Promise<Window<ConversationRow>>;
+  updateConversation(params: ConversationUpdateParams): Promise<ConversationRow>;
   pageTasks(
     params?: TasksPageParams,
     options?: { envelopeBudgetBytes?: number; stamp?: Stamp },
@@ -595,6 +607,7 @@ export async function createTildeEngine(
   let storage: Storage | undefined = options.storage;
   let workspace: WorkspaceStore | undefined;
   let projector: WorkspaceProjector | undefined;
+  let preferences: PreferencesStore | undefined;
   let submissions: SubmissionCoordinator | undefined;
   let ownsWorkspace = false;
   let harness: Harness | undefined;
@@ -774,7 +787,7 @@ export async function createTildeEngine(
     activeHarness: Harness,
     piId: ConversationId,
     knownPlans?: readonly PlanCheckPayload[],
-  ): Promise<ConversationSummary> {
+  ): Promise<ConversationRow> {
     const convId = String(piId);
     const [meta, agent, live, inbox, plans] = await Promise.all([
       activeHarness.snapshot(TildeMetaDoc, piId, BACKGROUND_CONTEXT),
@@ -791,14 +804,20 @@ export async function createTildeEngine(
       agent?.model?.provider,
       agent?.model?.modelId,
     );
+    const pref = preferences?.get(convId);
+    const title = pref?.pendingTitle ?? pref?.explicitTitle ?? meta?.title ?? 'New conversation';
+    const revision = pref?.revision ?? initialPreferenceRevision(convId);
 
     return {
       id: convId,
-      title: meta?.title ?? 'New conversation',
+      title,
       status,
+      revision,
       ...(agent?.model?.provider ? { providerId: agent.model.provider } : {}),
       ...(agent?.model?.modelId ? { modelId: agent.model.modelId } : {}),
       ...(contextRevision !== undefined ? { contextRevision } : {}),
+      ...(pref?.pinnedAt !== undefined ? { pinnedAt: pref.pinnedAt } : {}),
+      ...(pref?.archivedAt !== undefined ? { archivedAt: pref.archivedAt } : {}),
       createdAt: meta?.createdAt ?? fallbackNow,
       updatedAt: meta?.updatedAt ?? fallbackNow,
       ...(meta?.lastMessagePreview !== undefined
@@ -1717,6 +1736,7 @@ export async function createTildeEngine(
         ownsWorkspace = true;
       }
       projector = createWorkspaceProjector(workspace, tokenCodec);
+      preferences = createPreferencesStore(workspace);
       submissions = createSubmissionCoordinator(workspace);
 
       try {
@@ -1945,6 +1965,22 @@ export async function createTildeEngine(
           );
         }
 
+        // Reconcile any crash-interrupted rename intents back into Pi metadata before resuming.
+        for (const pending of preferences?.listPendingRenames() ?? []) {
+          const piId = parseConversationId(pending.conversationId);
+          if (piId === undefined) continue;
+          const conv = await openedHarness.conversation(piId, BACKGROUND_CONTEXT);
+          if (!conv) {
+            preferences?.clearPendingTitle(pending.conversationId, pending.pendingTitle);
+            continue;
+          }
+          await openedHarness.commit(async (tx) => {
+            const meta = await tx.doc(TildeMetaDoc, piId);
+            meta.title = pending.pendingTitle;
+          }, BACKGROUND_CONTEXT);
+          preferences?.clearPendingTitle(pending.conversationId, pending.pendingTitle);
+        }
+
         openedHarness.resume();
 
         const survivingPlans = await planStore.list();
@@ -2075,7 +2111,8 @@ export async function createTildeEngine(
       }
 
       const now = nowIso();
-      const title = convOptions?.title?.trim() || 'New conversation';
+      const explicitInitialTitle = convOptions?.title?.trim();
+      const title = explicitInitialTitle || 'New conversation';
 
       const conversation = await activeHarness.createConversation(
         {
@@ -2092,6 +2129,10 @@ export async function createTildeEngine(
         },
         BACKGROUND_CONTEXT,
       );
+
+      if (explicitInitialTitle && explicitInitialTitle.length > 0) {
+        preferences?.recordInitialExplicitTitle(String(conversation.id), explicitInitialTitle);
+      }
 
       await ensureObserved(conversation.id);
       const summary = await buildSummary(activeHarness, conversation.id, []);
@@ -2174,7 +2215,7 @@ export async function createTildeEngine(
     async pageConversations(
       params: ConversationsPageParams = {},
       pageOptions?: { envelopeBudgetBytes?: number; stamp?: Stamp },
-    ): Promise<Window<ConversationSummary>> {
+    ): Promise<Window<ConversationRow>> {
       assertStarted();
       if (!projector) {
         throw new Error('Workspace projector is not initialized');
@@ -2184,6 +2225,77 @@ export async function createTildeEngine(
         pageOptions?.stamp ?? { epoch, sequence: eventSequence },
         { envelopeBudgetBytes: pageOptions?.envelopeBudgetBytes },
       );
+    },
+
+    async updateConversation(params: ConversationUpdateParams): Promise<ConversationRow> {
+      const activeHarness = assertStarted();
+      const piId = parseConversationId(params.conversationId);
+      if (piId === undefined) {
+        throw new ConversationNotFoundError(params.conversationId);
+      }
+      if (!preferences || !submissions) {
+        throw new Error('Workspace preferences are not initialized');
+      }
+
+      return await submissions.serialize(params.conversationId, async () => {
+        const conversation = await activeHarness.conversation(piId, BACKGROUND_CONTEXT);
+        if (!conversation) {
+          throw new ConversationNotFoundError(params.conversationId);
+        }
+
+        if (params.patch.archived === true) {
+          const [live, inbox, plans] = await Promise.all([
+            activeHarness.snapshot(LiveDoc, piId, BACKGROUND_CONTEXT),
+            activeHarness.snapshot(InboxDoc, piId, BACKGROUND_CONTEXT),
+            planStore.list(params.conversationId),
+          ]);
+          if (live?.run !== undefined || (inbox?.items.length ?? 0) > 0) {
+            throw new ConversationHasOpenWorkError(
+              params.conversationId,
+              'a run or queued submission is active',
+            );
+          }
+          const openPlan = plans.find(
+            (p) =>
+              p.status === 'pending' ||
+              p.status === 'awaiting_elevation' ||
+              p.status === 'running' ||
+              (p.status === 'interrupted' &&
+                (p.outcomeState === 'unknown' || p.exitCode === null || p.exitCode === undefined)),
+          );
+          if (openPlan) {
+            throw new ConversationHasOpenWorkError(
+              params.conversationId,
+              `plan "${openPlan.planId}" is ${openPlan.status}`,
+            );
+          }
+        }
+
+        const updatedPref = preferences!.applyUpdate(
+          params.conversationId,
+          params.expectedRevision,
+          params.patch,
+        );
+
+        if (params.patch.title !== undefined && updatedPref.explicitTitle !== undefined) {
+          options.onAfterRenameIntentBeforeMetaCommit?.();
+          await activeHarness.commit(async (tx) => {
+            const meta = await tx.doc(TildeMetaDoc, piId);
+            meta.title = updatedPref.explicitTitle!;
+          }, BACKGROUND_CONTEXT);
+          preferences!.clearPendingTitle(params.conversationId, updatedPref.explicitTitle);
+        }
+
+        const plans = await planStore.list(params.conversationId);
+        const row = await buildSummary(activeHarness, piId, plans);
+        projector?.upsertConversation(row, plans);
+        emit({
+          type: 'conversation_updated',
+          conversation: row,
+          timestamp: nowIso(),
+        });
+        return row;
+      });
     },
 
     async pageTasks(
@@ -2476,6 +2588,10 @@ export async function createTildeEngine(
           );
         }
 
+        if (preferences?.isArchived(conversationId)) {
+          throw new ConversationArchivedError(conversationId);
+        }
+
         // Reserve (conversationId, requestId) before mutating model/metadata or submitting to Pi.
         if (requestId !== undefined && fingerprint !== undefined) {
           submissions!.reserve(conversationId, requestId, fingerprint);
@@ -2502,10 +2618,15 @@ export async function createTildeEngine(
 
         await ensureObserved(piId);
 
+        const hasExplicitTitle = preferences?.hasExplicitTitle(conversationId) ?? false;
         await activeHarness.commit(async (tx) => {
           const meta = await tx.doc(TildeMetaDoc, piId);
           meta.updatedAt = nowIso();
-          if (meta.title === 'New conversation' && meta.lastMessagePreview === undefined) {
+          if (
+            !hasExplicitTitle &&
+            meta.title === 'New conversation' &&
+            meta.lastMessagePreview === undefined
+          ) {
             const firstLine = content.trim().split(/\r?\n/, 1)[0];
             meta.title = truncatePreview(firstLine, 72) || meta.title;
           }

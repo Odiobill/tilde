@@ -34,9 +34,8 @@ describe('WorkspaceStore', () => {
   it('missing migrated workspace fails closed and private methods stay local', async () => {
     const { paths } = await makePaths();
 
-    // First open creates schema v1 and ready manifest.
+    // First open creates latest schema and ready manifest.
     const first = openWorkspace(paths);
-    assert.equal(first.schema, 1);
     assert.equal(first.schema, WORKSPACE_SCHEMA_VERSION);
     first.setRevision('workspace', 'rev-1');
     first.setCheckpoint({ name: 'conversations', cursor: 'c1', status: 'in_progress' });
@@ -44,7 +43,7 @@ describe('WorkspaceStore', () => {
 
     // Duplicate open is idempotent.
     const second = openWorkspace(paths);
-    assert.equal(second.schema, 1);
+    assert.equal(second.schema, WORKSPACE_SCHEMA_VERSION);
     assert.equal(second.getRevision('workspace'), 'rev-1');
     assert.equal(second.getCheckpoint('conversations')?.cursor, 'c1');
     second.close();
@@ -114,7 +113,7 @@ describe('WorkspaceStore', () => {
     await assert.rejects(() => fs.lstat(legacyPaths.workspaceDbPath), { code: 'ENOENT' });
 
     const migrated = openWorkspace(legacyPaths, { legacyPreflightVerified: true });
-    assert.equal(migrated.schema, 1);
+    assert.equal(migrated.schema, WORKSPACE_SCHEMA_VERSION);
     migrated.close();
 
     // 3. Active maintenance fence blocks opening writable workspace store.

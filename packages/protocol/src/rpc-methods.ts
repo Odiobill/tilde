@@ -17,6 +17,7 @@ import type {
 import type {
   ContentReadParams,
   ContentReadResult,
+  ConversationRow,
   ConversationsPageParams,
   MessageRow,
   MessagesPageParams,
@@ -26,7 +27,13 @@ import type {
   TasksPageParams,
   Window,
 } from './pages.js';
-import type { Revision, RpcExposure, Stamp, WorkspaceStatusInfo } from './workspace.js';
+import type {
+  ConversationUpdateParams,
+  Revision,
+  RpcExposure,
+  Stamp,
+  WorkspaceStatusInfo,
+} from './workspace.js';
 
 export interface TildeRpcMethods {
   health: {
@@ -120,7 +127,11 @@ export interface TildeRpcMethods {
   };
   'conversations.page': {
     params: ConversationsPageParams | undefined;
-    result: Window<ConversationSummary>;
+    result: Window<ConversationRow>;
+  };
+  'conversations.update': {
+    params: ConversationUpdateParams;
+    result: ConversationRow;
   };
   'conversations.create': {
     params: { title?: string; providerId?: string; modelId?: string } | undefined;
@@ -229,6 +240,7 @@ export const RPC_METHOD_EXPOSURE: Readonly<Record<TildeRpcMethod, RpcExposure>> 
   'memory.set': 'browser',
   'conversations.list': 'browser',
   'conversations.page': 'browser',
+  'conversations.update': 'browser',
   'conversations.create': 'browser',
   'conversations.get': 'browser',
   'messages.page': 'browser',

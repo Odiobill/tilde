@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
+  CURRENT_WORKSPACE_SCHEMA,
   acquireMaintenance,
   assertAvailable,
   ensurePrivateDir,
@@ -26,7 +27,7 @@ import {
 export const RESTORE_JOURNAL_FILENAME = 'restore-journal.json';
 export const WEB_RESTORE_PENDING_FILENAME = 'web-restore-pending.json';
 export const LEGACY_PREFLIGHT_VERIFIED_FILENAME = 'legacy-preflight-verified.json';
-export const SUPPORTED_WORKSPACE_SCHEMA = 1;
+export const SUPPORTED_WORKSPACE_SCHEMA = CURRENT_WORKSPACE_SCHEMA;
 
 export type RestoreJournalPhase =
   | 'staging'
