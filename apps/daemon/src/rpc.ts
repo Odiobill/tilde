@@ -800,9 +800,8 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
       if (!journal) {
         throw new MemoryRevisionNotFoundError(targetRevision);
       }
-      const revision = await journal.undoNotes(targetRevision, expectedRevision);
-      const snap = await journal.readNotes();
-      return { ok: true, revision, content: snap.content };
+      const undone = await journal.undoNotesWithContent(targetRevision, expectedRevision);
+      return { ok: true, revision: undone.revision, content: undone.content };
     },
     'memory.clearHistory': async (params) => {
       optionalParamsObject(params, 'memory.clearHistory');

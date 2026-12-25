@@ -146,4 +146,46 @@ describe('Destination resolution & endpoint fingerprinting (M3.3)', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it('fails closed on unconfigured non-keyless custom provider and strips raw credentials from malformed URLs (Review #10)', async () => {
+    const { paths } = await makePaths();
+    const config = createConfigStore(paths);
+    await config.update({
+      customProviders: [
+        {
+          id: 'needs-key',
+          name: 'Needs Key',
+          baseUrl: 'http://127.0.0.1:11434/v1',
+          api: 'openai-completions',
+          models: ['m1'],
+          keyless: false,
+        },
+      ],
+    });
+    const auth = createAuthManager({ paths, config, env: {} });
+    // Even if listProviders omits the provider entry, non-keyless custom provider must fail closed.
+    const fakeAuth = {
+      listProviders: async () => [],
+      getProviderEndpointInfo: auth.getProviderEndpointInfo.bind(auth),
+    } as unknown as typeof auth;
+
+    await assert.rejects(
+      () =>
+        resolveDestination({
+          providerId: 'needs-key',
+          modelId: 'm1',
+          config,
+          auth: fakeAuth,
+        }),
+      (err: unknown) =>
+        err instanceof DestinationUnavailableError && err.code === 'DESTINATION_UNAVAILABLE',
+    );
+
+    const malformed = computeEndpointId({
+      api: 'openai-completions',
+      baseUrl: 'not-a-url://user:topsecret@host/path?api_key=leak',
+    });
+    assert.equal(malformed.includes('topsecret'), false);
+    assert.equal(malformed.includes('leak'), false);
+  });
 });

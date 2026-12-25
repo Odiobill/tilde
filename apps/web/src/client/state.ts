@@ -660,12 +660,8 @@ function reduceEvent(state: WebAppState, event: TildeEvent): WebAppState {
     }
 
     case 'memory_updated': {
-      return {
-        ...state,
-        memoryRevision: event.revision,
-        memoryObservedAt: event.observedAt,
-        memoryOrigin: event.origin,
-      };
+      // Metadata-only event: do NOT advance state.memoryRevision while state.memory still holds old text.
+      return state;
     }
 
     case 'context_updated': {

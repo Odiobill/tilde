@@ -529,6 +529,29 @@ const MIGRATIONS: readonly MigrationDefinition[] = [
       `);
     },
   },
+  {
+    version: 8,
+    name: 'submission_dispatch_context',
+    apply(db: DatabaseSync): void {
+      db.exec(`
+        CREATE TABLE submission_dispatch_context (
+          conversation_id TEXT NOT NULL,
+          submission_id TEXT NOT NULL,
+          context_revision TEXT NOT NULL,
+          provider_id TEXT,
+          model_id TEXT,
+          endpoint_id TEXT,
+          memory_enabled INTEGER NOT NULL DEFAULT 1,
+          skills_enabled INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL,
+          PRIMARY KEY (conversation_id, submission_id)
+        ) STRICT;
+
+        CREATE INDEX idx_dispatch_ctx_conv
+          ON submission_dispatch_context (conversation_id, created_at DESC);
+      `);
+    },
+  },
 ];
 
 function readDbSchemaVersion(db: DatabaseSync): number {

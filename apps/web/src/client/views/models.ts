@@ -124,41 +124,94 @@ export function renderModels(
         })
       : null;
 
+  const profileNameInput = callbacks?.onSaveProfile
+    ? el(doc, 'input', {
+        className: 'input',
+        attrs: {
+          type: 'text',
+          'aria-label': 'Profile name',
+          placeholder: 'New profile name (e.g. Local Qwen)',
+        },
+        dataset: { field: 'model-profile-name' },
+      })
+    : null;
+
+  const saveProfileRow =
+    callbacks?.onSaveProfile && profileNameInput && selectedDecoded
+      ? el(
+          doc,
+          'div',
+          { className: 'model-profile-create', dataset: { panel: 'model-profile-create' } },
+          profileNameInput,
+          el(doc, 'button', {
+            className: 'btn btn-secondary',
+            attrs: { type: 'button' },
+            dataset: { action: 'save-profile' },
+            text: 'Save as profile',
+            on: {
+              click: () => {
+                const name = profileNameInput.value.trim();
+                const cur = decodeModelValue(modelSelect.value) ?? selectedDecoded;
+                if (!name || !cur) return;
+                const slug =
+                  name
+                    .toLowerCase()
+                    .replace(/[^a-z0-9]+/g, '-')
+                    .replace(/^-+|-+$/g, '') || 'profile';
+                callbacks.onSaveProfile?.({
+                  id: slug,
+                  name,
+                  providerId: cur.providerId,
+                  modelId: cur.modelId,
+                });
+                profileNameInput.value = '';
+              },
+            },
+          }),
+        )
+      : null;
+
   const profilesPanel =
-    profiles.length > 0
+    profiles.length > 0 || saveProfileRow
       ? el(
           doc,
           'div',
           { className: 'model-profiles-list', dataset: { panel: 'model-profiles' } },
           el(doc, 'h4', { className: 'section-subheading', text: 'Reusable profiles' }),
-          el(
-            doc,
-            'ul',
-            { className: 'model-profile-items' },
-            ...profiles.map((profile) =>
-              el(
+          profiles.length > 0
+            ? el(
                 doc,
-                'li',
-                { className: 'model-profile-item', dataset: { profileId: profile.id } },
-                el(doc, 'span', {
-                  className: 'model-profile-label',
-                  text: `${profile.name} · ${profile.providerId} / ${profile.modelId}${profile.effort ? ` (${profile.effort})` : ''}${profile.unavailable ? ` — Unavailable: ${profile.unavailableReason ?? 'check provider'}` : ''}`,
-                }),
-                callbacks?.onApplyProfile
-                  ? el(doc, 'button', {
-                      className: 'btn btn-secondary',
-                      attrs: {
-                        type: 'button',
-                        disabled: profile.unavailable ? true : undefined,
-                      },
-                      dataset: { action: 'apply-profile', profileId: profile.id },
-                      text: 'Use profile',
-                      on: { click: () => callbacks.onApplyProfile?.(profile) },
-                    })
-                  : null,
-              ),
-            ),
-          ),
+                'ul',
+                { className: 'model-profile-items' },
+                ...profiles.map((profile) =>
+                  el(
+                    doc,
+                    'li',
+                    { className: 'model-profile-item', dataset: { profileId: profile.id } },
+                    el(doc, 'span', {
+                      className: 'model-profile-label',
+                      text: `${profile.name} · ${profile.providerId} / ${profile.modelId}${profile.effort ? ` (${profile.effort})` : ''}${profile.unavailable ? ` — Unavailable: ${profile.unavailableReason ?? 'check provider'}` : ''}`,
+                    }),
+                    callbacks?.onApplyProfile
+                      ? el(doc, 'button', {
+                          className: 'btn btn-secondary',
+                          attrs: {
+                            type: 'button',
+                            disabled: profile.unavailable ? true : undefined,
+                          },
+                          dataset: { action: 'apply-profile', profileId: profile.id },
+                          text: 'Use profile',
+                          on: { click: () => callbacks.onApplyProfile?.(profile) },
+                        })
+                      : null,
+                  ),
+                ),
+              )
+            : el(doc, 'p', {
+                className: 'section-hint',
+                text: 'No saved profiles yet. Save the selected model below to reuse it for new chats.',
+              }),
+          saveProfileRow,
           el(doc, 'p', {
             className: 'section-hint',
             text: 'Editing a profile or default affects future conversations only; existing chats keep their reviewed destination.',

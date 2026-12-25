@@ -834,9 +834,21 @@ export function createWebBridgeServer(options: CreateWebBridgeServerOptions): We
               safeData.code = authStore.redact(err.code, extraSecrets);
             }
             if (err.data) {
-              for (const key of ['currentRevision', 'updatedAt', 'editedAt', 'contextRevision'] as const) {
+              for (const key of [
+                'currentRevision',
+                'updatedAt',
+                'editedAt',
+                'contextRevision',
+                'origin',
+                'observedAt',
+                'currentContent',
+                'proposedContent',
+              ] as const) {
                 const val = err.data[key];
-                if (typeof val === 'string' && val.length > 0) {
+                if (
+                  typeof val === 'string' &&
+                  (val.length > 0 || key === 'currentContent' || key === 'proposedContent')
+                ) {
                   safeData[key] = authStore.redact(val, extraSecrets);
                 }
               }

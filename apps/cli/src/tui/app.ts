@@ -848,6 +848,9 @@ export class TildeTuiApp {
       this.closeSwitcher();
       const prevProvider = this.state?.summary.providerId ?? '';
       const prevModel = this.state?.summary.modelId ?? '';
+      const hasToolResults = Boolean(
+        this.state?.messages.some((m) => (m.activities?.length ?? 0) > 0),
+      );
       const overlay = new ContextReviewOverlay(
         {
           conversationId,
@@ -857,6 +860,7 @@ export class TildeTuiApp {
           categories: [
             'machine_profile',
             ...(this.state && this.state.messages.length > 0 ? (['messages'] as const) : []),
+            ...(hasToolResults ? (['tool_results'] as const) : []),
             ...(latestCtx.memory ? (['shared_memory'] as const) : []),
             ...(latestCtx.skills ? (['skills'] as const) : []),
           ],
@@ -870,9 +874,7 @@ export class TildeTuiApp {
         {
           onStartNewChat: () => {
             this.closeSwitcher();
-            this.startNewConversation();
-            this.footer.setNotice('Started a new chat with no prior history copied.');
-            this.requestRender();
+            void this.startNewConversationWithDestination(latestCtx.destination);
           },
           onConfirmSwitch: () => {
             this.closeSwitcher();
@@ -1495,6 +1497,41 @@ export class TildeTuiApp {
     }
   }
 
+  private async startNewConversationWithDestination(dest: {
+    providerId?: string;
+    modelId?: string;
+  }): Promise<void> {
+    const client = this.client;
+    this.startNewConversation();
+    if (!client || this.exiting || this.reconnecting || !dest.providerId || !dest.modelId) {
+      this.footer.setNotice('Started a new chat with no prior history copied.');
+      this.requestRender();
+      return;
+    }
+    try {
+      const created = await client.call('conversations.create', {
+        providerId: dest.providerId,
+        modelId: dest.modelId,
+      });
+      if (this.exiting || this.client !== client) return;
+      this.state = initConversationState({
+        summary: created,
+        messages: [],
+        pendingPlans: [],
+      });
+      await this.draftController.loadConversation(created.id, created.contextRevision);
+      this.syncHeader();
+      this.syncView();
+      this.footer.setNotice(
+        `Started a new chat on ${dest.providerId} / ${dest.modelId} (no prior history copied).`,
+      );
+      this.requestRender();
+    } catch (err) {
+      this.footer.setNotice(`Could not start new chat: ${errorMessage(err)}`);
+      this.requestRender();
+    }
+  }
+
   private async handleModelsSlashCommand(arg: string): Promise<void> {
     const client = this.client;
     if (!client || this.exiting || this.reconnecting) {
@@ -1533,9 +1570,7 @@ export class TildeTuiApp {
           {
             onStartNewChat: () => {
               this.closeSwitcher();
-              this.startNewConversation();
-              this.footer.setNotice('Started a new chat with zero copied history.');
-              this.requestRender();
+              void this.startNewConversationWithDestination(preview.to);
             },
             onConfirmSwitch: () => {
               this.closeSwitcher();
@@ -1577,20 +1612,55 @@ export class TildeTuiApp {
         return;
       }
 
+      if (arg.startsWith('fav ') || arg.startsWith('unfav ')) {
+        const enabled = arg.startsWith('fav ');
+        const parts = arg.slice(enabled ? 4 : 6).trim().split(/\s+/);
+        const providerId = parts[0];
+        const modelId = parts[1];
+        if (!providerId || !modelId) {
+          this.footer.setNotice('Usage: /models fav|unfav <provider> <model>');
+          this.requestRender();
+          return;
+        }
+        await client.call('models.favorite', { providerId, modelId, enabled });
+        this.footer.setNotice(
+          `${enabled ? 'Favorited' : 'Unfavorited'} ${providerId} / ${modelId}.`,
+        );
+        this.requestRender();
+        return;
+      }
+
+      if (arg.startsWith('use ')) {
+        const profileId = arg.slice('use '.length).trim();
+        if (!profileId) {
+          this.footer.setNotice('Usage: /models use <profileId>');
+          this.requestRender();
+          return;
+        }
+        const summary = await client.call('conversations.create', { profileId });
+        if (this.exiting || this.client !== client) return;
+        await this.loadConversation(summary.id);
+        this.footer.setNotice(
+          `Started chat with profile "${profileId}" (${summary.providerId ?? 'default'} / ${summary.modelId ?? 'default'}).`,
+        );
+        this.requestRender();
+        return;
+      }
+
       const [profiles, favorites] = await Promise.all([
         client.call('models.profiles', {}).catch(() => []),
         client.call('models.favorites', {}).catch(() => []),
       ]);
       const profileSummary =
         profiles.length > 0
-          ? profiles.map((p) => `${p.name}${p.unavailable ? ' (unavailable)' : ''}`).join(', ')
+          ? profiles.map((p) => `${p.name} [${p.id}]${p.unavailable ? ' (unavailable)' : ''}`).join(', ')
           : 'none';
       const favSummary =
         favorites.length > 0
           ? favorites.map((f) => `${f.providerId}/${f.modelId}`).join(', ')
           : 'none';
       this.footer.setNotice(
-        `Profiles: ${profileSummary} · Favorites: ${favSummary} · Usage/cost: Unavailable · /models switch <provider> <model>`,
+        `Profiles: ${profileSummary} · Favorites: ${favSummary} · Usage/cost: Unavailable · /models switch|use|fav|unfav`,
       );
       this.requestRender();
     } catch (err) {

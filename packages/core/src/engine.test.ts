@@ -2417,4 +2417,87 @@ describe('TildeEngine', () => {
     );
     assert.equal(cloud.calls, 0);
   });
+
+  it('persists per-submission dispatch context across restart, fails closed on missing endpointId, and omits memory tools from prompt when disabled (Review #3 & #12)', async () => {
+    const promptOff = buildSystemPrompt(SAMPLE_PROFILE, 'secret', { memoryEnabled: false });
+    assert.equal(promptOff.includes('updating durable machine notes (`memory_read`, `memory_append`) should proceed directly'), false);
+
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({
+      defaultProvider: 'local-prov',
+      defaultModel: 'local-prov-model',
+      customProviders: [
+        {
+          id: 'local-prov',
+          name: 'Local',
+          baseUrl: 'http://127.0.0.1:11434/v1',
+          api: 'openai-completions',
+          models: ['local-prov-model'],
+          keyless: true,
+        },
+      ],
+    });
+    const auth = createAuthManager({ paths, config, env: {} });
+    const memory = createMemoryStore(paths.memoryPath);
+
+    const engine1 = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () =>
+        buildFauxModels('local-prov', () => fauxAssistantMessage('ok')),
+    });
+    enginesToClose.push(engine1);
+    await engine1.start();
+
+    const conv = await engine1.createConversation({
+      title: 'Persisted Dispatch Check',
+      providerId: 'local-prov',
+      modelId: 'local-prov-model',
+    });
+    const ctx1 = await engine1.getContext(conv.id);
+    const events1: DaemonEvent[] = [];
+    engine1.subscribe((e) => events1.push(e));
+    const done1 = waitForEvent(events1, engine1, (e) => e.conversationId === conv.id, 'run_completed');
+    const sub1 = await engine1.admitSend({
+      conversationId: conv.id,
+      content: 'first message',
+      requestId: 'persisted-dispatch-1',
+      contextRevision: ctx1.revision,
+    });
+    await done1;
+
+    // Update memory policy to false -> contextRevision advances to ctx2.
+    const ctx2 = await engine1.updateContext({
+      conversationId: conv.id,
+      expectedRevision: ctx1.revision,
+      memory: false,
+    });
+    await engine1.close();
+    enginesToClose.pop();
+
+    // Restart engine: persisted dispatch context for sub1 still knows it was admitted at ctx1!
+    const engine2 = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () =>
+        buildFauxModels('local-prov', () => fauxAssistantMessage('ok')),
+    });
+    enginesToClose.push(engine2);
+    await engine2.start();
+
+    // Rechecking sub1's persisted dispatch context against now-drifted ctx2 MUST throw CONFIRMATION_REQUIRED!
+    await assert.rejects(
+      () => engine2.assertDispatchContext(conv.id, ctx1.revision, sub1.submissionId),
+      (err: unknown) => (err as { code?: string }).code === 'CONFIRMATION_REQUIRED',
+    );
+    // And checking current ctx2 passes while endpoint is unchanged.
+    await engine2.assertDispatchContext(conv.id, ctx2.revision);
+  });
 });

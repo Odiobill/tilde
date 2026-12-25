@@ -1180,18 +1180,23 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
     return !destroyed && revision === refreshRevision;
   };
 
-  const handleNewConversation = async (): Promise<void> => {
+  const handleNewConversation = async (override?: {
+    providerId?: string;
+    modelId?: string;
+    profileId?: string;
+  }): Promise<void> => {
     const prevKey = store.getState().activeConversationId ?? activeProvisionalKey;
     if (prevKey) {
       await draftController.flush(prevKey);
     }
     const { config } = store.getState();
-    const providerId = config?.defaultProvider;
-    const modelId = config?.defaultModel;
+    const providerId = override?.providerId || config?.defaultProvider;
+    const modelId = override?.modelId || config?.defaultModel;
     try {
       const summary = await transport.call('conversations.create', {
         providerId,
         modelId,
+        ...(override?.profileId ? { profileId: override.profileId } : {}),
       });
       if (destroyed) {
         return;
@@ -1204,6 +1209,16 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
       });
       store.dispatch({ type: 'rail_set', open: false });
       await draftController.loadConversation(summary.id, summary.contextRevision);
+      if (capabilities.raw.includes('context.policy')) {
+        void transport
+          .call('context.get', { conversationId: summary.id })
+          .then((ctx) => {
+            if (!destroyed && store.getState().activeConversationId === summary.id) {
+              store.dispatch({ type: 'context_loaded', context: ctx });
+            }
+          })
+          .catch(() => undefined);
+      }
       syncActiveDraftToComposer();
       focusComposer();
     } catch {
@@ -1337,16 +1352,13 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
         onStartNewChat: () => {
           contextReview = undefined;
           renderContextReviewSlot();
-          // Start a brand-new conversation copying ZERO prior messages, tool results, or drafts.
+          // Start a brand-new conversation on the reviewed destination copying ZERO prior history or drafts.
           const dest = activeReview.to;
-          void handleNewConversation();
-          if (dest.providerId && dest.modelId) {
-            store.dispatch({
-              type: 'model_selected',
-              providerId: dest.providerId,
-              modelId: dest.modelId,
-            });
-          }
+          void handleNewConversation(
+            dest.providerId && dest.modelId
+              ? { providerId: dest.providerId, modelId: dest.modelId }
+              : undefined,
+          );
         },
         onConfirmSwitch: () => {
           if (activeReview.token) {
@@ -1368,7 +1380,14 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
               })
               .catch((err: unknown) => {
                 if (destroyed) return;
-                contextReview = { ...activeReview, busy: false, error: errorMessage(err) };
+                // Token was single-use/consumed on failure; require a fresh previewSwitch before retry.
+                contextReview = {
+                  ...activeReview,
+                  token: undefined,
+                  needsRefresh: true,
+                  busy: false,
+                  error: errorMessage(err),
+                };
                 renderContextReviewSlot();
               });
             return;
@@ -1387,6 +1406,16 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
             renderContextReviewSlot();
           }
         },
+        onRefreshReview: () => {
+          const dest = activeReview.to;
+          if (dest.providerId && dest.modelId) {
+            void startReviewedModelSwitch(
+              activeReview.conversationId,
+              dest.providerId,
+              dest.modelId,
+            );
+          }
+        },
         onCancel: () => {
           contextReview = undefined;
           renderContextReviewSlot();
@@ -1397,23 +1426,37 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
 
   const openStaleContextReview = async (conversationId: string): Promise<void> => {
     try {
+      const prevState = store.getState();
+      const prevEndpointId = prevState.activeContext?.destination.endpointId ?? '';
       const latestCtx = await transport.call('context.get', { conversationId });
       if (destroyed) return;
       const curState = store.getState();
       const summary = curState.conversations.find((c) => c.id === conversationId);
+      const hasTools = curState.messages.some(
+        (m) => m.role === 'tool' || (m.activities && m.activities.length > 0),
+      );
       store.dispatch({ type: 'context_loaded', context: latestCtx });
       contextReview = {
         conversationId,
         conversationTitle: summary?.title,
         from: {
-          providerId: curState.selectedProviderId ?? summary?.providerId ?? '',
-          modelId: curState.selectedModelId ?? summary?.modelId ?? '',
-          endpointId: '',
+          providerId:
+            prevState.activeContext?.destination.providerId ??
+            curState.selectedProviderId ??
+            summary?.providerId ??
+            '',
+          modelId:
+            prevState.activeContext?.destination.modelId ??
+            curState.selectedModelId ??
+            summary?.modelId ??
+            '',
+          endpointId: prevEndpointId,
         },
         to: latestCtx.destination,
         categories: [
           'machine_profile',
           ...(curState.messages.length > 0 ? (['messages'] as const) : []),
+          ...(hasTools ? (['tool_results'] as const) : []),
           ...(latestCtx.memory ? (['shared_memory'] as const) : []),
           ...(latestCtx.skills ? (['skills'] as const) : []),
         ],
@@ -1757,6 +1800,11 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
       }
     },
     onSelectModel: (providerId, modelId) => {
+      const curSt = store.getState();
+      if (curSt.activeConversationId && capabilities.raw.includes('models.review')) {
+        void startReviewedModelSwitch(curSt.activeConversationId, providerId, modelId);
+        return;
+      }
       store.dispatch({ type: 'model_selected', providerId, modelId });
     },
   });
@@ -2055,7 +2103,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
                 renderSettingsSlot(store.getState());
               })
               .catch((err: unknown) => {
-                memoryError = errorMessage(err);
+                handleMemoryMutationError(err, '');
                 section = 'Machine & memory';
                 store.dispatch({ type: 'settings_set', open: true });
                 renderSettingsSlot(store.getState());
@@ -2119,6 +2167,36 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
     } else {
       scrollRegion.scrollTop = followEnd ? scrollRegion.scrollHeight : top;
     }
+  };
+
+  const handleMemoryMutationError = (err: unknown, proposedContent: string): void => {
+    const errObj = err as { code?: string; data?: Record<string, unknown> } | undefined;
+    const code =
+      errObj?.code ?? (typeof errObj?.data?.code === 'string' ? errObj.data.code : undefined);
+    if (code === 'REVISION_CONFLICT') {
+      const data = errObj?.data ?? {};
+      const currentContent =
+        typeof data.currentContent === 'string'
+          ? data.currentContent
+          : store.getState().memory;
+      const currentRevision =
+        typeof data.currentRevision === 'string' ? data.currentRevision : '';
+      memoryConflict = {
+        currentRevision,
+        currentContent,
+        proposedContent:
+          typeof data.proposedContent === 'string' ? data.proposedContent : proposedContent,
+      };
+      if (currentRevision.length > 0) {
+        store.dispatch({
+          type: 'memory_updated',
+          content: currentContent,
+          revision: currentRevision,
+        });
+      }
+      return;
+    }
+    memoryError = errorMessage(err);
   };
 
   let security: HTMLElement | undefined;
@@ -2204,30 +2282,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
                 });
               })
               .catch((err: unknown) => {
-                const errObj = err as { code?: string; data?: Record<string, unknown> } | undefined;
-                const code = errObj?.code ?? (typeof errObj?.data?.code === 'string' ? errObj.data.code : undefined);
-                if (code === 'REVISION_CONFLICT') {
-                  const data = errObj?.data ?? {};
-                  memoryConflict = {
-                    currentRevision:
-                      typeof data.currentRevision === 'string' ? data.currentRevision : '',
-                    currentContent:
-                      typeof data.currentContent === 'string' ? data.currentContent : '',
-                    proposedContent: content,
-                  };
-                  if (typeof data.currentRevision === 'string') {
-                    store.dispatch({
-                      type: 'memory_updated',
-                      content:
-                        typeof data.currentContent === 'string'
-                          ? data.currentContent
-                          : store.getState().memory,
-                      revision: data.currentRevision,
-                    });
-                  }
-                } else {
-                  memoryError = errorMessage(err);
-                }
+                handleMemoryMutationError(err, content);
               })
               .finally(() => {
                 memorySaving = false;
@@ -2279,7 +2334,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
                 });
               })
               .catch((err: unknown) => {
-                memoryError = errorMessage(err);
+                handleMemoryMutationError(err, '');
               })
               .finally(() => {
                 memorySaving = false;
@@ -2353,7 +2408,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
                 });
               })
               .catch((err: unknown) => {
-                memoryError = errorMessage(err);
+                handleMemoryMutationError(err, '');
               })
               .finally(() => {
                 memorySaving = false;
@@ -2421,11 +2476,22 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
             renderSettingsSlot(store.getState());
             void transport
               .call('profile.refresh', undefined)
-              .then((profile) => {
+              .then(async (profile) => {
                 if (destroyed) {
                   return;
                 }
                 store.dispatch({ type: 'profile_updated', profile });
+                // Re-fetch memory.get so dated profileConflicts reflect the refreshed profile.
+                const mem = await transport.call('memory.get', undefined).catch(() => undefined);
+                if (destroyed || !mem) return;
+                store.dispatch({
+                  type: 'memory_updated',
+                  content: mem.content,
+                  revision: mem.revision,
+                  observedAt: mem.observedAt,
+                  origin: mem.origin,
+                  profileConflicts: mem.profileConflicts ?? [],
+                });
               })
               .catch(() => undefined)
               .finally(() => {
@@ -2462,14 +2528,22 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
               void startReviewedModelSwitch(activeId, profile.providerId, profile.modelId);
               return;
             }
+            store.dispatch({ type: 'settings_set', open: false });
+            void handleNewConversation({
+              providerId: profile.providerId,
+              modelId: profile.modelId,
+              profileId: profile.id,
+            });
+          },
+          onSaveProfile: (input) => {
+            const existing = (store.getState().modelProfiles ?? []).find((p) => p.id === input.id);
+            const expectedRevision = existing?.revision ?? `profile:${input.id}:0`;
             void transport
-              .call('config.update', {
-                defaultProvider: profile.providerId,
-                defaultModel: profile.modelId,
-              })
-              .then((updated) => {
+              .call('models.saveProfile', { profile: input, expectedRevision })
+              .then(() => transport.call('models.profiles', {}))
+              .then((profiles) => {
                 if (destroyed) return;
-                store.dispatch({ type: 'config_updated', config: updated });
+                store.dispatch({ type: 'models_meta_updated', profiles });
                 renderSettingsSlot(store.getState());
               })
               .catch(() => undefined);

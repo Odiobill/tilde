@@ -40,6 +40,13 @@ export interface SettingsCallbacks extends ProvidersCallbacks {
   onSelectDefaultModel(providerId: string, modelId: string): void;
   onToggleFavorite?(providerId: string, modelId: string, enabled: boolean): void;
   onApplyProfile?(profile: ModelProfile): void;
+  onSaveProfile?(input: {
+    id: string;
+    name: string;
+    providerId: string;
+    modelId: string;
+    memoryDefault?: boolean;
+  }): void;
   onRerunSetup(): void;
   onSelectTheme(theme: ThemePreference): void;
   onEnableNotifications(): void;
@@ -220,6 +227,7 @@ export function renderSettingsDrawer(
     renderModels(doc, state, callbacks.onSelectDefaultModel, {
       onToggleFavorite: callbacks.onToggleFavorite,
       onApplyProfile: callbacks.onApplyProfile,
+      onSaveProfile: callbacks.onSaveProfile,
     }),
   );
 

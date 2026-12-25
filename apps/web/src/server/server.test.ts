@@ -1081,3 +1081,51 @@ it('missing migrated workspace fails closed and private methods stay local', asy
 
   ws.close();
 });
+
+it('preserves memory REVISION_CONFLICT currentContent and proposedContent across the WebSocket gateway (Review #1)', async () => {
+  const { server } = await setupServer({
+    handler: async (_conn, method) => {
+      if (method === 'memory.set') {
+        throw new DaemonRpcError(
+          'REVISION_CONFLICT: memory.md changed externally',
+          -32000,
+          'REVISION_CONFLICT',
+          {
+            code: 'REVISION_CONFLICT',
+            currentRevision: 'mem:9:ext',
+            currentContent: '# External disk text\n',
+            proposedContent: '',
+            origin: 'external',
+            observedAt: '2026-12-25T08:10:00.000Z',
+          },
+        );
+      }
+      return { ok: true };
+    },
+  });
+  const { ws } = await openRawWs(server.port, {
+    Host: `127.0.0.1:${server.port}`,
+    Origin: `http://127.0.0.1:${server.port}`,
+    'Sec-Fetch-Site': 'same-origin',
+  });
+  assert.ok(ws);
+
+  ws.sendJson({
+    jsonrpc: '2.0',
+    id: 401,
+    method: 'memory.set',
+    params: { content: '', expectedRevision: 'mem:8:old' },
+  });
+  const reply = (await ws.nextJson()) as {
+    id: number;
+    error?: { data?: Record<string, string> };
+  };
+  assert.equal(reply.id, 401);
+  assert.equal(reply.error?.data?.code, 'REVISION_CONFLICT');
+  assert.equal(reply.error?.data?.currentRevision, 'mem:9:ext');
+  assert.equal(reply.error?.data?.currentContent, '# External disk text\n');
+  assert.equal(reply.error?.data?.proposedContent, '');
+  assert.equal(reply.error?.data?.origin, 'external');
+  assert.equal(reply.error?.data?.observedAt, '2026-12-25T08:10:00.000Z');
+  ws.close();
+});

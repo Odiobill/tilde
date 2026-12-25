@@ -261,4 +261,22 @@ describe('MemoryJournal (M3.1)', () => {
       workspace.close();
     }
   });
+
+  it('undoNotesWithContent returns matching revision and restored content atomically inside the journal queue (Review #11)', async () => {
+    const { paths } = await makeFixture();
+    const workspace = openWorkspace(paths);
+    const memory = createMemoryStore(paths.memoryPath);
+    const journal = createMemoryJournal({ workspace, memory });
+    try {
+      const init = await journal.readNotes();
+      const rev1 = await journal.writeNotes('first version\n', init.revision, 'user');
+      const rev2 = await journal.writeNotes('second version\n', rev1, 'user');
+      const undone = await journal.undoNotesWithContent(rev1, rev2);
+      assert.equal(undone.content, 'first version\n');
+      assert.notEqual(undone.revision, rev1);
+      assert.notEqual(undone.revision, rev2);
+    } finally {
+      workspace.close();
+    }
+  });
 });

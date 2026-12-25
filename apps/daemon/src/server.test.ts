@@ -2528,14 +2528,14 @@ describe('DaemonServer & tilde-agentd IPC', () => {
     const config = createConfigStore(paths);
     await config.update({
       defaultProvider: 'my-custom',
-      defaultModel: 'qwen3:8b',
+      defaultModel: 'my-custom-model',
       customProviders: [
         {
           id: 'my-custom',
           name: 'Custom Local',
           baseUrl: 'http://127.0.0.1:11434/v1',
           api: 'openai-completions',
-          models: ['qwen3:8b'],
+          models: ['my-custom-model'],
           keyless: true,
         },
         {
@@ -2576,10 +2576,11 @@ describe('DaemonServer & tilde-agentd IPC', () => {
     const client1 = await connectRpcClient(paths.socketPath);
     const client2 = await connectRpcClient(paths.socketPath);
     try {
+      await client1.call('events.subscribe');
       const conv = await client1.call<{ id: string }>('conversations.create', {
         title: 'Switch review',
         providerId: 'my-custom',
-        modelId: 'qwen3:8b',
+        modelId: 'my-custom-model',
       });
       const ctx0 = await client1.call<{
         conversationId: string;
@@ -2619,7 +2620,7 @@ describe('DaemonServer & tilde-agentd IPC', () => {
             name: 'Custom Local',
             baseUrl: 'http://127.0.0.1:11434/v1',
             api: 'openai-completions',
-            models: ['qwen3:8b'],
+            models: ['my-custom-model'],
             keyless: true,
           },
           {
@@ -2653,9 +2654,12 @@ describe('DaemonServer & tilde-agentd IPC', () => {
           destination: { providerId: 'cloud-prov', modelId: 'cloud-1' },
         },
       );
+      const staleDone = client1.waitForEvent(
+        'run_completed',
+        (e) => e.conversationId === conv.id,
+      );
       await sendReviewed(client1, conv.id, 'New history message before commit');
-      // Wait for run to finish so conversation is idle again, then try committing stale history review.
-      await new Promise((r) => setTimeout(r, 150));
+      await staleDone;
       let staleHistory = { accepted: true };
       try {
         await client1.call('models.commitSwitch', { token: preview2.token });

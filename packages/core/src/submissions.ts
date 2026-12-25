@@ -63,6 +63,18 @@ export function computeRequestFingerprint(input: RequestFingerprintInput): strin
     .digest('hex');
 }
 
+export interface SubmissionDispatchContextRecord {
+  conversationId: string;
+  submissionId: string;
+  contextRevision: Revision;
+  providerId?: string;
+  modelId?: string;
+  endpointId?: string;
+  memoryEnabled: boolean;
+  skillsEnabled: boolean;
+  createdAt: string;
+}
+
 export interface SubmissionCoordinator {
   serialize<T>(conversationId: string, fn: () => Promise<T>): Promise<T>;
   ensureSelectionRevision(
@@ -79,6 +91,13 @@ export interface SubmissionCoordinator {
     fingerprint: string,
     submissionId: string,
   ): void;
+  recordDispatchContext(record: Omit<SubmissionDispatchContextRecord, 'createdAt'>): void;
+  getDispatchContext(
+    conversationId: string,
+    submissionId: string,
+  ): SubmissionDispatchContextRecord | undefined;
+  getLatestDispatchContext(conversationId: string): SubmissionDispatchContextRecord | undefined;
+  clearDispatchContext(conversationId: string, submissionId: string): void;
 }
 
 /**
@@ -231,6 +250,127 @@ export function createSubmissionCoordinator(workspace: WorkspaceStore): Submissi
             submission_id = excluded.submission_id,
             updated_at = excluded.updated_at`,
         ).run(conversationId, requestId, fingerprint, submissionId, now, now);
+      });
+    },
+
+    recordDispatchContext(record: Omit<SubmissionDispatchContextRecord, 'createdAt'>): void {
+      const now = new Date().toISOString();
+      workspace.transaction((db) => {
+        db.prepare(
+          `INSERT INTO submission_dispatch_context (
+            conversation_id, submission_id, context_revision,
+            provider_id, model_id, endpoint_id,
+            memory_enabled, skills_enabled, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(conversation_id, submission_id) DO UPDATE SET
+            context_revision = excluded.context_revision,
+            provider_id = excluded.provider_id,
+            model_id = excluded.model_id,
+            endpoint_id = excluded.endpoint_id,
+            memory_enabled = excluded.memory_enabled,
+            skills_enabled = excluded.skills_enabled`,
+        ).run(
+          record.conversationId,
+          record.submissionId,
+          record.contextRevision,
+          record.providerId ?? null,
+          record.modelId ?? null,
+          record.endpointId ?? null,
+          record.memoryEnabled ? 1 : 0,
+          record.skillsEnabled ? 1 : 0,
+          now,
+        );
+      });
+    },
+
+    getDispatchContext(
+      conversationId: string,
+      submissionId: string,
+    ): SubmissionDispatchContextRecord | undefined {
+      return workspace.transaction((db) => {
+        const row = db
+          .prepare(
+            `SELECT conversation_id, submission_id, context_revision,
+                    provider_id, model_id, endpoint_id,
+                    memory_enabled, skills_enabled, created_at
+             FROM submission_dispatch_context
+             WHERE conversation_id = ? AND submission_id = ?`,
+          )
+          .get(conversationId, submissionId) as
+          | {
+              conversation_id: string;
+              submission_id: string;
+              context_revision: string;
+              provider_id: string | null;
+              model_id: string | null;
+              endpoint_id: string | null;
+              memory_enabled: number;
+              skills_enabled: number;
+              created_at: string;
+            }
+          | undefined;
+        if (!row) return undefined;
+        return {
+          conversationId: row.conversation_id,
+          submissionId: row.submission_id,
+          contextRevision: row.context_revision,
+          ...(row.provider_id !== null ? { providerId: row.provider_id } : {}),
+          ...(row.model_id !== null ? { modelId: row.model_id } : {}),
+          ...(row.endpoint_id !== null ? { endpointId: row.endpoint_id } : {}),
+          memoryEnabled: row.memory_enabled !== 0,
+          skillsEnabled: row.skills_enabled !== 0,
+          createdAt: row.created_at,
+        };
+      });
+    },
+
+    getLatestDispatchContext(
+      conversationId: string,
+    ): SubmissionDispatchContextRecord | undefined {
+      return workspace.transaction((db) => {
+        const row = db
+          .prepare(
+            `SELECT conversation_id, submission_id, context_revision,
+                    provider_id, model_id, endpoint_id,
+                    memory_enabled, skills_enabled, created_at
+             FROM submission_dispatch_context
+             WHERE conversation_id = ?
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT 1`,
+          )
+          .get(conversationId) as
+          | {
+              conversation_id: string;
+              submission_id: string;
+              context_revision: string;
+              provider_id: string | null;
+              model_id: string | null;
+              endpoint_id: string | null;
+              memory_enabled: number;
+              skills_enabled: number;
+              created_at: string;
+            }
+          | undefined;
+        if (!row) return undefined;
+        return {
+          conversationId: row.conversation_id,
+          submissionId: row.submission_id,
+          contextRevision: row.context_revision,
+          ...(row.provider_id !== null ? { providerId: row.provider_id } : {}),
+          ...(row.model_id !== null ? { modelId: row.model_id } : {}),
+          ...(row.endpoint_id !== null ? { endpointId: row.endpoint_id } : {}),
+          memoryEnabled: row.memory_enabled !== 0,
+          skillsEnabled: row.skills_enabled !== 0,
+          createdAt: row.created_at,
+        };
+      });
+    },
+
+    clearDispatchContext(conversationId: string, submissionId: string): void {
+      workspace.transaction((db) => {
+        db.prepare(
+          'DELETE FROM submission_dispatch_context WHERE conversation_id = ? AND submission_id = ?',
+        ).run(conversationId, submissionId);
       });
     },
   };

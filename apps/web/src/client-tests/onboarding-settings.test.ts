@@ -774,6 +774,28 @@ describe('renderSettingsDrawer', () => {
     click(drawer.querySelector('button[data-action="toggle-favorite"]')!);
     assert.deepEqual(calls, ['apply:coding', 'fav:anthropic:claude-sonnet-4-5:true']);
   });
+
+  it('does not advance state.memoryRevision on metadata-only memory_updated events without refreshing memory content (Review #4)', () => {
+    const store = createAppStore({
+      memory: '# Old content\n',
+      memoryRevision: 'mem:1:old',
+    });
+    store.dispatch({
+      type: 'event',
+      event: {
+        type: 'memory_updated',
+        revision: 'mem:2:assistant',
+        previousRevision: 'mem:1:old',
+        origin: 'assistant',
+        byteLength: 42,
+        observedAt: '2026-12-25T08:10:00.000Z',
+        timestamp: '2026-12-25T08:10:00.000Z',
+      },
+    });
+    // Must stay at mem:1:old until memory.get actually refreshes state.memory!
+    assert.equal(store.getState().memory, '# Old content\n');
+    assert.equal(store.getState().memoryRevision, 'mem:1:old');
+  });
 });
 
 describe('mountTildeWebApp', () => {

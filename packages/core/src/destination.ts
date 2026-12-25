@@ -70,7 +70,10 @@ export function normalizeEndpointParts(baseUrl: string): NormalizedEndpointParts
     const isLocal = LOOPBACK_HOSTS.has(hostname) || hostname.startsWith('127.');
     return { origin, basePath, isLocal };
   } catch {
-    return { origin: trimmed.toLowerCase(), basePath: '/', isLocal: false };
+    // Strip any userinfo, query string, or fragment even from malformed URL strings.
+    const noQuery = trimmed.split(/[?#]/, 1)[0] ?? '';
+    const noUserinfo = noQuery.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^@/]+@/i, '$1');
+    return { origin: noUserinfo.toLowerCase(), basePath: '/', isLocal: false };
   }
 }
 
@@ -176,7 +179,7 @@ export async function resolveDestination(
         `Model "${modelId}" is not configured on provider "${providerId}"`,
       );
     }
-    if (!custom.keyless && authStatus && !authStatus.configured) {
+    if (!custom.keyless && (!authStatus || !authStatus.configured)) {
       throw new DestinationUnavailableError(
         'provider_unconfigured',
         `Provider "${providerId}" requires credentials before use`,
@@ -197,7 +200,7 @@ export async function resolveDestination(
   }
 
   if (endpointInfo) {
-    if (authStatus && !authStatus.configured && !input.modelsFactory) {
+    if (!authStatus || !authStatus.configured) {
       throw new DestinationUnavailableError(
         'provider_unconfigured',
         `Provider "${providerId}" is not configured or credentials have expired`,

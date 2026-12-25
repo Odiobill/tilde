@@ -18,6 +18,7 @@ export interface ContextReviewModel {
   token?: string;
   expiresAt?: string;
   nextContextRevision?: string;
+  needsRefresh?: boolean;
   busy?: boolean;
   error?: string;
 }
@@ -25,6 +26,7 @@ export interface ContextReviewModel {
 export interface ContextReviewCallbacks {
   onStartNewChat(): void;
   onConfirmSwitch(): void;
+  onRefreshReview?(): void;
   onCancel(): void;
 }
 
@@ -159,13 +161,21 @@ export function renderContextReviewModal(
         text: 'Start a new chat',
         on: { click: () => callbacks.onStartNewChat() },
       }),
-      el(doc, 'button', {
-        className: 'btn btn-accent',
-        attrs: { type: 'button', disabled: review.busy ? true : undefined },
-        dataset: { action: 'context-review-confirm' },
-        text: review.busy ? 'Switching…' : 'Share this history and switch',
-        on: { click: () => callbacks.onConfirmSwitch() },
-      }),
+      review.needsRefresh && callbacks.onRefreshReview
+        ? el(doc, 'button', {
+            className: 'btn btn-accent',
+            attrs: { type: 'button', disabled: review.busy ? true : undefined },
+            dataset: { action: 'context-review-refresh' },
+            text: 'Refresh review',
+            on: { click: () => callbacks.onRefreshReview?.() },
+          })
+        : el(doc, 'button', {
+            className: 'btn btn-accent',
+            attrs: { type: 'button', disabled: review.busy ? true : undefined },
+            dataset: { action: 'context-review-confirm' },
+            text: review.busy ? 'Switching…' : 'Share this history and switch',
+            on: { click: () => callbacks.onConfirmSwitch() },
+          }),
       el(doc, 'button', {
         className: 'btn btn-ghost',
         attrs: { type: 'button', disabled: review.busy ? true : undefined },

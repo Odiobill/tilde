@@ -1755,3 +1755,234 @@ it('binds draft to displayed context revision on first edit, never silently rebi
   modal.querySelector('button[data-action="context-review-cancel"]')!.dispatchEvent(new FakeEvent('click'));
   assert.deepEqual(actions, ['new', 'confirm', 'cancel']);
 });
+
+it('preserves local contextRevision on draft conflict mine/copy and supports Start a new chat with reviewed destination + refresh after failed commit (Review #2, #6, #7)', async (t) => {
+  const { createWebDraftController } = await import('../client/drafts.js');
+  const { renderContextReviewModal } = await import('../client/views/context-review.js');
+
+  // Review #7: resolveConflict must NOT silently adopt saved.contextRevision on 'mine' or 'copy'.
+  const ctrl = createWebDraftController({
+    isConnected: () => false,
+    supportsDrafts: () => true,
+    getDraft: async () => ({ draft: null, revision: 'draft:c1:0' }),
+    saveDraft: async (p) => ({
+      conversationId: p.conversationId,
+      text: p.text,
+      revision: 'draft:c1:2',
+      contextRevision: p.contextRevision,
+      editedAt: '2026-12-25T08:00:00Z',
+    }),
+    discardDraft: async () => ({ ok: true }),
+    lookupSubmission: async () => ({ state: 'absent' }),
+  });
+  ctrl.setText('c1', 'local secret', 'ctx:c1:local');
+  ctrl.resolveConflict('c1', 'mine', {
+    conversationId: 'c1',
+    text: 'remote text',
+    revision: 'draft:c1:9',
+    contextRevision: 'ctx:c1:cloud',
+    editedAt: '2026-12-25T08:01:00Z',
+  });
+  assert.equal(ctrl.getBoundContextRevision('c1'), 'ctx:c1:local');
+
+  ctrl.resolveConflict('c1', 'copy', {
+    conversationId: 'c1',
+    text: 'remote text',
+    revision: 'draft:c1:9',
+    contextRevision: 'ctx:c1:cloud',
+    editedAt: '2026-12-25T08:01:00Z',
+  });
+  assert.equal(ctrl.getBoundContextRevision('c1'), 'ctx:c1:local');
+
+  ctrl.resolveConflict('c1', 'saved', {
+    conversationId: 'c1',
+    text: 'remote text',
+    revision: 'draft:c1:9',
+    contextRevision: 'ctx:c1:cloud',
+    editedAt: '2026-12-25T08:01:00Z',
+  });
+  assert.equal(ctrl.getBoundContextRevision('c1'), 'ctx:c1:cloud');
+
+  // Review #6: When commit token was consumed and failed, modal shows Refresh review button.
+  const doc = createFakeDocument();
+  let refreshed = 0;
+  const retryModal = renderContextReviewModal(
+    doc.asDocument(),
+    {
+      conversationId: 'c1',
+      from: { providerId: 'local', modelId: 'qwen3:8b', endpointId: 'ep:1' },
+      to: { providerId: 'cloud', modelId: 'gpt-5', endpointId: 'ep:2' },
+      categories: ['messages'],
+      messageCount: 1,
+      memoryEnabled: true,
+      skillsEnabled: true,
+      needsRefresh: true,
+      error: 'SWITCH_BLOCKED',
+    },
+    {
+      onStartNewChat: () => {},
+      onConfirmSwitch: () => {},
+      onRefreshReview: () => { refreshed += 1; },
+      onCancel: () => {},
+    },
+  ) as unknown as FakeElement;
+  const refreshBtn = retryModal.querySelector('button[data-action="context-review-refresh"]');
+  assert.ok(refreshBtn, 'Expected Refresh review button after consumed token failure');
+  refreshBtn.dispatchEvent(new FakeEvent('click'));
+  assert.equal(refreshed, 1);
+
+  // Review #2: Mounted app "Start a new chat" passes activeReview.to destination instead of global default!
+  const { mountTildeWebApp } = await import('../client/main.js');
+  const mountDoc = createFakeDocument();
+  const head = mountDoc.createElement('head');
+  Object.assign(mountDoc, { head });
+  const root = mountDoc.createElement('div');
+  root.id = 'app';
+  mountDoc.body.appendChild(root);
+  const createdPayloads: Array<Record<string, unknown>> = [];
+  let statusCb: ((s: string) => void) | undefined;
+  const transport = {
+    async session() {
+      return { mode: 'local', phase: 'local', stableUrl: false };
+    },
+    async sessionAction() {},
+    async devices() { return { currentId: 'one', devices: [] }; },
+    async connect() {
+      statusCb?.('connected');
+    },
+    onEvent: () => () => {},
+    onStatus: (cb: (s: string) => void) => { statusCb = cb; return () => {}; },
+    setVisible: () => {},
+    close: () => {},
+    async call(method: string, params: Record<string, unknown>) {
+      if (method === 'health') {
+        return {
+          ok: true,
+          pid: 1,
+          version: '0.3.0',
+          epoch: 'ep-r2',
+          capabilities: ['workspace.pages', 'context.policy', 'models.review', 'send.context_gate'],
+        };
+      }
+      if (method === 'config.get') return { defaultProvider: 'cloud', defaultModel: 'gpt-5' };
+      if (method === 'profile.get') {
+        return {
+          hostname: 'box',
+          distro: { id: 'arch', name: 'Arch', version: '', prettyName: 'Arch' },
+          kernel: '6.12',
+          arch: 'x86_64',
+          initSystem: 'systemd',
+          packageManagers: ['pacman'],
+          session: { sessionType: 'headless', desktop: '' },
+          shell: '/bin/bash',
+          cpuModel: 'CPU',
+          memoryGb: 16,
+          collectedAt: '2026-12-25T08:00:00Z',
+        };
+      }
+      if (method === 'auth.listProviders') {
+        return [
+          { providerId: 'cloud', name: 'Cloud', kind: 'builtin', configured: true, models: ['gpt-5'] },
+          { providerId: 'local', name: 'Local', kind: 'custom', configured: true, models: ['qwen3:8b'] },
+        ];
+      }
+      if (method === 'auth.detectPi') return { found: false, path: '', providers: [] };
+      if (method === 'memory.get') return { content: '', revision: 'mem:1:init' };
+      if (method === 'conversations.page') {
+        return {
+          items: [
+            {
+              id: '10',
+              title: 'Cloud chat',
+              status: 'idle',
+              providerId: 'cloud',
+              modelId: 'gpt-5',
+              contextRevision: 'ctx:10:1',
+              revision: 'pref:10:1',
+              createdAt: '2026-12-25T08:00:00Z',
+              updatedAt: '2026-12-25T08:00:00Z',
+            },
+          ],
+          revision: 'gen:1',
+          stamp: { epoch: 'ep-r2', sequence: 1 },
+        };
+      }
+      if (method === 'tasks.page') return { items: [], revision: 'gen:1', stamp: { epoch: 'ep-r2', sequence: 1 } };
+      if (method === 'messages.page') return { items: [], revision: 'e0', stamp: { epoch: 'ep-r2', sequence: 1 } };
+      if (method === 'plans.page') return { items: [], revision: 'p0', stamp: { epoch: 'ep-r2', sequence: 1 } };
+      if (method === 'drafts.get') return { draft: null, revision: 'draft:10:0' };
+      if (method === 'context.get') {
+        return {
+          conversationId: '10',
+          revision: 'ctx:10:1',
+          destination: { providerId: 'cloud', modelId: 'gpt-5', endpointId: 'ep:cloud' },
+          memory: true,
+          skills: true,
+        };
+      }
+      if (method === 'models.previewSwitch') {
+        return {
+          from: { providerId: 'cloud', modelId: 'gpt-5', endpointId: 'ep:cloud' },
+          to: { providerId: 'local', modelId: 'qwen3:8b', endpointId: 'ep:local' },
+          categories: ['messages', 'machine_profile'],
+          historyRevision: 'hist:10:0:0',
+          token: 'tok-switch-1',
+          expiresAt: '2026-12-25T08:05:00Z',
+          messageCount: 1,
+          memoryEnabled: true,
+          skillsEnabled: true,
+        };
+      }
+      if (method === 'conversations.create') {
+        createdPayloads.push(params ?? {});
+        return {
+          id: '11',
+          title: 'New conversation',
+          status: 'idle',
+          providerId: (params?.providerId as string) ?? 'cloud',
+          modelId: (params?.modelId as string) ?? 'gpt-5',
+          contextRevision: 'ctx:11:1',
+          createdAt: '2026-12-25T08:02:00Z',
+          updatedAt: '2026-12-25T08:02:00Z',
+        };
+      }
+      return { ok: true };
+    },
+  };
+  const win = {
+    matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    location: { host: '127.0.0.1:8787', origin: 'http://127.0.0.1:8787' },
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  } as unknown as Window;
+
+  const app = mountTildeWebApp({
+    doc: mountDoc.asDocument(),
+    win,
+    transport: transport as unknown as import('../client/transport.js').TildeTransport,
+  });
+  t.after(() => app.destroy());
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  await app.openThread('10');
+  await new Promise((r) => setImmediate(r));
+
+  // Switch model selector in conversation header to local / qwen3:8b -> opens context review modal.
+  const modelSelect = root.querySelector('.composer-model-select')!;
+  assert.ok(modelSelect);
+  modelSelect.value = JSON.stringify(['local', 'qwen3:8b']);
+  modelSelect.dispatchEvent(new FakeEvent('change'));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  const newChatBtn = root.querySelector('[data-action="context-review-new-chat"]');
+  assert.ok(newChatBtn, 'Expected Context Review modal with Start a new chat');
+  newChatBtn.dispatchEvent(new FakeEvent('click'));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(createdPayloads.length, 1);
+  assert.equal(createdPayloads[0]!.providerId, 'local');
+  assert.equal(createdPayloads[0]!.modelId, 'qwen3:8b');
+});

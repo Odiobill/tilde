@@ -4,6 +4,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
+import { createModels, fauxAssistantMessage, fauxProvider } from '@earendil-works/pi-ai';
 import { createMemoryStore } from '@tilde/linux';
 import { resolveRuntimePaths, type MachineProfile, type RuntimePaths } from '@tilde/protocol';
 import { createAuthManager } from './auth.js';
@@ -398,5 +399,81 @@ describe('Model profiles and favorites (M3.5)', () => {
         new Promise<void>((r) => cloudServer.close(() => r())),
       ]);
     }
+  });
+
+  it('applies ModelProfile.effort as thinkingLevel only when the model supports reasoning (Review #13)', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tilde-m3-effort-'));
+    tempDirs.push(dir);
+    const paths = resolveRuntimePaths({
+      HOME: dir,
+      XDG_RUNTIME_DIR: dir,
+      XDG_DATA_HOME: dir,
+      XDG_CONFIG_HOME: dir,
+    });
+    const config = createConfigStore(paths);
+    await config.update({
+      defaultProvider: 'reason-prov',
+      defaultModel: 'reason-1',
+      customProviders: [
+        {
+          id: 'reason-prov',
+          name: 'Reason Provider',
+          baseUrl: 'http://127.0.0.1:11434/v1',
+          api: 'openai-completions',
+          models: ['reason-1', 'plain-1'],
+          keyless: true,
+        },
+      ],
+    });
+    const auth = createAuthManager({ paths, config, env: {} });
+    const memory = createMemoryStore(paths.memoryPath);
+
+    const reg = fauxProvider({
+      provider: 'reason-prov',
+      models: [
+        { id: 'reason-1', name: 'Reason 1', reasoning: true },
+        { id: 'plain-1', name: 'Plain 1', reasoning: false },
+      ],
+    });
+    reg.setResponses([() => fauxAssistantMessage('ok'), () => fauxAssistantMessage('ok')]);
+    const models = createModels();
+    models.setProvider(reg.provider);
+
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => models,
+    });
+    engines.push(engine);
+    await engine.start();
+
+    await engine.saveModelProfile({
+      profile: {
+        id: 'deep-think',
+        name: 'Deep Think',
+        providerId: 'reason-prov',
+        modelId: 'reason-1',
+        effort: 'high',
+      },
+      expectedRevision: initialModelProfileRevision('deep-think'),
+    });
+    await engine.saveModelProfile({
+      profile: {
+        id: 'plain-prof',
+        name: 'Plain Prof',
+        providerId: 'reason-prov',
+        modelId: 'plain-1',
+        effort: 'high',
+      },
+      expectedRevision: initialModelProfileRevision('plain-prof'),
+    });
+
+    const reasonConv = await engine.createConversation({ title: 'Reason Chat', profileId: 'deep-think' });
+    const plainConv = await engine.createConversation({ title: 'Plain Chat', profileId: 'plain-prof' });
+    assert.equal(reasonConv.modelId, 'reason-1');
+    assert.equal(plainConv.modelId, 'plain-1');
   });
 });

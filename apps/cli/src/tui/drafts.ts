@@ -501,18 +501,24 @@ export function createTuiDraftController(deps: TuiDraftControllerDeps): TuiDraft
       const localText = entry.conflict?.localText ?? entry.text;
       entry.conflict = undefined;
       entry.serverRevision = saved.revision;
-      entry.contextRevision = saved.contextRevision;
       if (choice === 'saved') {
         cancelTimer(entry);
         entry.text = saved.text;
+        entry.contextRevision = saved.contextRevision;
         entry.dirty = false;
         entry.pendingSync = false;
       } else if (choice === 'mine') {
         entry.text = localText;
+        if (!entry.contextRevision) {
+          entry.contextRevision = saved.contextRevision;
+        }
         entry.dirty = true;
         void flush(conversationId);
       } else {
         entry.text = `${localText}\n\n---\n${saved.text}`;
+        if (!entry.contextRevision) {
+          entry.contextRevision = saved.contextRevision;
+        }
         entry.dirty = true;
         scheduleSave(conversationId, entry);
       }

@@ -100,6 +100,10 @@ export interface MemoryJournal {
     options?: WriteNotesOptions,
   ): Promise<AppendNotesResult>;
   undoNotes(target: Revision, expected: Revision): Promise<Revision>;
+  undoNotesWithContent(
+    target: Revision,
+    expected: Revision,
+  ): Promise<{ revision: Revision; content: string }>;
   clearNotes(expected: Revision, origin?: NoteOrigin): Promise<Revision>;
   clearHistory(): Promise<{ removed: number }>;
   listHistory(): Promise<MemoryRevisionMeta[]>;
@@ -737,7 +741,10 @@ export function createMemoryJournal(options: MemoryJournalOptions): MemoryJourna
       });
     },
 
-    undoNotes(target: Revision, expected: Revision): Promise<Revision> {
+    undoNotesWithContent(
+      target: Revision,
+      expected: Revision,
+    ): Promise<{ revision: Revision; content: string }> {
       return enqueue(async () => {
         const current = await reconcileLocked();
         const targetRow = options.workspace.transaction((db) => {
@@ -773,8 +780,12 @@ export function createMemoryJournal(options: MemoryJournalOptions): MemoryJourna
           origin: 'user',
           restoredFromRevision: target,
         });
-        return meta.revision;
+        return { revision: meta.revision, content: targetRow.content };
       });
+    },
+
+    async undoNotes(target: Revision, expected: Revision): Promise<Revision> {
+      return (await this.undoNotesWithContent(target, expected)).revision;
     },
 
     clearNotes(expected: Revision, origin: NoteOrigin = 'user'): Promise<Revision> {
