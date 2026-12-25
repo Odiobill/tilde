@@ -23,6 +23,51 @@ export interface RuntimePaths {
   maintenancePath: string;
 }
 
+export interface ScheduleInstallPaths {
+  prefixDir: string;
+  privateStateDir: string;
+  runtimeMetaPath: string;
+  diagnosticsPath: string;
+}
+
+/**
+ * Resolves the private per-installation directory (`<prefix>/lib/tilde-runtime`)
+ * used to persist verified host runtime identity and redacted cron trigger diagnostics
+ * outside `lib/tilde` so in-place upgrades preserve it.
+ */
+export function resolveScheduleInstallPaths(prefixDir: string): ScheduleInstallPaths {
+  const normalized = path.posix.normalize(path.resolve(prefixDir));
+  const libDir = normalized === '/' ? '/lib' : path.posix.join(normalized, 'lib');
+  const privateStateDir = path.posix.join(libDir, 'tilde-runtime');
+  return {
+    prefixDir: normalized,
+    privateStateDir,
+    runtimeMetaPath: path.posix.join(privateStateDir, 'runtime.json'),
+    diagnosticsPath: path.posix.join(privateStateDir, 'diagnostics.ndjson'),
+  };
+}
+
+/**
+ * Derives the installation prefix from an installed launcher path (`<prefix>/bin/tilde`)
+ * or compiled CLI entrypoint (`<prefix>/lib/tilde/apps/cli/dist/main.js`).
+ */
+export function resolvePrefixFromLauncher(launcherPath: string): string {
+  const normalized = path.posix.normalize(path.resolve(launcherPath));
+  const parent = path.posix.dirname(normalized);
+  if (path.posix.basename(parent) === 'bin') {
+    return path.posix.dirname(parent);
+  }
+  const marker = '/lib/tilde/';
+  const idx = normalized.lastIndexOf(marker);
+  if (idx > 0) {
+    return normalized.slice(0, idx);
+  }
+  if (idx === 0) {
+    return '/';
+  }
+  return parent;
+}
+
 export class UnsafePrivateDirError extends Error {
   readonly code = 'UNSAFE_PRIVATE_DIR';
 

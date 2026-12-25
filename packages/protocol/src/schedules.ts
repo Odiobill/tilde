@@ -140,3 +140,14 @@ export interface SchedulesArmParams {
   cronTableText?: string;
   launcherPath?: string;
 }
+
+export interface SchedulesTriggerParams {
+  bindingId: string;
+}
+
+export interface SchedulesTriggerResult {
+  status: 'admitted' | 'refused';
+  runId?: string;
+  code?: string;
+  reason?: string;
+}

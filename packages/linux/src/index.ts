@@ -141,3 +141,11 @@ export {
   type ParsedCronMarkerEntry,
   type UserCronErrorCode,
 } from './user-cron.js';
+export {
+  MAX_SCHEDULE_DIAGNOSTIC_BYTES,
+  MAX_SCHEDULE_DIAGNOSTIC_ENTRIES,
+  appendScheduleDiagnostic,
+  readScheduleDiagnostics,
+  type ScheduleDiagnosticCode,
+  type ScheduleDiagnosticRecord,
+} from './schedule-diagnostics.js';

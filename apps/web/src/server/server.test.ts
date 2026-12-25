@@ -1174,7 +1174,11 @@ it('rejects socket-only schedule binding RPCs over WebSocket while allowing sche
   let daemonBindingCalls = 0;
   const { server } = await setupServer({
     handler: async (_conn, method) => {
-      if (method === 'schedules.prepare' || method === 'schedules.arm') {
+      if (
+        method === 'schedules.prepare' ||
+        method === 'schedules.arm' ||
+        method === 'schedules.trigger'
+      ) {
         daemonBindingCalls += 1;
       }
       return { ok: true };
@@ -1187,7 +1191,7 @@ it('rejects socket-only schedule binding RPCs over WebSocket while allowing sche
   });
   assert.ok(ws);
 
-  for (const [idx, method] of ['schedules.prepare', 'schedules.arm'].entries()) {
+  for (const [idx, method] of ['schedules.prepare', 'schedules.arm', 'schedules.trigger'].entries()) {
     ws.sendJson({ jsonrpc: '2.0', id: 600 + idx, method, params: {} });
     const denied = (await ws.nextJson()) as { id: number; error?: { code: number } };
     assert.equal(denied.id, 600 + idx);

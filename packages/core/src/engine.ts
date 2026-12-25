@@ -89,6 +89,7 @@ import {
   type SchedulesPrepareParams,
   type SchedulesPrepareResult,
   type SchedulesProposeParams,
+  type SchedulesTriggerResult,
   type SkillBundle,
   type SkillDraft,
   type SkillOffer,
@@ -411,6 +412,7 @@ export interface TildeEngine {
   proposeSchedule(params: SchedulesProposeParams): Promise<Schedule>;
   prepareSchedule(params: SchedulesPrepareParams): Promise<SchedulesPrepareResult>;
   armSchedule(params: SchedulesArmParams): Promise<Schedule>;
+  triggerSchedule(bindingId: string): Promise<SchedulesTriggerResult>;
   getScheduleStore(): ScheduleStore;
   subscribe(listener: (event: DaemonEvent) => void): () => void;
 }
@@ -4925,6 +4927,11 @@ export async function createTildeEngine(
     async armSchedule(params: SchedulesArmParams): Promise<Schedule> {
       assertStarted();
       return await scheduleStore!.arm(params);
+    },
+
+    async triggerSchedule(bindingId: string): Promise<SchedulesTriggerResult> {
+      assertStarted();
+      return await scheduleStore!.trigger(bindingId);
     },
 
     getScheduleStore(): ScheduleStore {

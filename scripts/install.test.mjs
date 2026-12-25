@@ -153,6 +153,10 @@ test('unified install copies pure-TS workspaces including apps/web/public and sk
     assert.match(npmCalls, /ci --omit=dev --ignore-scripts/);
     assert.doesNotMatch(result.stdout, /web --app/);
     assert.doesNotMatch(result.stdout, /tilde\.desktop/);
+
+    const runtimeDirStats = await fs.lstat(path.join(prefixDir, 'lib', 'tilde-runtime'));
+    assert.equal(runtimeDirStats.isDirectory(), true);
+    assert.equal(runtimeDirStats.mode & 0o777, 0o700);
   });
 });
 

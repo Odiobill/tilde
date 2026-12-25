@@ -71,10 +71,14 @@ export async function runCli(
   argv: string[],
   ctx: CliContext = createCliContext(),
 ): Promise<number> {
+  const isSilentCronRun = argv[0] === 'schedule' && argv[1] === 'run';
   try {
     const cmd = parseCli(argv);
     return await dispatchCommand(cmd, ctx);
   } catch (err) {
+    if (isSilentCronRun) {
+      return ExitCode.Error;
+    }
     if (err instanceof UsageError) {
       ctx.stderr.write(
         `${ctx.errStyle.accent('tilde:')} ${err.message}\n${ctx.errStyle.muted("Run 'tilde help' for usage.")}\n`,

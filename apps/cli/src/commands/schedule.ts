@@ -16,6 +16,7 @@ import {
   DEFAULT_INTERPRETATION_MAX_INPUT_BYTES,
   DEFAULT_INTERPRETATION_MAX_OUTPUT_TOKENS,
   DEFAULT_INTERPRETATION_TIMEOUT_MS,
+  resolvePrefixFromLauncher,
   type Interpretation,
   type PinnedSkillPreview,
   type Schedule,
@@ -23,14 +24,22 @@ import {
 import type { CliCommand } from '../args.js';
 import { ExitCode, type CliContext } from '../context.js';
 import { confirmInteractiveTty, hasInteractiveTty, PromptCancelledError } from '../prompts.js';
+import {
+  runBinding,
+  writeScheduleRuntimeMetadata,
+  type RunBindingOptions,
+} from '../schedule-runtime.js';
 
 export type ScheduleCommand = Extract<CliCommand, { kind: 'schedule' }>;
 
 export interface RunScheduleCommandOptions {
   launcherPath?: string;
+  prefixDir?: string;
   uid?: number;
   cronRunner?: CrontabRunner;
   skipLauncherFsCheck?: boolean;
+  skipRuntimeMetadataWrite?: boolean;
+  runBindingOptions?: RunBindingOptions;
   now?: () => Date;
 }
 
@@ -102,6 +111,15 @@ export async function runScheduleCommand(
   options?: RunScheduleCommandOptions,
 ): Promise<number> {
   const nowFn = options?.now ?? (() => new Date());
+
+  if (cmd.action === 'run') {
+    return await runBinding(cmd.target ?? '', {
+      ...(options?.prefixDir ? { prefixDir: options.prefixDir } : {}),
+      ...(options?.uid !== undefined ? { uid: options.uid } : {}),
+      env: ctx.env,
+      ...options?.runBindingOptions,
+    });
+  }
 
   if (cmd.action === 'create') {
     const client = await ctx.connect();
@@ -240,6 +258,16 @@ export async function runScheduleCommand(
           );
         },
         onArm: async (afterCrontab) => {
+          if (!options?.skipRuntimeMetadataWrite) {
+            const prefixDir = options?.prefixDir ?? resolvePrefixFromLauncher(launcherPath);
+            await writeScheduleRuntimeMetadata({
+              prefixDir,
+              uid,
+              installationId: prepared.binding.installationId,
+              launcherPath,
+              env: ctx.env,
+            });
+          }
           armedSchedule = await client.call('schedules.arm', {
             binding: prepared.binding,
             revision: prepared.schedule.revision,

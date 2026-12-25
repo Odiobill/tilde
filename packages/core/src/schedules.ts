@@ -20,6 +20,7 @@ import type {
   SchedulesPrepareParams,
   SchedulesPrepareResult,
   SchedulesProposeParams,
+  SchedulesTriggerResult,
 } from '@tilde/protocol';
 import {
   formatLocalDateTime,
@@ -79,6 +80,7 @@ export interface ScheduleStore {
   propose(params: SchedulesProposeParams): Promise<Schedule>;
   prepare(params: SchedulesPrepareParams): Promise<SchedulesPrepareResult>;
   arm(params: SchedulesArmParams): Promise<Schedule>;
+  trigger(bindingId: string): Promise<SchedulesTriggerResult>;
   get(id: string): Schedule | undefined;
   list(): Schedule[];
   getBinding(bindingId: string): Binding | undefined;
@@ -623,6 +625,15 @@ export function createScheduleStore(options: CreateScheduleStoreOptions): Schedu
           .get(schedule.id) as unknown as RawScheduleRow;
         return rowToSchedule(armedRow);
       });
+    },
+
+    async trigger(_bindingId: string): Promise<SchedulesTriggerResult> {
+      // Fail closed until M4B.5 wires serialized admission & isolated report execution.
+      return {
+        status: 'refused',
+        code: 'SCHEDULE_DISPATCH_UNAVAILABLE',
+        reason: 'Scheduled report dispatch is not enabled on this daemon yet',
+      };
     },
 
     get(id: string): Schedule | undefined {

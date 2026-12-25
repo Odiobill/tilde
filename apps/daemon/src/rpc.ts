@@ -575,7 +575,20 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
   const handlers: Record<DispatchedRpcMethod, RpcMethodHandler> = {
     health: async (params) => {
       optionalParamsObject(params, 'health');
-      return { ok: true, pid: process.pid, version, epoch, capabilities };
+      let installationId: string | undefined;
+      try {
+        installationId = deps.engine.getScheduleStore().installationId;
+      } catch {
+        // Engine may be stubbed in minimal unit tests.
+      }
+      return {
+        ok: true,
+        pid: process.pid,
+        version,
+        epoch,
+        ...(installationId ? { installationId } : {}),
+        capabilities,
+      };
     },
     'workspace.status': async (params) => {
       optionalParamsObject(params, 'workspace.status');
@@ -1558,6 +1571,11 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
         ...(launcherPath !== undefined ? { launcherPath } : {}),
       };
       return await deps.engine.armSchedule(armParams);
+    },
+    'schedules.trigger': async (params) => {
+      const obj = requiredParamsObject(params, 'schedules.trigger');
+      const bindingId = requireNonEmptyString(obj, 'bindingId', 'schedules.trigger');
+      return await deps.engine.triggerSchedule(bindingId);
     },
   };
 

@@ -85,6 +85,8 @@ import type {
   SchedulesPrepareParams,
   SchedulesPrepareResult,
   SchedulesProposeParams,
+  SchedulesTriggerParams,
+  SchedulesTriggerResult,
 } from './schedules.js';
 import type {
   ConversationCancelResult,
@@ -109,6 +111,7 @@ export interface TildeRpcMethods {
       pid: number;
       version: string;
       epoch?: string;
+      installationId?: string;
       capabilities?: string[];
     };
   };
@@ -409,6 +412,10 @@ export interface TildeRpcMethods {
     params: SchedulesArmParams;
     result: Schedule;
   };
+  'schedules.trigger': {
+    params: SchedulesTriggerParams;
+    result: SchedulesTriggerResult;
+  };
   'events.subscribe': {
     params: { conversationId?: string; since?: Stamp } | undefined;
     result: {
@@ -490,6 +497,7 @@ export const RPC_METHOD_EXPOSURE: Readonly<Record<TildeRpcMethod, RpcExposure>> 
   'schedules.propose': 'browser',
   'schedules.prepare': 'socket_only',
   'schedules.arm': 'socket_only',
+  'schedules.trigger': 'socket_only',
   'events.subscribe': 'browser',
 });
 

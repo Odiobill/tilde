@@ -397,6 +397,8 @@ fi
 
 rm -rf "$LIB_NEW" "$LIB_OLD"
 mkdir -p "$PREFIX/lib" "$BIN"
+mkdir -p "$PREFIX/lib/tilde-runtime"
+chmod 0700 "$PREFIX/lib/tilde-runtime"
 
 for ws in packages/protocol packages/linux packages/core apps/daemon apps/cli apps/web; do
   mkdir -p "$LIB_NEW/$ws"

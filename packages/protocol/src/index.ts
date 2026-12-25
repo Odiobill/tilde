@@ -30,8 +30,11 @@ export {
 export {
   UnsafePrivateDirError,
   ensurePrivateDir,
+  resolvePrefixFromLauncher,
   resolveRuntimePaths,
+  resolveScheduleInstallPaths,
   type RuntimePaths,
+  type ScheduleInstallPaths,
 } from './paths.js';
 export {
   DEFAULT_CONVERSATIONS_PAGE_LIMIT,
@@ -190,6 +193,8 @@ export {
   type SchedulesPrepareParams,
   type SchedulesPrepareResult,
   type SchedulesProposeParams,
+  type SchedulesTriggerParams,
+  type SchedulesTriggerResult,
 } from './schedules.js';
 export type {
   ActivityItem,

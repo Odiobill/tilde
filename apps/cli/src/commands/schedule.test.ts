@@ -1,7 +1,17 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { describe, it } from 'node:test';
-import type { Binding, DaemonClient, Schedule, TildeRpcMethod, TildeRpcMethods } from '@tilde/protocol';
+import {
+  resolveScheduleInstallPaths,
+  type Binding,
+  type DaemonClient,
+  type Schedule,
+  type TildeRpcMethod,
+  type TildeRpcMethods,
+} from '@tilde/protocol';
 import { parseCli } from '../args.js';
 import { ExitCode, type CliContext } from '../context.js';
 import { createStyle } from '../format.js';
@@ -137,47 +147,82 @@ describe('CLI schedule command (M4B.3)', () => {
       revision: schedule.revision,
       installationId: 'inst-1',
     };
-    const launcherPath = '/home/example/.local/bin/tilde';
-    let crontabTable = '# existing user job\n0 3 * * * /bin/true\n';
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'tilde-cli-sched-inst-'));
+    try {
+      const uid = typeof process.getuid === 'function' ? process.getuid() : 1000;
+      const prefixDir = path.join(tmpRoot, 'prefix');
+      const launcherPath = path.join(prefixDir, 'bin', 'tilde');
+      let crontabTable = '# existing user job\n0 3 * * * /bin/true\n';
 
-    const { ctx, getStdout, getStderr, calls } = makeTestContext({
-      isTTY: true,
-      stdinLines: ['y'],
-      handler: async (method) => {
-        if (method === 'schedules.prepare') {
-          return { binding, schedule, nextExpected: '2026-12-28 08:00 (Europe/Rome)' };
-        }
-        if (method === 'schedules.arm') {
-          throw new Error('REVISION_CONFLICT: Schedule definition changed concurrently');
-        }
-        return { ok: true };
-      },
-    });
-
-    const installCmd = parseCli(['schedule', 'install', 'sched-1']);
-    assert.equal(installCmd.kind, 'schedule');
-    const code = await runScheduleCommand(ctx, installCmd, {
-      launcherPath,
-      uid: 1000,
-      cronRunner: {
-        async list() {
-          return { exitCode: 0, stdout: crontabTable, stderr: '' };
+      const { ctx, getStdout, getStderr, calls } = makeTestContext({
+        isTTY: true,
+        stdinLines: ['y'],
+        handler: async (method) => {
+          if (method === 'schedules.prepare') {
+            return { binding, schedule, nextExpected: '2026-12-28 08:00 (Europe/Rome)' };
+          }
+          if (method === 'schedules.arm') {
+            throw new Error('REVISION_CONFLICT: Schedule definition changed concurrently');
+          }
+          return { ok: true };
         },
-        async edit() {
-          crontabTable += `# tilde schedule ${binding.id}\n0 8 * * 1 '${launcherPath}' schedule run ${binding.id}\n`;
-          return { exitCode: 0 };
-        },
-      },
-    });
+      });
 
-    assert.notEqual(code, ExitCode.Ok);
-    const out = getStdout();
-    assert.match(out, /Europe\/Rome/);
-    assert.match(out, /\/mnt\/backup/);
-    assert.match(out, /0 8 \* \* 1/);
-    assert.match(out, /0 model calls|deterministic local report/i);
-    assert.match(getStderr(), /REVISION_CONFLICT/);
-    assert.ok(calls.some((c) => c.method === 'schedules.prepare'));
-    assert.ok(calls.some((c) => c.method === 'schedules.arm'));
+      const installCmd = parseCli(['schedule', 'install', 'sched-1']);
+      assert.equal(installCmd.kind, 'schedule');
+      const code = await runScheduleCommand(ctx, installCmd, {
+        launcherPath,
+        prefixDir,
+        uid,
+        cronRunner: {
+          async list() {
+            return { exitCode: 0, stdout: crontabTable, stderr: '' };
+          },
+          async edit() {
+            crontabTable += `# tilde schedule ${binding.id}\n0 8 * * 1 '${launcherPath}' schedule run ${binding.id}\n`;
+            return { exitCode: 0 };
+          },
+        },
+      });
+
+      assert.notEqual(code, ExitCode.Ok);
+      const out = getStdout();
+      assert.match(out, /Europe\/Rome/);
+      assert.match(out, /\/mnt\/backup/);
+      assert.match(out, /0 8 \* \* 1/);
+      assert.match(out, /0 model calls|deterministic local report/i);
+      assert.match(getStderr(), /REVISION_CONFLICT/);
+      assert.ok(calls.some((c) => c.method === 'schedules.prepare'));
+      assert.ok(calls.some((c) => c.method === 'schedules.arm'));
+
+      // Runtime metadata was persisted privately under prefixDir
+      const installPaths = resolveScheduleInstallPaths(prefixDir);
+      const metaStats = await fs.lstat(installPaths.runtimeMetaPath);
+      assert.equal(metaStats.mode & 0o777, 0o600);
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps schedule run completely silent even when daemon is missing or refused (M4B.4)', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'tilde-cli-sched-run-'));
+    try {
+      const uid = typeof process.getuid === 'function' ? process.getuid() : 1000;
+      const runCmd = parseCli(['schedule', 'run', '7b62e901d4ab42669dd6d6212e3b92ce']);
+      assert.equal(runCmd.kind, 'schedule');
+      const { ctx, getStdout, getStderr } = makeTestContext({
+        isTTY: false,
+        handler: async () => ({ status: 'refused', code: 'SCHEDULE_DISPATCH_UNAVAILABLE' }),
+      });
+      const code = await runScheduleCommand(ctx, runCmd, {
+        prefixDir: tmpRoot,
+        uid,
+      });
+      assert.notEqual(code, ExitCode.Ok);
+      assert.equal(getStdout(), '');
+      assert.equal(getStderr(), '');
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
   });
 });
