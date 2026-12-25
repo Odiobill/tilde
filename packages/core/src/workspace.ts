@@ -501,6 +501,34 @@ const MIGRATIONS: readonly MigrationDefinition[] = [
       `);
     },
   },
+  {
+    version: 7,
+    name: 'model_profiles_and_favorites',
+    apply(db: DatabaseSync): void {
+      db.exec(`
+        CREATE TABLE model_profiles (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          provider_id TEXT NOT NULL,
+          model_id TEXT NOT NULL,
+          effort TEXT,
+          memory_default INTEGER,
+          rev_seq INTEGER NOT NULL DEFAULT 1,
+          revision TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        ) STRICT;
+
+        CREATE TABLE model_favorites (
+          provider_id TEXT NOT NULL,
+          model_id TEXT NOT NULL,
+          sort_order INTEGER NOT NULL,
+          created_at TEXT NOT NULL,
+          PRIMARY KEY (provider_id, model_id)
+        ) STRICT;
+      `);
+    },
+  },
 ];
 
 function readDbSchemaVersion(db: DatabaseSync): number {

@@ -92,11 +92,17 @@ export {
   type MemorySnapshot,
   type MemoryUndoParams,
   type MemoryUndoResult,
+  type ModelFavorite,
+  type ModelFavoriteParams,
+  type ModelProfile,
+  type ModelProfileInput,
+  type ModelProfileSaveParams,
   type ModelSwitchCommitParams,
   type ModelSwitchDisclosureCategory,
   type ModelSwitchPreviewParams,
   type ModelSwitchPreviewResult,
   type NoteOrigin,
+  type ReasoningEffort,
 } from './context.js';
 export {
   CURRENT_WORKSPACE_SCHEMA,

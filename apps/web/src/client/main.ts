@@ -1131,6 +1131,19 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
         query: currentQuery,
       });
     }
+    if (capabilities.raw.includes('models.profiles')) {
+      void Promise.allSettled([
+        transport.call('models.profiles', {}),
+        transport.call('models.favorites', {}),
+      ]).then(([profilesRes, favsRes]) => {
+        if (destroyed) return;
+        store.dispatch({
+          type: 'models_meta_updated',
+          ...(profilesRes.status === 'fulfilled' ? { profiles: profilesRes.value } : {}),
+          ...(favsRes.status === 'fulfilled' ? { favorites: favsRes.value } : {}),
+        });
+      });
+    }
 
     if ((managingProvider || onboardingStep === 2) && !store.getState().onboardingOpen) {
       store.dispatch({ type: 'onboarding_set', open: true });
@@ -2428,6 +2441,36 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
                   return;
                 }
                 store.dispatch({ type: 'config_updated', config: updated });
+              })
+              .catch(() => undefined);
+          },
+          onToggleFavorite: (providerId, modelId, enabled) => {
+            void transport
+              .call('models.favorite', { providerId, modelId, enabled })
+              .then(() => transport.call('models.favorites', {}))
+              .then((favorites) => {
+                if (destroyed) return;
+                store.dispatch({ type: 'models_meta_updated', favorites });
+                renderSettingsSlot(store.getState());
+              })
+              .catch(() => undefined);
+          },
+          onApplyProfile: (profile) => {
+            const activeId = store.getState().activeConversationId;
+            if (activeId && capabilities.raw.includes('models.review')) {
+              store.dispatch({ type: 'settings_set', open: false });
+              void startReviewedModelSwitch(activeId, profile.providerId, profile.modelId);
+              return;
+            }
+            void transport
+              .call('config.update', {
+                defaultProvider: profile.providerId,
+                defaultModel: profile.modelId,
+              })
+              .then((updated) => {
+                if (destroyed) return;
+                store.dispatch({ type: 'config_updated', config: updated });
+                renderSettingsSlot(store.getState());
               })
               .catch(() => undefined);
           },

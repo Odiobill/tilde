@@ -131,6 +131,15 @@ export {
   type ExportedTranscriptV1,
 } from './export.js';
 export {
+  InvalidModelProfileError,
+  ModelProfileConflictError,
+  createModelProfileStore,
+  formatUsageAvailability,
+  initialModelProfileRevision,
+  type ModelProfileStore,
+  type UsageSummaryDisplay,
+} from './model-profiles.js';
+export {
   MemoryRevisionConflictError,
   MemoryRevisionNotFoundError,
   createMemoryJournal,

@@ -8,6 +8,8 @@ import type {
   ConversationSummary,
   MachineProfile,
   MemoryProfileConflict,
+  ModelFavorite,
+  ModelProfile,
   NoteOrigin,
   PlanCheckPayload,
   PlanStatus,
@@ -39,6 +41,8 @@ export interface AppSnapshot {
   memoryObservedAt?: string;
   memoryOrigin?: NoteOrigin;
   memoryProfileConflicts?: MemoryProfileConflict[];
+  modelProfiles?: ModelProfile[];
+  modelFavorites?: ModelFavorite[];
   conversations?: ConversationSummary[];
   tasks?: TaskSummary[];
   activeConversationId?: string;
@@ -64,6 +68,8 @@ export interface WebAppState {
   memoryOrigin?: NoteOrigin;
   memoryProfileConflicts?: MemoryProfileConflict[];
   activeContext?: ContextView;
+  modelProfiles: ModelProfile[];
+  modelFavorites: ModelFavorite[];
   conversations: ConversationSummary[];
   conversationsFilter: ConversationPageFilter;
   conversationsQuery: string;
@@ -139,6 +145,7 @@ export type WebAction =
       profileConflicts?: MemoryProfileConflict[];
     }
   | { type: 'context_loaded'; context: ContextView | undefined }
+  | { type: 'models_meta_updated'; profiles?: ModelProfile[]; favorites?: ModelFavorite[] }
   | { type: 'model_selected'; providerId?: string; modelId?: string }
   | { type: 'rail_set'; open: boolean }
   | { type: 'rail_toggle' }
@@ -177,6 +184,8 @@ function createDefaultState(initial?: Partial<WebAppState>): WebAppState {
     memoryOrigin: initial?.memoryOrigin,
     memoryProfileConflicts: initial?.memoryProfileConflicts,
     activeContext: initial?.activeContext,
+    modelProfiles: initial?.modelProfiles ? [...initial.modelProfiles] : [],
+    modelFavorites: initial?.modelFavorites ? [...initial.modelFavorites] : [],
     conversations: initial?.conversations ? [...initial.conversations] : [],
     conversationsFilter: initial?.conversationsFilter ?? 'all',
     conversationsQuery: initial?.conversationsQuery ?? '',
@@ -713,6 +722,8 @@ export function reduceState(state: WebAppState, action: WebAction): WebAppState 
           snap.memoryProfileConflicts !== undefined
             ? snap.memoryProfileConflicts
             : state.memoryProfileConflicts,
+        modelProfiles: snap.modelProfiles ? [...snap.modelProfiles] : state.modelProfiles,
+        modelFavorites: snap.modelFavorites ? [...snap.modelFavorites] : state.modelFavorites,
         conversations: snap.conversations
           ? sortConversations(snap.conversations)
           : state.conversations,
@@ -923,6 +934,14 @@ export function reduceState(state: WebAppState, action: WebAction): WebAppState 
       return {
         ...state,
         activeContext: action.context,
+      };
+    }
+
+    case 'models_meta_updated': {
+      return {
+        ...state,
+        ...(action.profiles !== undefined ? { modelProfiles: [...action.profiles] } : {}),
+        ...(action.favorites !== undefined ? { modelFavorites: [...action.favorites] } : {}),
       };
     }
 

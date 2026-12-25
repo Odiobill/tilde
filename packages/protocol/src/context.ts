@@ -147,3 +147,45 @@ export interface ModelSwitchPreviewResult {
 export interface ModelSwitchCommitParams {
   token: string;
 }
+
+export type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh';
+
+export interface ModelProfile {
+  id: string;
+  name: string;
+  providerId: string;
+  modelId: string;
+  effort?: ReasoningEffort;
+  memoryDefault?: boolean;
+  revision: Revision;
+  updatedAt: string;
+  unavailable?: boolean;
+  unavailableReason?: string;
+}
+
+export interface ModelProfileInput {
+  id: string;
+  name: string;
+  providerId: string;
+  modelId: string;
+  effort?: ReasoningEffort | null;
+  memoryDefault?: boolean | null;
+}
+
+export interface ModelProfileSaveParams {
+  profile: ModelProfileInput;
+  expectedRevision: Revision;
+}
+
+export interface ModelFavorite {
+  providerId: string;
+  modelId: string;
+  sortOrder: number;
+  createdAt: string;
+}
+
+export interface ModelFavoriteParams {
+  providerId: string;
+  modelId: string;
+  enabled: boolean;
+}

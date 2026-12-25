@@ -17,6 +17,17 @@ export type CliCommand =
       revision?: string;
       json?: boolean;
     }
+  | {
+      kind: 'models';
+      action: 'list' | 'profiles' | 'save' | 'favorite' | 'unfavorite' | 'check';
+      profileId?: string;
+      name?: string;
+      providerId?: string;
+      modelId?: string;
+      effort?: 'low' | 'medium' | 'high' | 'xhigh';
+      memoryDefault?: boolean;
+      json?: boolean;
+    }
   | { kind: 'daemon'; action: 'start' | 'stop' | 'status' | 'foreground' }
   | (WebOptions & {
       kind: 'web';
@@ -40,6 +51,8 @@ export class UsageError extends Error {
 
 const CONVERSATION_ID_RE = /^[1-9][0-9]*$/;
 const MEMORY_ACTIONS = new Set(['print', 'edit', 'path', 'history', 'show', 'clear', 'undo']);
+const MODELS_ACTIONS = new Set(['list', 'profiles', 'save', 'favorite', 'unfavorite', 'check']);
+const ALLOWED_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh']);
 const DAEMON_ACTIONS = new Set(['start', 'stop', 'status', 'foreground']);
 const WEB_ACTIONS = new Set(['start', 'enable', 'disable', 'stop', 'status', 'setup-code', 'reset-password']);
 
@@ -327,6 +340,97 @@ function parseMemory(args: string[]): CliCommand {
   };
 }
 
+function parseModels(args: string[]): CliCommand {
+  const { values, positionals } = runParseArgs(
+    args,
+    {
+      name: { type: 'string' },
+      provider: { type: 'string', short: 'p' },
+      model: { type: 'string', short: 'm' },
+      effort: { type: 'string' },
+      'memory-default': { type: 'string' },
+      json: { type: 'boolean' },
+      help: { type: 'boolean', short: 'h' },
+    },
+    true,
+  );
+  if (values.help) {
+    return { kind: 'help', topic: 'models' };
+  }
+  const action = positionals[0] ?? 'list';
+  if (!MODELS_ACTIONS.has(action)) {
+    throw new UsageError(
+      `Unknown models action "${action}": expected list, profiles, save, favorite, unfavorite, or check`,
+    );
+  }
+  if (action === 'check') {
+    if (positionals.length < 2 || positionals[1].trim().length === 0) {
+      throw new UsageError('models check requires a provider id');
+    }
+    return {
+      kind: 'models',
+      action: 'check',
+      providerId: positionals[1].trim(),
+      ...(values.json ? { json: true } : {}),
+    };
+  }
+  if (action === 'favorite' || action === 'unfavorite') {
+    if (positionals.length < 3) {
+      throw new UsageError(`models ${action} requires <provider> <model>`);
+    }
+    return {
+      kind: 'models',
+      action,
+      providerId: positionals[1].trim(),
+      modelId: positionals[2].trim(),
+    };
+  }
+  if (action === 'save') {
+    if (positionals.length < 2 || positionals[1].trim().length === 0) {
+      throw new UsageError('models save requires a profile id');
+    }
+    if (!values.provider || values.provider.trim().length === 0) {
+      throw new UsageError('models save requires --provider <id>');
+    }
+    if (!values.model || values.model.trim().length === 0) {
+      throw new UsageError('models save requires --model <id>');
+    }
+    let effort: 'low' | 'medium' | 'high' | 'xhigh' | undefined;
+    if (values.effort !== undefined) {
+      if (!ALLOWED_EFFORTS.has(values.effort)) {
+        throw new UsageError('models save --effort must be low, medium, high, or xhigh');
+      }
+      effort = values.effort as 'low' | 'medium' | 'high' | 'xhigh';
+    }
+    let memoryDefault: boolean | undefined;
+    if (values['memory-default'] !== undefined) {
+      if (values['memory-default'] === 'on' || values['memory-default'] === 'true') {
+        memoryDefault = true;
+      } else if (values['memory-default'] === 'off' || values['memory-default'] === 'false') {
+        memoryDefault = false;
+      } else {
+        throw new UsageError('models save --memory-default must be on or off');
+      }
+    }
+    return {
+      kind: 'models',
+      action: 'save',
+      profileId: positionals[1].trim(),
+      ...(values.name !== undefined ? { name: values.name } : {}),
+      providerId: values.provider.trim(),
+      modelId: values.model.trim(),
+      ...(effort !== undefined ? { effort } : {}),
+      ...(memoryDefault !== undefined ? { memoryDefault } : {}),
+      ...(values.json ? { json: true } : {}),
+    };
+  }
+  return {
+    kind: 'models',
+    action: action as 'list' | 'profiles',
+    ...(values.json ? { json: true } : {}),
+  };
+}
+
 function parseDaemon(args: string[]): CliCommand {
   const { values, positionals } = runParseArgs(
     args,
@@ -540,6 +644,7 @@ const SUBCOMMAND_PARSERS: Record<string, (args: string[]) => CliCommand> = {
   setup: parseSetup,
   doctor: parseDoctor,
   memory: parseMemory,
+  models: parseModels,
   daemon: parseDaemon,
   web: parseWeb,
   backup: parseBackup,
@@ -674,6 +779,11 @@ const TOPIC_HELP: Record<string, string> = {
     'Usage: tilde memory [print|edit|path|history|show <rev>|clear|undo <rev>]',
     '',
     'View, edit, inspect revision history, clear, or undo persistent Tilde machine memory (defaults to print).',
+  ].join('\n'),
+  models: [
+    'Usage: tilde models [list|profiles|save <id> --provider <p> --model <m>|favorite <p> <m>|unfavorite <p> <m>|check <p>]',
+    '',
+    'Inspect configured providers, manage reusable model profiles and favorites, or run a user-initiated provider check.',
   ].join('\n'),
   daemon: [
     'Usage: tilde daemon [start|stop|status|foreground]',

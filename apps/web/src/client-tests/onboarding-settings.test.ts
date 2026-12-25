@@ -709,6 +709,71 @@ describe('renderSettingsDrawer', () => {
       'undo:mem:1:prev',
     ]);
   });
+
+  it('orders favorite models first, shows profile unavailable states, and reports usage as Unavailable (M3.5)', () => {
+    const doc = createFakeDocument();
+    const calls: string[] = [];
+
+    const providers = makeProviders().map((p) => ({ ...p, configured: true }));
+    const state = makeState({
+      settingsOpen: true,
+      providers,
+      config: { defaultProvider: 'anthropic', defaultModel: 'claude-sonnet-4-5' } as TildeConfig,
+      modelFavorites: [
+        {
+          providerId: 'openai-codex',
+          modelId: 'gpt-5',
+          sortOrder: 1,
+          createdAt: '2026-12-25T08:00:00.000Z',
+        },
+      ],
+      modelProfiles: [
+        {
+          id: 'coding',
+          name: 'Coding',
+          providerId: 'openai-codex',
+          modelId: 'gpt-5-codex',
+          effort: 'high',
+          revision: 'profile:coding:1',
+          updatedAt: '2026-12-25T08:00:00.000Z',
+        },
+        {
+          id: 'offline-local',
+          name: 'Offline Local',
+          providerId: 'missing-local',
+          modelId: 'qwen3:8b',
+          revision: 'profile:offline-local:1',
+          updatedAt: '2026-12-25T08:00:00.000Z',
+          unavailable: true,
+          unavailableReason: 'Provider "missing-local" is not configured',
+        },
+      ],
+    });
+
+    const drawer = renderSettingsDrawer(
+      doc.asDocument(),
+      state,
+      makeSettingsCallbacks({
+        section: 'Models',
+        onToggleFavorite: (p, m, enabled) => calls.push(`fav:${p}:${m}:${enabled}`),
+        onApplyProfile: (profile) => calls.push(`apply:${profile.id}`),
+      }),
+    ) as unknown as FakeElement;
+
+    const select = drawer.querySelector('[data-field="settings-model"]')!;
+    const firstOptionText = select.children[0]!.textContent;
+    assert.match(firstOptionText, /★ OpenAI Codex · gpt-5/);
+    assert.match(drawer.textContent, /Usage & cost: Unavailable/);
+    assert.match(drawer.textContent, /Unavailable: Provider "missing-local" is not configured/);
+
+    const applyButtons = drawer.querySelectorAll('button[data-action="apply-profile"]');
+    const codingBtn = applyButtons.find((b) => b.dataset.profileId === 'coding')!;
+    const offlineBtn = applyButtons.find((b) => b.dataset.profileId === 'offline-local')!;
+    assert.equal(offlineBtn.getAttribute('disabled') !== null || offlineBtn.disabled, true);
+    click(codingBtn);
+    click(drawer.querySelector('button[data-action="toggle-favorite"]')!);
+    assert.deepEqual(calls, ['apply:coding', 'fav:anthropic:claude-sonnet-4-5:true']);
+  });
 });
 
 describe('mountTildeWebApp', () => {

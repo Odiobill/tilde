@@ -137,6 +137,7 @@ export const DAEMON_CAPABILITIES: readonly string[] = Object.freeze([
   'memory.journal',
   'context.policy',
   'models.review',
+  'models.profiles',
   'send.context_gate',
 ]);
 
@@ -921,6 +922,102 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
         to: review.to,
       });
     },
+    'models.profiles': async (params) => {
+      optionalParamsObject(params, 'models.profiles');
+      return await deps.engine.listModelProfiles();
+    },
+    'models.saveProfile': async (params) => {
+      const obj = requiredParamsObject(params, 'models.saveProfile');
+      const expectedRevision = requireNonEmptyString(
+        obj,
+        'expectedRevision',
+        'models.saveProfile',
+      );
+      const profileRaw = obj.profile;
+      if (!isPlainObject(profileRaw)) {
+        throw new InvalidRpcParamsError('models.saveProfile requires object "profile"');
+      }
+      const allowedProfileKeys = new Set([
+        'id',
+        'name',
+        'providerId',
+        'modelId',
+        'effort',
+        'memoryDefault',
+      ]);
+      for (const key of Object.keys(profileRaw)) {
+        if (FORBIDDEN_KEYS.has(key) || !allowedProfileKeys.has(key)) {
+          throw new InvalidRpcParamsError(
+            `models.saveProfile unknown or disallowed profile field "${key}"`,
+          );
+        }
+      }
+      const id = requireNonEmptyString(profileRaw, 'id', 'models.saveProfile.profile');
+      const name = requireNonEmptyString(profileRaw, 'name', 'models.saveProfile.profile');
+      const providerId = requireNonEmptyString(
+        profileRaw,
+        'providerId',
+        'models.saveProfile.profile',
+      );
+      const modelId = requireNonEmptyString(
+        profileRaw,
+        'modelId',
+        'models.saveProfile.profile',
+      );
+      const effortRaw = profileRaw.effort;
+      let effort: 'low' | 'medium' | 'high' | 'xhigh' | null | undefined;
+      if (effortRaw === null || effortRaw === undefined) {
+        effort = effortRaw;
+      } else if (
+        effortRaw === 'low' ||
+        effortRaw === 'medium' ||
+        effortRaw === 'high' ||
+        effortRaw === 'xhigh'
+      ) {
+        effort = effortRaw;
+      } else {
+        throw new InvalidRpcParamsError(
+          'models.saveProfile.profile "effort" must be low, medium, high, xhigh, or null',
+        );
+      }
+      const memDefaultRaw = profileRaw.memoryDefault;
+      let memoryDefault: boolean | null | undefined;
+      if (memDefaultRaw === null || memDefaultRaw === undefined || typeof memDefaultRaw === 'boolean') {
+        memoryDefault = memDefaultRaw;
+      } else {
+        throw new InvalidRpcParamsError(
+          'models.saveProfile.profile "memoryDefault" must be boolean or null',
+        );
+      }
+      return await deps.engine.saveModelProfile({
+        expectedRevision,
+        profile: {
+          id,
+          name,
+          providerId,
+          modelId,
+          ...(effort !== undefined ? { effort } : {}),
+          ...(memoryDefault !== undefined ? { memoryDefault } : {}),
+        },
+      });
+    },
+    'models.favorites': async (params) => {
+      optionalParamsObject(params, 'models.favorites');
+      return await deps.engine.listModelFavorites();
+    },
+    'models.favorite': async (params) => {
+      const obj = requiredParamsObject(params, 'models.favorite');
+      const providerId = requireNonEmptyString(obj, 'providerId', 'models.favorite');
+      const modelId = requireNonEmptyString(obj, 'modelId', 'models.favorite');
+      if (typeof obj.enabled !== 'boolean') {
+        throw new InvalidRpcParamsError('models.favorite requires boolean "enabled"');
+      }
+      return await deps.engine.setModelFavorite({
+        providerId,
+        modelId,
+        enabled: obj.enabled,
+      });
+    },
     'conversations.list': async (params) => {
       optionalParamsObject(params, 'conversations.list');
       return await deps.engine.listConversations();
@@ -1041,10 +1138,12 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
       const title = optionalString(obj, 'title', 'conversations.create');
       const providerId = optionalNonEmptyString(obj, 'providerId', 'conversations.create');
       const modelId = optionalNonEmptyString(obj, 'modelId', 'conversations.create');
+      const profileId = optionalNonEmptyString(obj, 'profileId', 'conversations.create');
       return await deps.engine.createConversation({
         ...(title !== undefined ? { title } : {}),
         ...(providerId !== undefined ? { providerId } : {}),
         ...(modelId !== undefined ? { modelId } : {}),
+        ...(profileId !== undefined ? { profileId } : {}),
       });
     },
     'conversations.get': async (params) => {

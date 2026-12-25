@@ -43,6 +43,10 @@ import type {
   MemorySetResult,
   MemoryUndoParams,
   MemoryUndoResult,
+  ModelFavorite,
+  ModelFavoriteParams,
+  ModelProfile,
+  ModelProfileSaveParams,
   ModelSwitchCommitParams,
   ModelSwitchPreviewParams,
   ModelSwitchPreviewResult,
@@ -180,6 +184,22 @@ export interface TildeRpcMethods {
     params: ModelSwitchCommitParams;
     result: ContextView;
   };
+  'models.profiles': {
+    params: Record<string, never> | undefined;
+    result: ModelProfile[];
+  };
+  'models.saveProfile': {
+    params: ModelProfileSaveParams;
+    result: ModelProfile;
+  };
+  'models.favorites': {
+    params: Record<string, never> | undefined;
+    result: ModelFavorite[];
+  };
+  'models.favorite': {
+    params: ModelFavoriteParams;
+    result: { ok: true };
+  };
   'conversations.list': {
     params: undefined;
     result: ConversationSummary[];
@@ -205,7 +225,9 @@ export interface TildeRpcMethods {
     result: { ok: true };
   };
   'conversations.create': {
-    params: { title?: string; providerId?: string; modelId?: string } | undefined;
+    params:
+      | { title?: string; providerId?: string; modelId?: string; profileId?: string }
+      | undefined;
     result: ConversationSummary;
   };
   'conversations.get': {
@@ -327,6 +349,10 @@ export const RPC_METHOD_EXPOSURE: Readonly<Record<TildeRpcMethod, RpcExposure>> 
   'context.update': 'browser',
   'models.previewSwitch': 'browser',
   'models.commitSwitch': 'browser',
+  'models.profiles': 'browser',
+  'models.saveProfile': 'browser',
+  'models.favorites': 'browser',
+  'models.favorite': 'browser',
   'conversations.list': 'browser',
   'conversations.page': 'browser',
   'conversations.update': 'browser',

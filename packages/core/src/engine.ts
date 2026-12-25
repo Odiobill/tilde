@@ -73,6 +73,10 @@ import {
   type MachineProfile,
   type MessageRow,
   type MessagesPageParams,
+  type ModelFavorite,
+  type ModelFavoriteParams,
+  type ModelProfile,
+  type ModelProfileSaveParams,
   type ModelSwitchDisclosureCategory,
   type ModelSwitchPreviewParams,
   type PlanCheckPayload,
@@ -124,6 +128,11 @@ import {
   createMemoryJournal,
   type MemoryJournal,
 } from './memory-history.js';
+import {
+  createModelProfileStore,
+  InvalidModelProfileError,
+  type ModelProfileStore,
+} from './model-profiles.js';
 import {
   createDraftStore,
   type DraftStore,
@@ -259,7 +268,12 @@ export interface TildeEngine {
     title?: string;
     providerId?: string;
     modelId?: string;
+    profileId?: string;
   }): Promise<ConversationSummary>;
+  listModelProfiles(): Promise<ModelProfile[]>;
+  saveModelProfile(params: ModelProfileSaveParams): Promise<ModelProfile>;
+  listModelFavorites(): Promise<ModelFavorite[]>;
+  setModelFavorite(params: ModelFavoriteParams): Promise<{ ok: true }>;
   getConversation(conversationId: string): Promise<{
     summary: ConversationSummary;
     messages: ConversationMessage[];
@@ -738,6 +752,7 @@ export async function createTildeEngine(
   let submissions: SubmissionCoordinator | undefined;
   let memoryJournal: MemoryJournal | undefined;
   let contextStore: ContextStore | undefined;
+  let modelProfiles: ModelProfileStore | undefined;
   let unsubConfigChange: (() => void) | undefined;
   let unsubAuthChange: (() => void) | undefined;
   let modelCacheGeneration = 0;
@@ -2490,6 +2505,7 @@ export async function createTildeEngine(
       taskAcks = createTaskAcknowledgementStore(workspace);
       submissions = createSubmissionCoordinator(workspace);
       contextStore = createContextStore(workspace);
+      modelProfiles = createModelProfileStore(workspace);
       unsubConfigChange = options.config.onChange?.(() => {
         invalidateModelCacheInternal();
       });
@@ -2908,9 +2924,20 @@ export async function createTildeEngine(
     async createConversation(convOptions): Promise<ConversationSummary> {
       const activeHarness = assertStarted();
       const cfg = await options.config.load();
-      const providerId = convOptions?.providerId ?? cfg.defaultProvider;
+      let selectedProfile: ModelProfile | undefined;
+      if (convOptions?.profileId) {
+        selectedProfile = modelProfiles?.getProfile(convOptions.profileId);
+        if (!selectedProfile) {
+          throw new InvalidModelProfileError(
+            `Model profile "${convOptions.profileId}" was not found`,
+          );
+        }
+      }
+      const providerId =
+        convOptions?.providerId ?? selectedProfile?.providerId ?? cfg.defaultProvider;
       let modelId =
         convOptions?.modelId ??
+        selectedProfile?.modelId ??
         (convOptions?.providerId && convOptions.providerId !== cfg.defaultProvider
           ? undefined
           : cfg.defaultModel);
@@ -2971,7 +2998,18 @@ export async function createTildeEngine(
         contextStore.ensure(
           String(conversation.id),
           { providerId, modelId, endpointId },
-          { destinationVerified: verified },
+          {
+            destinationVerified: verified,
+            ...(selectedProfile?.memoryDefault !== undefined
+              ? { memory: selectedProfile.memoryDefault }
+              : {}),
+          },
+        );
+      } else if (selectedProfile?.memoryDefault !== undefined && contextStore) {
+        contextStore.ensure(
+          String(conversation.id),
+          { providerId: providerId ?? '', modelId: modelId ?? '', endpointId: '' },
+          { memory: selectedProfile.memoryDefault },
         );
       }
 
@@ -2984,6 +3022,57 @@ export async function createTildeEngine(
         timestamp: nowIso(),
       });
       return summary;
+    },
+
+    async listModelProfiles(): Promise<ModelProfile[]> {
+      assertStarted();
+      const profiles = modelProfiles!.listProfiles();
+      const providers = await options.auth.listProviders();
+      const byId = new Map(providers.map((p) => [p.providerId, p]));
+      return profiles.map((profile) => {
+        const provider = byId.get(profile.providerId);
+        if (!provider) {
+          return {
+            ...profile,
+            unavailable: true,
+            unavailableReason: `Provider "${profile.providerId}" is not configured`,
+          };
+        }
+        if (!provider.configured) {
+          return {
+            ...profile,
+            unavailable: true,
+            unavailableReason: `Sign in to "${provider.name}" to use this profile`,
+          };
+        }
+        if (
+          provider.models &&
+          provider.models.length > 0 &&
+          !provider.models.includes(profile.modelId)
+        ) {
+          return {
+            ...profile,
+            unavailable: true,
+            unavailableReason: `Model "${profile.modelId}" is unavailable on ${provider.name}`,
+          };
+        }
+        return profile;
+      });
+    },
+
+    async saveModelProfile(params: ModelProfileSaveParams): Promise<ModelProfile> {
+      assertStarted();
+      return modelProfiles!.saveProfile(params);
+    },
+
+    async listModelFavorites(): Promise<ModelFavorite[]> {
+      assertStarted();
+      return modelProfiles!.listFavorites();
+    },
+
+    async setModelFavorite(params: ModelFavoriteParams): Promise<{ ok: true }> {
+      assertStarted();
+      return modelProfiles!.setFavorite(params);
     },
 
     async getConversation(conversationId: string): Promise<{

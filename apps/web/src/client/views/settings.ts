@@ -1,6 +1,7 @@
 import type {
   MemoryRevisionDetail,
   MemoryRevisionMeta,
+  ModelProfile,
 } from '@tilde/protocol';
 import { renderMemorySection, type MemoryConflictState } from './memory.js';
 import { renderModels } from './models.js';
@@ -37,6 +38,8 @@ export interface SettingsCallbacks extends ProvidersCallbacks {
   onResolveMemoryConflict?(choice: 'keep-mine' | 'use-latest'): void;
   onRefreshProfile(): void;
   onSelectDefaultModel(providerId: string, modelId: string): void;
+  onToggleFavorite?(providerId: string, modelId: string, enabled: boolean): void;
+  onApplyProfile?(profile: ModelProfile): void;
   onRerunSetup(): void;
   onSelectTheme(theme: ThemePreference): void;
   onEnableNotifications(): void;
@@ -214,7 +217,10 @@ export function renderSettingsDrawer(
         on: { click: () => callbacks.onRerunSetup() },
       }),
     ),
-    renderModels(doc, state, callbacks.onSelectDefaultModel),
+    renderModels(doc, state, callbacks.onSelectDefaultModel, {
+      onToggleFavorite: callbacks.onToggleFavorite,
+      onApplyProfile: callbacks.onApplyProfile,
+    }),
   );
 
   const appearanceSection = el(

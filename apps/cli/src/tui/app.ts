@@ -90,6 +90,7 @@ const SLASH_COMMANDS: SlashCommand[] = [
   { name: 'switch', description: 'Switch or search conversations' },
   { name: 'tasks', description: 'Open the Task Center' },
   { name: 'memory', description: 'Review living memory, history, undo, or toggle chat memory' },
+  { name: 'models', description: 'List model profiles/favorites or switch model with review' },
   { name: 'earlier', description: 'Load earlier messages in this conversation' },
   { name: 'rename', description: 'Rename the current conversation' },
   { name: 'pin', description: 'Pin the current conversation' },
@@ -675,6 +676,10 @@ export class TildeTuiApp {
     }
     if (text === '/memory clear') {
       await this.clearCurrentMemory();
+      return;
+    }
+    if (text === '/models' || text.startsWith('/models ')) {
+      await this.handleModelsSlashCommand(text.slice('/models'.length).trim());
       return;
     }
     if (text === '/earlier') {
@@ -1486,6 +1491,110 @@ export class TildeTuiApp {
       this.requestRender();
     } catch (err) {
       this.footer.setNotice(`Could not clear memory: ${errorMessage(err)}`);
+      this.requestRender();
+    }
+  }
+
+  private async handleModelsSlashCommand(arg: string): Promise<void> {
+    const client = this.client;
+    if (!client || this.exiting || this.reconnecting) {
+      return;
+    }
+    try {
+      if (arg.startsWith('switch ')) {
+        const parts = arg.slice('switch '.length).trim().split(/\s+/);
+        const providerId = parts[0];
+        const modelId = parts[1];
+        const convId = this.state?.summary.id;
+        if (!providerId || !modelId || !convId) {
+          this.footer.setNotice('Usage: /models switch <provider> <model> (inside a conversation)');
+          this.requestRender();
+          return;
+        }
+        const ctx = await client.call('context.get', { conversationId: convId });
+        const preview = await client.call('models.previewSwitch', {
+          conversationId: convId,
+          expectedRevision: ctx.revision,
+          destination: { providerId, modelId },
+        });
+        this.closeSwitcher();
+        const overlay = new ContextReviewOverlay(
+          {
+            conversationId: convId,
+            conversationTitle: this.state?.summary.title,
+            from: preview.from,
+            to: preview.to,
+            categories: preview.categories,
+            messageCount: preview.messageCount,
+            memoryEnabled: preview.memoryEnabled,
+            skillsEnabled: preview.skillsEnabled,
+          },
+          this.theme,
+          {
+            onStartNewChat: () => {
+              this.closeSwitcher();
+              this.startNewConversation();
+              this.footer.setNotice('Started a new chat with zero copied history.');
+              this.requestRender();
+            },
+            onConfirmSwitch: () => {
+              this.closeSwitcher();
+              void client
+                .call('models.commitSwitch', { token: preview.token })
+                .then((updated) => {
+                  this.draftController.rebindContextRevision(convId, updated.revision);
+                  if (this.state?.summary.id === convId) {
+                    this.state = {
+                      ...this.state,
+                      summary: {
+                        ...this.state.summary,
+                        contextRevision: updated.revision,
+                        providerId: updated.destination.providerId,
+                        modelId: updated.destination.modelId,
+                      },
+                    };
+                    this.syncHeader();
+                  }
+                  this.footer.setNotice(
+                    `Switched destination to ${updated.destination.providerId} / ${updated.destination.modelId}.`,
+                  );
+                  this.requestRender();
+                })
+                .catch((err) => {
+                  this.footer.setNotice(`Model switch failed: ${errorMessage(err)}`);
+                  this.requestRender();
+                });
+            },
+            onCancel: () => {
+              this.closeSwitcher();
+              this.footer.setNotice('Model switch cancelled.');
+              this.requestRender();
+            },
+          },
+        );
+        this.switcherOverlay = this.tui.showOverlay(overlay, { width: '85%', maxHeight: '60%' });
+        this.requestRender();
+        return;
+      }
+
+      const [profiles, favorites] = await Promise.all([
+        client.call('models.profiles', {}).catch(() => []),
+        client.call('models.favorites', {}).catch(() => []),
+      ]);
+      const profileSummary =
+        profiles.length > 0
+          ? profiles.map((p) => `${p.name}${p.unavailable ? ' (unavailable)' : ''}`).join(', ')
+          : 'none';
+      const favSummary =
+        favorites.length > 0
+          ? favorites.map((f) => `${f.providerId}/${f.modelId}`).join(', ')
+          : 'none';
+      this.footer.setNotice(
+        `Profiles: ${profileSummary} · Favorites: ${favSummary} · Usage/cost: Unavailable · /models switch <provider> <model>`,
+      );
+      this.requestRender();
+    } catch (err) {
+      this.footer.setNotice(`Could not inspect models: ${errorMessage(err)}`);
       this.requestRender();
     }
   }
