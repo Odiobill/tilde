@@ -58,6 +58,7 @@ export interface TildeToolsDeps {
   memory: MemoryStore;
   memoryJournal?: MemoryJournal;
   isMemoryEnabled?: (conversationId: string) => boolean | Promise<boolean>;
+  assertDispatchContext?: (conversationId: string) => Promise<void>;
   planStore: PlanStore;
   getProfile: () => Promise<MachineProfile>;
   onActivityOutput?: (
@@ -520,6 +521,9 @@ export function createTildeToolsExtension(deps: TildeToolsDeps): Extension {
 
   const tildePromptSection = section('tilde_context', async (input) => {
     const convId = String(input.conversationId);
+    if (deps.assertDispatchContext) {
+      await deps.assertDispatchContext(convId);
+    }
     const memoryEnabled = deps.isMemoryEnabled ? await deps.isMemoryEnabled(convId) : true;
     const [profile, memory] = await Promise.all([
       deps.getProfile(),

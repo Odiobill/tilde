@@ -53,7 +53,10 @@ export {
   ConversationNotFoundError,
   ElevationAlreadyStartedError,
   createTildeEngine,
+  type CommitModelSwitchInput,
   type CreateTildeEngineOptions,
+  type ModelSwitchPreviewData,
+  type SendInput,
   type TildeEngine,
 } from './engine.js';
 export {

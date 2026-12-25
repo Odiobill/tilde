@@ -56,7 +56,9 @@ export interface TuiDraftController {
   createProvisionalKey(): string;
   isProvisional(chatKey: string): boolean;
   getText(chatKey: string): string;
-  setText(chatKey: string, text: string): void;
+  setText(chatKey: string, text: string, displayedContextRevision?: Revision): void;
+  getBoundContextRevision(chatKey: string): Revision | undefined;
+  rebindContextRevision(chatKey: string, nextRevision: Revision): void;
   isPendingSync(chatKey: string): boolean;
   hasDirtyDrafts(): boolean;
   getConflict(chatKey: string): TuiDraftConflict | undefined;
@@ -240,9 +242,15 @@ export function createTuiDraftController(deps: TuiDraftControllerDeps): TuiDraft
       return entries.get(chatKey)?.text ?? '';
     },
 
-    setText(chatKey: string, text: string): void {
+    setText(chatKey: string, text: string, displayedContextRevision?: Revision): void {
       const entry = getOrCreate(chatKey);
       if (entry.text === text) return;
+      const wasEmpty = entry.text.length === 0;
+      if (wasEmpty && text.length > 0 && displayedContextRevision) {
+        entry.contextRevision = displayedContextRevision;
+      } else if (text.length === 0 && displayedContextRevision) {
+        entry.contextRevision = displayedContextRevision;
+      }
       entry.text = text;
       entry.dirty = true;
       entry.saveSeq += 1;
@@ -252,6 +260,16 @@ export function createTuiDraftController(deps: TuiDraftControllerDeps): TuiDraft
         }
         scheduleSave(chatKey, entry);
       }
+      deps.onChange?.();
+    },
+
+    getBoundContextRevision(chatKey: string): Revision | undefined {
+      return entries.get(chatKey)?.contextRevision;
+    },
+
+    rebindContextRevision(chatKey: string, nextRevision: Revision): void {
+      const entry = getOrCreate(chatKey);
+      entry.contextRevision = nextRevision;
       deps.onChange?.();
     },
 
@@ -275,7 +293,8 @@ export function createTuiDraftController(deps: TuiDraftControllerDeps): TuiDraft
     async loadConversation(conversationId: string, contextRevision?: Revision): Promise<void> {
       const epoch = sessionEpoch;
       const entry = getOrCreate(conversationId);
-      if (contextRevision) {
+      // Never silently rebind a non-empty draft to a newer contextRevision.
+      if (contextRevision && (entry.text.length === 0 || !entry.contextRevision)) {
         entry.contextRevision = contextRevision;
       }
       if (!deps.supportsDrafts() || !deps.isConnected()) return;

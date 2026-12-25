@@ -24,10 +24,14 @@ export class DestinationUnavailableError extends Error {
 
 export class ConfirmationRequiredError extends Error {
   readonly code = 'CONFIRMATION_REQUIRED';
+  readonly currentRevision?: string;
 
-  constructor(message: string) {
+  constructor(message: string, currentRevision?: string) {
     super(`CONFIRMATION_REQUIRED: ${message}`);
     this.name = 'ConfirmationRequiredError';
+    if (currentRevision !== undefined) {
+      this.currentRevision = currentRevision;
+    }
   }
 }
 

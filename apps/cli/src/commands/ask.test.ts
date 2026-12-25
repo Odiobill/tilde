@@ -9,6 +9,7 @@ import type {
   TildeConfig,
 } from '@tilde/protocol';
 import { UsageError } from '../args.js';
+import { DaemonRpcError } from '../client.js';
 import { createCliContext, ExitCode, type CliContext } from '../context.js';
 import type { HandoffResult } from '../handoff.js';
 import { runCli } from '../main.js';
@@ -1020,6 +1021,50 @@ describe('tilde ask', () => {
       });
       assert.equal(code, ExitCode.Ok);
       assert.ok(capturedRequestId && capturedRequestId.length > 0, 'Expected requestId on conversations.send');
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('sends contextRevision when daemon advertises send.context_gate and explains CONFIRMATION_REQUIRED non-interactively (M3.4)', async () => {
+    const fake = new FakeDaemonClient();
+    fake.respond('health', () => ({
+      ok: true as const,
+      pid: 1,
+      version: '0.3.0',
+      epoch: 'ep-ask',
+      capabilities: ['submissions.idempotent', 'context.policy', 'send.context_gate'],
+    }));
+    setupBasicFake(fake, undefined, '61');
+    fake.respond('context.get', () => ({
+      conversationId: '61',
+      revision: 'ctx:61:1',
+      destination: { providerId: 'local', modelId: 'qwen', endpointId: 'ep:1' },
+      memory: true,
+      skills: true,
+    }));
+    let capturedContextRev: string | undefined;
+    fake.respond('conversations.send', (params) => {
+      capturedContextRev = params.contextRevision;
+      throw new DaemonRpcError(
+        'Destination changed on another client',
+        -32000,
+        'CONFIRMATION_REQUIRED',
+      );
+    });
+
+    const { ctx, getStderr, cleanup } = await makeCtx(fake);
+    try {
+      const code = await runAsk(ctx, {
+        kind: 'ask',
+        prompt: 'Check disk',
+        background: true,
+        newConversation: true,
+        json: false,
+      });
+      assert.equal(code, ExitCode.Error);
+      assert.equal(capturedContextRev, 'ctx:61:1');
+      assert.match(getStderr(), /tilde ask --new/);
     } finally {
       await cleanup();
     }

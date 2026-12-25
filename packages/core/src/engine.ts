@@ -111,6 +111,7 @@ import {
   type HistoryHelpers,
 } from './history.js';
 import {
+  ClientUpgradeRequiredError,
   createContextStore,
   type ContextStore,
 } from './context.js';
@@ -229,6 +230,16 @@ export interface CommitModelSwitchInput {
   to: { providerId: string; modelId: string; endpointId: string };
 }
 
+export interface SendInput {
+  conversationId: string;
+  content: string;
+  providerId?: string;
+  modelId?: string;
+  requestId?: string;
+  contextRevision?: string;
+  draftRevision?: string;
+}
+
 export interface TildeEngine {
   readonly epoch: string;
   start(): Promise<void>;
@@ -240,6 +251,8 @@ export interface TildeEngine {
   updateContext(params: ContextUpdateParams): Promise<ContextView>;
   previewModelSwitch(params: ModelSwitchPreviewParams): Promise<ModelSwitchPreviewData>;
   commitModelSwitch(input: CommitModelSwitchInput): Promise<ContextView>;
+  admitSend(input: SendInput): Promise<{ submissionId: string }>;
+  assertDispatchContext(conversationId: string, expectedRevision: string): Promise<void>;
   getProfile(refresh?: boolean): Promise<MachineProfile>;
   listConversations(): Promise<ConversationSummary[]>;
   createConversation(options?: {
@@ -728,6 +741,7 @@ export async function createTildeEngine(
   let unsubConfigChange: (() => void) | undefined;
   let unsubAuthChange: (() => void) | undefined;
   let modelCacheGeneration = 0;
+  const admittedDispatchRevisions = new Map<string, string>();
 
   function invalidateModelCacheInternal(providerId?: string): void {
     modelCacheGeneration += 1;
@@ -935,11 +949,17 @@ export async function createTildeEngine(
 
     const status = deriveStatus(plans, live, inbox?.items.length ?? 0);
     const fallbackNow = nowIso();
-    const contextRevision = submissions?.ensureSelectionRevision(
-      convId,
-      agent?.model?.provider,
-      agent?.model?.modelId,
-    );
+    const contextRevision = contextStore
+      ? contextStore.ensure(convId, {
+          providerId: agent?.model?.provider ?? '',
+          modelId: agent?.model?.modelId ?? '',
+          endpointId: '',
+        }).revision
+      : submissions?.ensureSelectionRevision(
+          convId,
+          agent?.model?.provider,
+          agent?.model?.modelId,
+        );
     const pref = preferences?.get(convId);
     const title = pref?.pendingTitle ?? pref?.explicitTitle ?? meta?.title ?? 'New conversation';
     const revision = pref?.revision ?? initialPreferenceRevision(convId);
@@ -2008,7 +2028,7 @@ export async function createTildeEngine(
           modelId: params.destination.modelId,
           config: options.config,
           auth: options.auth,
-          modelsFactory: options.modelsFactory,
+          ...(options.modelsFactory ? { modelsFactory: ensureModelsForProvider } : {}),
         });
         if (
           params.destination.endpointId !== undefined &&
@@ -2164,7 +2184,7 @@ export async function createTildeEngine(
           modelId: input.to.modelId,
           config: options.config,
           auth: options.auth,
-          modelsFactory: options.modelsFactory,
+          ...(options.modelsFactory ? { modelsFactory: ensureModelsForProvider } : {}),
         });
         if (
           resolvedTo.providerId !== input.to.providerId ||
@@ -2202,6 +2222,247 @@ export async function createTildeEngine(
         });
         await emitConversationUpdated(piId);
         return updated;
+      });
+    },
+
+    async assertDispatchContext(
+      conversationId: string,
+      expectedRevision: string,
+    ): Promise<void> {
+      assertStarted();
+      const rec = contextStore!.getRecord(conversationId);
+      if (rec.view.revision !== expectedRevision) {
+        throw new ConfirmationRequiredError(
+          `Conversation context revision changed from "${expectedRevision}" to "${rec.view.revision}"; review before dispatching`,
+          rec.view.revision,
+        );
+      }
+      const { providerId, modelId, endpointId } = rec.view.destination;
+      if (providerId && modelId) {
+        const resolved = await resolveDestination({
+          providerId,
+          modelId,
+          config: options.config,
+          auth: options.auth,
+          ...(options.modelsFactory ? { modelsFactory: ensureModelsForProvider } : {}),
+        });
+        if (endpointId && resolved.endpointId !== endpointId) {
+          throw new ConfirmationRequiredError(
+            `Provider "${providerId}" endpoint changed since review; review destination before dispatching`,
+            rec.view.revision,
+          );
+        }
+      }
+    },
+
+    async admitSend(input: SendInput): Promise<{ submissionId: string }> {
+      if (!input.contextRevision || input.contextRevision.trim().length === 0) {
+        throw new ClientUpgradeRequiredError(
+          'conversations.send requires a reviewed "contextRevision"; upgrade your client before sending',
+        );
+      }
+      if (!input.requestId || input.requestId.trim().length === 0) {
+        throw new ClientUpgradeRequiredError(
+          'conversations.send requires a client "requestId" and reviewed "contextRevision"; upgrade your client before sending',
+        );
+      }
+
+      const activeHarness = assertStarted();
+      const piId = parseConversationId(input.conversationId);
+      if (piId === undefined) {
+        throw new ConversationNotFoundError(input.conversationId);
+      }
+
+      return await submissions!.serialize(input.conversationId, async () => {
+        const conversation = await activeHarness.conversation(piId, BACKGROUND_CONTEXT);
+        if (!conversation) {
+          throw new ConversationNotFoundError(input.conversationId);
+        }
+
+        const currentAgent = await activeHarness.snapshot(AgentDoc, piId, BACKGROUND_CONTEXT);
+        const cfg = await options.config.load();
+        const fallbackProvider = currentAgent?.model?.provider ?? cfg.defaultProvider ?? '';
+        const fallbackModel = currentAgent?.model?.modelId ?? cfg.defaultModel ?? '';
+
+        const existingRec = contextStore!.getRecord(input.conversationId, {
+          providerId: fallbackProvider,
+          modelId: fallbackModel,
+          endpointId: '',
+        });
+        const ensured = contextStore!.ensure(input.conversationId, {
+          providerId: existingRec.view.destination.providerId || fallbackProvider,
+          modelId: existingRec.view.destination.modelId || fallbackModel,
+          endpointId: existingRec.view.destination.endpointId,
+        });
+
+        const fingerprint = computeRequestFingerprint({
+          content: input.content,
+          providerId: ensured.destination.providerId || undefined,
+          modelId: ensured.destination.modelId || undefined,
+          contextRevision: input.contextRevision,
+        });
+
+        // Reconcile already-accepted requestId before checking stale revisions.
+        const existingRecord = submissions!.getRecord(input.conversationId, input.requestId!);
+        if (existingRecord) {
+          if (existingRecord.fingerprint === '') {
+            throw new RequestConflictError(
+              `Request ID "${input.requestId}" was already accepted with an unverified original payload; use submissions.lookup to inspect`,
+            );
+          }
+          if (existingRecord.fingerprint !== fingerprint) {
+            throw new RequestConflictError(
+              `Request ID "${input.requestId}" was already used with different content or destination`,
+            );
+          }
+        }
+
+        const existingPiSub = storage
+          ? await storage.submissionByRequest(piId, input.requestId!, BACKGROUND_CONTEXT)
+          : undefined;
+        if (existingPiSub) {
+          const subId = String(existingPiSub.id);
+          submissions!.markAccepted(input.conversationId, input.requestId!, fingerprint, subId);
+          if (input.draftRevision && drafts) {
+            const ack = drafts.acknowledgeDraftWithMeta(input.conversationId, input.draftRevision);
+            if (ack.cleared && ack.revision && ack.editedAt) {
+              emit({
+                type: 'draft_updated',
+                conversationId: input.conversationId,
+                revision: ack.revision,
+                hasDraft: false,
+                editedAt: ack.editedAt,
+                timestamp: nowIso(),
+              });
+            }
+          }
+          return { submissionId: subId };
+        }
+        if (existingRecord?.state === 'accepted' && existingRecord.submissionId) {
+          return { submissionId: existingRecord.submissionId };
+        }
+
+        // Reject stale contextRevision with CONFIRMATION_REQUIRED before any submission or provider call.
+        if (input.contextRevision !== ensured.revision) {
+          throw new ConfirmationRequiredError(
+            `Conversation context changed (reviewed "${input.contextRevision}", current "${ensured.revision}"); review destination before sending`,
+            ensured.revision,
+          );
+        }
+
+        // Reject raw provider/model override bypasses on conversations.send.
+        if (
+          (input.providerId !== undefined &&
+            input.providerId !== ensured.destination.providerId) ||
+          (input.modelId !== undefined && input.modelId !== ensured.destination.modelId)
+        ) {
+          throw new ConfirmationRequiredError(
+            'Cannot change provider or model via conversations.send override; use reviewed models.previewSwitch and models.commitSwitch',
+            ensured.revision,
+          );
+        }
+
+        if (preferences?.isArchived(input.conversationId)) {
+          throw new ConversationArchivedError(input.conversationId);
+        }
+
+        // Verify live destination & endpoint fingerprint before reserving or submitting.
+        await engine.assertDispatchContext(input.conversationId, ensured.revision);
+
+        submissions!.reserve(input.conversationId, input.requestId!, fingerprint);
+        options.onAfterReserveBeforeSubmit?.();
+
+        const resolvedProvider = ensured.destination.providerId;
+        let resolvedModel = ensured.destination.modelId;
+        if (resolvedProvider) {
+          const models = await ensureModelsForProvider(resolvedProvider);
+          if (!resolvedModel) {
+            resolvedModel = models.getModels(resolvedProvider)[0]?.id ?? '';
+          }
+          if (
+            resolvedModel &&
+            (currentAgent?.model?.provider !== resolvedProvider ||
+              currentAgent?.model?.modelId !== resolvedModel)
+          ) {
+            await conversation.configure(
+              { model: { provider: resolvedProvider, modelId: resolvedModel } },
+              BACKGROUND_CONTEXT,
+            );
+          }
+        }
+
+        admittedDispatchRevisions.set(input.conversationId, ensured.revision);
+        await ensureObserved(piId);
+
+        const hasExplicitTitle = preferences?.hasExplicitTitle(input.conversationId) ?? false;
+        await activeHarness.commit(async (tx) => {
+          const meta = await tx.doc(TildeMetaDoc, piId);
+          meta.updatedAt = nowIso();
+          if (
+            !hasExplicitTitle &&
+            meta.title === 'New conversation' &&
+            meta.lastMessagePreview === undefined
+          ) {
+            const firstLine = input.content.trim().split(/\r?\n/, 1)[0];
+            meta.title = truncatePreview(firstLine, 72) || meta.title;
+          }
+          meta.lastMessagePreview = truncatePreview(input.content);
+        }, BACKGROUND_CONTEXT);
+
+        const submission = await conversation.submit(
+          {
+            type: 'input',
+            content: input.content,
+            whenBusy: 'followUp',
+            requestId: input.requestId!,
+          },
+          BACKGROUND_CONTEXT,
+        );
+
+        const submissionId = String(submission.id);
+        options.onAfterSubmitBeforeAck?.();
+        submissions!.markAccepted(input.conversationId, input.requestId!, fingerprint, submissionId);
+
+        if (input.draftRevision && drafts) {
+          const ack = drafts.acknowledgeDraftWithMeta(input.conversationId, input.draftRevision);
+          if (ack.cleared && ack.revision && ack.editedAt) {
+            emit({
+              type: 'draft_updated',
+              conversationId: input.conversationId,
+              revision: ack.revision,
+              hasDraft: false,
+              editedAt: ack.editedAt,
+              timestamp: nowIso(),
+            });
+          }
+        }
+
+        activeSubmissionByConv.set(input.conversationId, submissionId);
+        const now = nowIso();
+        const sendMeta = await activeHarness
+          .snapshot(TildeMetaDoc, piId, BACKGROUND_CONTEXT)
+          .catch(() => undefined);
+        const sendPlans = await planStore.list(input.conversationId).catch(() => []);
+        const sendInbox = await activeHarness
+          .snapshot(InboxDoc, piId, BACKGROUND_CONTEXT)
+          .catch(() => undefined);
+        const queuedCount = sendInbox?.items.length ?? 0;
+        projector?.upsertTask(
+          deriveTask({
+            conversationId: input.conversationId,
+            submissionId,
+            title: sendMeta?.title ?? 'New conversation',
+            submissionState: queuedCount > 0 ? 'queued' : 'running',
+            plans: sendPlans,
+            queuedCount,
+            startedAt: now,
+            updatedAt: now,
+            latestEvent: truncatePreview(input.content),
+          }),
+        );
+        await emitConversationUpdated(piId);
+        trackSubmission(activeHarness, conversation, submission);
+        return { submissionId };
       });
     },
 
@@ -2302,6 +2563,23 @@ export async function createTildeEngine(
         memory: options.memory,
         memoryJournal,
         isMemoryEnabled: (conversationId) => contextStore?.isMemoryEnabled(conversationId) ?? true,
+        assertDispatchContext: async (conversationId) => {
+          const admittedRev = admittedDispatchRevisions.get(conversationId);
+          if (admittedRev !== undefined) {
+            await engine.assertDispatchContext(conversationId, admittedRev);
+            return;
+          }
+          // Recovered / resumed turn after restart: still verify persisted endpoint/destination live!
+          const rec = contextStore?.getRecord(conversationId);
+          if (
+            rec &&
+            rec.view.destination.providerId &&
+            rec.view.destination.modelId &&
+            rec.view.destination.endpointId
+          ) {
+            await engine.assertDispatchContext(conversationId, rec.view.revision);
+          }
+        },
         planStore,
         getProfile: () => resolveProfile(false),
         onActivityOutput: (conversationId, callId, stream, chunk) => {
@@ -2683,7 +2961,7 @@ export async function createTildeEngine(
             modelId,
             config: options.config,
             auth: options.auth,
-            modelsFactory: options.modelsFactory,
+            ...(options.modelsFactory ? { modelsFactory: ensureModelsForProvider } : {}),
           });
           endpointId = resolved.endpointId;
           verified = true;

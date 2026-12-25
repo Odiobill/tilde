@@ -148,6 +148,25 @@ class RpcError extends Error {
   }
 }
 
+async function sendReviewed(
+  client: RpcClient,
+  conversationId: string,
+  content: string,
+  extra?: { requestId?: string; contextRevision?: string; draftRevision?: string },
+): Promise<{ submissionId: string }> {
+  const ctx =
+    extra?.contextRevision !== undefined
+      ? { revision: extra.contextRevision }
+      : await client.call<{ revision: string }>('context.get', { conversationId });
+  return await client.call<{ submissionId: string }>('conversations.send', {
+    conversationId,
+    content,
+    requestId: extra?.requestId ?? `test-req-${Math.random().toString(36).slice(2, 10)}`,
+    contextRevision: ctx.revision,
+    ...(extra?.draftRevision !== undefined ? { draftRevision: extra.draftRevision } : {}),
+  });
+}
+
 async function connectRpcClient(socketPath: string): Promise<RpcClient> {
   const socket = await new Promise<net.Socket>((resolve, reject) => {
     const s = net.createConnection(socketPath);
@@ -788,10 +807,7 @@ describe('DaemonServer & tilde-agentd IPC', () => {
       (e) => e.conversationId === convA.id,
     );
 
-    const sendA = await client1.call<{ submissionId: string }>('conversations.send', {
-      conversationId: convA.id,
-      content: 'Run risky task now',
-    });
+    const sendA = await sendReviewed(client1, convA.id, 'Run risky task now');
     assert.ok(sendA.submissionId.length > 0);
 
     const pendingEvt = await planPendingP;
@@ -811,10 +827,7 @@ describe('DaemonServer & tilde-agentd IPC', () => {
       'run_completed',
       (e) => e.conversationId === convB.id,
     );
-    await client2.call('conversations.send', {
-      conversationId: convB.id,
-      content: 'Quick spot question about audio',
-    });
+    await sendReviewed(client2, convB.id, 'Quick spot question about audio');
     const convBDone = await convBDoneP;
     assert.equal(convBDone.message?.content, 'Spot answer over IPC: PipeWire active.');
 
@@ -907,10 +920,7 @@ describe('DaemonServer & tilde-agentd IPC', () => {
     const handoffP = client.waitForEvent('elevation_handoff', (e) => e.conversationId === convTty.id);
     const doneP = client.waitForEvent('run_completed', (e) => e.conversationId === convTty.id);
 
-    await client.call('conversations.send', {
-      conversationId: convTty.id,
-      content: 'tty-sudo-test',
-    });
+    await sendReviewed(client, convTty.id, 'tty-sudo-test');
     const pending = await pendingP;
 
     const decideRes = await client.call<PlanCheckPayload>('plans.decide', {
@@ -944,10 +954,7 @@ describe('DaemonServer & tilde-agentd IPC', () => {
       (e) => e.conversationId === convCancel.id,
     );
 
-    await client.call('conversations.send', {
-      conversationId: convCancel.id,
-      content: 'cancel-test',
-    });
+    await sendReviewed(client, convCancel.id, 'cancel-test');
     const pendingCancel = await pendingCancelP;
     await client.call('conversations.cancel', { conversationId: convCancel.id });
     await cancelledP;
@@ -1013,10 +1020,7 @@ describe('DaemonServer & tilde-agentd IPC', () => {
       title: 'History Conv',
     });
     const histDoneP = client1.waitForEvent('run_completed', (e) => e.conversationId === convHist.id);
-    await client1.call('conversations.send', {
-      conversationId: convHist.id,
-      content: 'First history turn',
-    });
+    await sendReviewed(client1, convHist.id, 'First history turn');
     await histDoneP;
 
     const convCrash = await client1.call<ConversationSummary>('conversations.create', {
@@ -1026,10 +1030,7 @@ describe('DaemonServer & tilde-agentd IPC', () => {
       'plan_pending',
       (e) => e.conversationId === convCrash.id,
     );
-    await client1.call('conversations.send', {
-      conversationId: convCrash.id,
-      content: 'Please simulate crash plan',
-    });
+    await sendReviewed(client1, convCrash.id, 'Please simulate crash plan');
     const crashPending = await crashPendingP;
 
     // Simulate a running plan whose process vanished before writing an .exit receipt
@@ -1308,8 +1309,8 @@ describe('DaemonServer & tilde-agentd IPC', () => {
     const doneA = clientA.waitForEvent('run_completed', (e) => e.conversationId === convA.id);
     const doneB = clientB.waitForEvent('run_completed', (e) => e.conversationId === convB.id);
 
-    await clientA.call('conversations.send', { conversationId: convA.id, content: 'msg-A' });
-    await clientB.call('conversations.send', { conversationId: convB.id, content: 'msg-B' });
+    await sendReviewed(clientA, convA.id, 'msg-A');
+    await sendReviewed(clientB, convB.id, 'msg-B');
     await Promise.all([doneA, doneB]);
 
     assert.ok(
@@ -1333,7 +1334,7 @@ describe('DaemonServer & tilde-agentd IPC', () => {
       'run_completed',
       (e) => e.conversationId === convB.id && (e.message?.content ?? '').includes('msg-B2'),
     );
-    await clientB.call('conversations.send', { conversationId: convB.id, content: 'msg-B2' });
+    await sendReviewed(clientB, convB.id, 'msg-B2');
     await doneB2;
   });
 
@@ -1993,7 +1994,7 @@ describe('DaemonServer & tilde-agentd IPC', () => {
       title: 'Oversized Legacy Test',
     });
     const doneP = client.waitForEvent('run_completed', (e) => e.conversationId === conv.id);
-    await client.call('conversations.send', { conversationId: conv.id, content: 'send giant' });
+    await sendReviewed(client, conv.id, 'send giant');
     await doneP;
 
     // Legacy conversations.get must reject with structured UPGRADE_REQUIRED rather than silently truncating or blowing frame limit.
@@ -2081,8 +2082,8 @@ describe('DaemonServer & tilde-agentd IPC', () => {
     const doneB = c1.waitForEvent('run_completed', (e) => e.conversationId === convB.id);
     const doneA = c2.waitForEvent('run_completed', (e) => e.conversationId === convA.id);
     await Promise.all([
-      c1.call('conversations.send', { conversationId: convB.id, content: 'msg-b' }),
-      c1.call('conversations.send', { conversationId: convA.id, content: 'msg-a' }),
+      sendReviewed(c1, convB.id, 'msg-b'),
+      sendReviewed(c1, convA.id, 'msg-a'),
     ]);
     await Promise.all([doneA, doneB]);
 
@@ -2128,15 +2129,14 @@ describe('DaemonServer & tilde-agentd IPC', () => {
     assert.equal(preLookup.state, 'absent');
 
     const doneDedup = c1.waitForEvent('run_completed', (e) => e.conversationId === convA.id);
-    const send1 = await c1.call<{ submissionId: string }>('conversations.send', {
-      conversationId: convA.id,
-      content: 'dedup-over-ipc',
+    const ctxDedup = await c1.call<{ revision: string }>('context.get', { conversationId: convA.id });
+    const send1 = await sendReviewed(c1, convA.id, 'dedup-over-ipc', {
       requestId: 'ipc-req-1',
+      contextRevision: ctxDedup.revision,
     });
-    const send2 = await c1.call<{ submissionId: string }>('conversations.send', {
-      conversationId: convA.id,
-      content: 'dedup-over-ipc',
+    const send2 = await sendReviewed(c1, convA.id, 'dedup-over-ipc', {
       requestId: 'ipc-req-1',
+      contextRevision: ctxDedup.revision,
     });
     await doneDedup;
     assert.equal(send2.submissionId, send1.submissionId);
@@ -2653,10 +2653,7 @@ describe('DaemonServer & tilde-agentd IPC', () => {
           destination: { providerId: 'cloud-prov', modelId: 'cloud-1' },
         },
       );
-      await client1.call('conversations.send', {
-        conversationId: conv.id,
-        content: 'New history message before commit',
-      });
+      await sendReviewed(client1, conv.id, 'New history message before commit');
       // Wait for run to finish so conversation is idle again, then try committing stale history review.
       await new Promise((r) => setTimeout(r, 150));
       let staleHistory = { accepted: true };

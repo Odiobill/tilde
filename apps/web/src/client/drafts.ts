@@ -57,8 +57,10 @@ export interface WebDraftController {
   createProvisionalKey(): string;
   isProvisional(chatKey: string): boolean;
   getText(chatKey: string): string;
-  setText(chatKey: string, text: string): void;
+  setText(chatKey: string, text: string, displayedContextRevision?: Revision): void;
   getRevision(chatKey: string): Revision | undefined;
+  getBoundContextRevision(chatKey: string): Revision | undefined;
+  rebindContextRevision(chatKey: string, nextRevision: Revision): void;
   hasDirtyDrafts(): boolean;
   isPendingSync(chatKey: string): boolean;
   hasUncertainSend(chatKey: string): boolean;
@@ -276,10 +278,17 @@ export function createWebDraftController(deps: WebDraftControllerDeps): WebDraft
       return entries.get(chatKey)?.text ?? '';
     },
 
-    setText(chatKey: string, text: string): void {
+    setText(chatKey: string, text: string, displayedContextRevision?: Revision): void {
       const entry = getOrCreate(chatKey);
       if (entry.text === text) {
         return;
+      }
+      const wasEmpty = entry.text.length === 0;
+      if (wasEmpty && text.length > 0 && displayedContextRevision) {
+        // Bind draft to the displayed context revision at first edit.
+        entry.contextRevision = displayedContextRevision;
+      } else if (text.length === 0 && displayedContextRevision) {
+        entry.contextRevision = displayedContextRevision;
       }
       entry.text = text;
       entry.dirty = true;
@@ -298,6 +307,16 @@ export function createWebDraftController(deps: WebDraftControllerDeps): WebDraft
 
     getRevision(chatKey: string): Revision | undefined {
       return entries.get(chatKey)?.serverRevision;
+    },
+
+    getBoundContextRevision(chatKey: string): Revision | undefined {
+      return entries.get(chatKey)?.contextRevision;
+    },
+
+    rebindContextRevision(chatKey: string, nextRevision: Revision): void {
+      const entry = getOrCreate(chatKey);
+      entry.contextRevision = nextRevision;
+      notify();
     },
 
     hasDirtyDrafts(): boolean {
@@ -324,7 +343,8 @@ export function createWebDraftController(deps: WebDraftControllerDeps): WebDraft
     async loadConversation(conversationId: string, contextRevision?: Revision): Promise<void> {
       const epoch = sessionEpoch;
       const entry = getOrCreate(conversationId);
-      if (contextRevision) {
+      // Never silently rebind a non-empty draft to a newer contextRevision.
+      if (contextRevision && (entry.text.length === 0 || !entry.contextRevision)) {
         entry.contextRevision = contextRevision;
       }
       if (!deps.supportsDrafts() || !deps.isConnected()) {

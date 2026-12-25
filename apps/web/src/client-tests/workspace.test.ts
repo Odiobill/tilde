@@ -1691,3 +1691,67 @@ it('Web rail gates Export on workspace.exports, offers MD and JSON, and safely h
   await controller.openThread('1');
   assert.match(loadedPlansError ?? '', /temporary plans timeout/);
 });
+
+it('binds draft to displayed context revision on first edit, never silently rebinds, and renders context review modal (M3.4)', async () => {
+  const { createWebDraftController } = await import('../client/drafts.js');
+  const { renderContextReviewModal } = await import('../client/views/context-review.js');
+  const controller = createWebDraftController({
+    isConnected: () => false,
+    supportsDrafts: () => true,
+    getDraft: async () => ({ draft: null, revision: 'draft:c1:0' }),
+    saveDraft: async (p) => ({
+      conversationId: p.conversationId,
+      text: p.text,
+      revision: 'draft:c1:1',
+      contextRevision: p.contextRevision,
+      editedAt: '2026-12-25T08:00:00Z',
+    }),
+    discardDraft: async () => ({ ok: true }),
+    lookupSubmission: async () => ({ state: 'absent' }),
+  });
+
+  // First edit binds draft to local ctx:c1:1.
+  controller.setText('c1', 'local draft text', 'ctx:c1:1');
+  assert.equal(controller.getBoundContextRevision('c1'), 'ctx:c1:1');
+
+  // Receiving a newer context revision while draft is non-empty MUST NOT silently rebind!
+  await controller.loadConversation('c1', 'ctx:c1:2-cloud');
+  assert.equal(controller.getBoundContextRevision('c1'), 'ctx:c1:1');
+  assert.equal(controller.getText('c1'), 'local draft text');
+
+  // Explicit review rebinds cleanly.
+  controller.rebindContextRevision('c1', 'ctx:c1:2-cloud');
+  assert.equal(controller.getBoundContextRevision('c1'), 'ctx:c1:2-cloud');
+
+  // Context review modal displays From/To, policy, and all 3 actions.
+  const doc = createFakeDocument();
+  const actions: string[] = [];
+  const modal = renderContextReviewModal(
+    doc.asDocument(),
+    {
+      conversationId: 'c1',
+      conversationTitle: 'Backup verification',
+      from: { providerId: 'local', modelId: 'qwen3:8b', endpointId: 'ep:local111' },
+      to: { providerId: 'cloud', modelId: 'gpt-5', endpointId: 'ep:cloud222' },
+      categories: ['messages', 'tool_results', 'machine_profile'],
+      messageCount: 4,
+      memoryEnabled: false,
+      skillsEnabled: true,
+    },
+    {
+      onStartNewChat: () => actions.push('new'),
+      onConfirmSwitch: () => actions.push('confirm'),
+      onCancel: () => actions.push('cancel'),
+    },
+  ) as unknown as FakeElement;
+
+  assert.match(modal.textContent, /local \/ qwen3:8b/);
+  assert.match(modal.textContent, /cloud \/ gpt-5/);
+  assert.match(modal.textContent, /Shared memory is off/);
+  assert.match(modal.textContent, /copies no previous messages/i);
+
+  modal.querySelector('button[data-action="context-review-new-chat"]')!.dispatchEvent(new FakeEvent('click'));
+  modal.querySelector('button[data-action="context-review-confirm"]')!.dispatchEvent(new FakeEvent('click'));
+  modal.querySelector('button[data-action="context-review-cancel"]')!.dispatchEvent(new FakeEvent('click'));
+  assert.deepEqual(actions, ['new', 'confirm', 'cancel']);
+});

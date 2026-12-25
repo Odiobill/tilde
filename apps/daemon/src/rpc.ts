@@ -137,6 +137,7 @@ export const DAEMON_CAPABILITIES: readonly string[] = Object.freeze([
   'memory.journal',
   'context.policy',
   'models.review',
+  'send.context_gate',
 ]);
 
 export interface DaemonRpcDeps {
@@ -1131,6 +1132,17 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
         'draftRevision',
         'conversations.send',
       );
+      if (typeof deps.engine.admitSend === 'function') {
+        return await deps.engine.admitSend({
+          conversationId,
+          content,
+          ...(providerId !== undefined ? { providerId } : {}),
+          ...(modelId !== undefined ? { modelId } : {}),
+          ...(requestId !== undefined ? { requestId } : {}),
+          ...(contextRevision !== undefined ? { contextRevision } : {}),
+          ...(draftRevision !== undefined ? { draftRevision } : {}),
+        });
+      }
       return await deps.engine.sendMessage(conversationId, content, {
         ...(providerId !== undefined ? { providerId } : {}),
         ...(modelId !== undefined ? { modelId } : {}),

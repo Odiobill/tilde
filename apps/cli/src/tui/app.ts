@@ -26,6 +26,7 @@ import type {
 import type { CliCommand } from '../args.js';
 import { DaemonRpcError, type DaemonClient } from '../client.js';
 import { ExitCode, type CliContext } from '../context.js';
+import { ContextReviewOverlay } from '../context-review.js';
 import { detectThemeName, shouldUseColor } from '../format.js';
 import { runSetup } from '../commands/setup.js';
 import {
@@ -382,7 +383,11 @@ export class TildeTuiApp {
       void this.handleSubmit(text);
     };
     this.editor.onChange = (text) => {
-      this.draftController.setText(this.currentDraftKey(), text);
+      this.draftController.setText(
+        this.currentDraftKey(),
+        text,
+        this.state?.summary.contextRevision,
+      );
     };
     this.footer = new FooterLine(this.theme);
     this.draftController = createTuiDraftController({
@@ -740,6 +745,9 @@ export class TildeTuiApp {
     this.clearCancelConfirm();
     const token = this.loadToken;
     const supportsIdempotent = this.capabilities.raw.includes('submissions.idempotent');
+    const supportsContextGate =
+      this.capabilities.raw.includes('send.context_gate') ||
+      this.capabilities.raw.includes('context.policy');
     let conversationId = this.state?.summary.id;
     let prepared: { requestId: string; draftRevision?: string } | undefined;
     try {
@@ -764,11 +772,23 @@ export class TildeTuiApp {
         this.requestRender();
       }
 
+      let contextRevision: string | undefined;
+      if (supportsContextGate) {
+        contextRevision =
+          this.draftController.getBoundContextRevision(conversationId) ??
+          this.state?.summary.contextRevision;
+        if (!contextRevision) {
+          const ctx = await client.call('context.get', { conversationId });
+          contextRevision = ctx.revision;
+        }
+      }
+
       prepared = this.draftController.prepareSend(conversationId, text);
       await client.call('conversations.send', {
         conversationId,
         content: text,
-        ...(supportsIdempotent ? { requestId: prepared.requestId } : {}),
+        ...(supportsIdempotent || supportsContextGate ? { requestId: prepared.requestId } : {}),
+        ...(supportsContextGate && contextRevision !== undefined ? { contextRevision } : {}),
         ...(supportsIdempotent && prepared.draftRevision !== undefined
           ? { draftRevision: prepared.draftRevision }
           : {}),
@@ -793,10 +813,100 @@ export class TildeTuiApp {
           this.editor.setText(this.draftController.getText(conversationId));
         }
       }
+      if (
+        !this.exiting &&
+        !this.reconnecting &&
+        conversationId &&
+        err instanceof DaemonRpcError &&
+        err.code === 'CONFIRMATION_REQUIRED'
+      ) {
+        void this.openStaleContextReview(conversationId, text);
+        return;
+      }
       if (!this.exiting && !this.reconnecting) {
         this.footer.setNotice(`Could not send message: ${errorMessage(err)}`);
         this.requestRender();
       }
+    }
+  }
+
+  private async openStaleContextReview(conversationId: string, draftText: string): Promise<void> {
+    const client = this.client;
+    if (!client || this.exiting || this.reconnecting) {
+      return;
+    }
+    try {
+      const latestCtx = await client.call('context.get', { conversationId });
+      if (this.exiting || this.client !== client) {
+        return;
+      }
+      this.closeSwitcher();
+      const prevProvider = this.state?.summary.providerId ?? '';
+      const prevModel = this.state?.summary.modelId ?? '';
+      const overlay = new ContextReviewOverlay(
+        {
+          conversationId,
+          conversationTitle: this.state?.summary.title,
+          from: { providerId: prevProvider, modelId: prevModel, endpointId: '' },
+          to: latestCtx.destination,
+          categories: [
+            'machine_profile',
+            ...(this.state && this.state.messages.length > 0 ? (['messages'] as const) : []),
+            ...(latestCtx.memory ? (['shared_memory'] as const) : []),
+            ...(latestCtx.skills ? (['skills'] as const) : []),
+          ],
+          messageCount: this.state?.messages.length ?? 0,
+          memoryEnabled: latestCtx.memory,
+          skillsEnabled: latestCtx.skills,
+          staleDraftNotice:
+            'Destination or context changed while you were editing. Your draft was preserved.',
+        },
+        this.theme,
+        {
+          onStartNewChat: () => {
+            this.closeSwitcher();
+            this.startNewConversation();
+            this.footer.setNotice('Started a new chat with no prior history copied.');
+            this.requestRender();
+          },
+          onConfirmSwitch: () => {
+            this.closeSwitcher();
+            this.draftController.rebindContextRevision(conversationId, latestCtx.revision);
+            if (this.state?.summary.id === conversationId) {
+              this.state = {
+                ...this.state,
+                summary: {
+                  ...this.state.summary,
+                  contextRevision: latestCtx.revision,
+                  providerId: latestCtx.destination.providerId || this.state.summary.providerId,
+                  modelId: latestCtx.destination.modelId || this.state.summary.modelId,
+                },
+              };
+              if (this.editor.getText().length === 0) {
+                this.editor.setText(draftText);
+              }
+              this.syncHeader();
+            }
+            this.footer.setNotice(
+              `Reviewed destination (${latestCtx.destination.providerId} / ${latestCtx.destination.modelId}). Press Enter to send.`,
+            );
+            this.requestRender();
+          },
+          onCancel: () => {
+            this.closeSwitcher();
+            this.footer.setNotice('Send cancelled; draft preserved.');
+            this.requestRender();
+          },
+        },
+      );
+      this.switcherOverlay = this.tui.showOverlay(overlay, {
+        width: '85%',
+        maxHeight: '60%',
+      });
+      this.requestRender();
+    } catch (err) {
+      this.footer.setNotice(`Destination changed: ${errorMessage(err)}`);
+      this.requestRender();
     }
   }
 

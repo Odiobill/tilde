@@ -46,6 +46,10 @@ import { resolveWebElevationMode } from './views/plan-card.js';
 import { renderRail } from './views/rail.js';
 import { renderTasksView, type TaskCenterFilter } from './views/tasks.js';
 import {
+  renderContextReviewModal,
+  type ContextReviewModel,
+} from './views/context-review.js';
+import {
   renderMemoryUpdateNotice,
   type MemoryConflictState,
   type MemoryUpdateNotice,
@@ -680,6 +684,9 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
   let memoryHistoryLoading = false;
   let memoryPreview: MemoryRevisionDetail | undefined;
   let memoryNotice: MemoryUpdateNotice | undefined;
+  let contextReview: ContextReviewModel | undefined;
+  const contextReviewSlot = el(doc, 'div', { className: 'slot-context-review' });
+  mountRoot.appendChild(contextReviewSlot);
   let profileRefreshing = false;
 
   let onboardingStep: OnboardingStep = 1;
@@ -1228,7 +1235,30 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
     }
 
     const supportsIdempotent = capabilities.raw.includes('submissions.idempotent');
+    const supportsContextGate =
+      capabilities.raw.includes('send.context_gate') ||
+      capabilities.raw.includes('context.policy');
+    const supportsModelReview = capabilities.raw.includes('models.review');
     const prepared = draftController.prepareSend(conversationId, content);
+
+    let contextRevision: string | undefined;
+    if (supportsContextGate) {
+      const activeSummary = store.getState().conversations.find((c) => c.id === conversationId);
+      contextRevision =
+        draftController.getBoundContextRevision(conversationId) ??
+        store.getState().activeContext?.revision ??
+        activeSummary?.contextRevision;
+      if (!contextRevision) {
+        try {
+          const ctx = await transport.call('context.get', { conversationId });
+          if (destroyed) return;
+          contextRevision = ctx.revision;
+          store.dispatch({ type: 'context_loaded', context: ctx });
+        } catch {
+          // Let daemon validate or return actionable error.
+        }
+      }
+    }
 
     const now = new Date().toISOString();
     store.dispatch({ type: 'run_error_set', conversationId, error: undefined });
@@ -1247,9 +1277,12 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
       await transport.call('conversations.send', {
         conversationId,
         content,
-        // Existing conversations keep the daemon's saved model unless explicitly changed here.
-        ...(state.modelOverride ? { providerId, modelId } : {}),
-        ...(supportsIdempotent ? { requestId: prepared.requestId } : {}),
+        // New daemons require reviewed previewSwitch/commitSwitch instead of raw send overrides.
+        ...(!supportsModelReview && !supportsContextGate && state.modelOverride
+          ? { providerId, modelId }
+          : {}),
+        ...(supportsIdempotent || supportsContextGate ? { requestId: prepared.requestId } : {}),
+        ...(supportsContextGate && contextRevision !== undefined ? { contextRevision } : {}),
         ...(supportsIdempotent && prepared.draftRevision !== undefined
           ? { draftRevision: prepared.draftRevision }
           : {}),
@@ -1269,6 +1302,159 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
         if (store.getState().activeConversationId === conversationId) {
           syncActiveDraftToComposer();
         }
+        if (isErrorCode(err, 'CONFIRMATION_REQUIRED') && supportsContextGate) {
+          void openStaleContextReview(conversationId);
+        }
+        store.dispatch({
+          type: 'run_error_set',
+          conversationId,
+          error: errorMessage(err),
+        });
+      }
+    }
+  };
+
+  const renderContextReviewSlot = (): void => {
+    if (destroyed) return;
+    clearElement(contextReviewSlot);
+    if (!contextReview) return;
+    const activeReview = contextReview;
+    contextReviewSlot.appendChild(
+      renderContextReviewModal(doc, activeReview, {
+        onStartNewChat: () => {
+          contextReview = undefined;
+          renderContextReviewSlot();
+          // Start a brand-new conversation copying ZERO prior messages, tool results, or drafts.
+          const dest = activeReview.to;
+          void handleNewConversation();
+          if (dest.providerId && dest.modelId) {
+            store.dispatch({
+              type: 'model_selected',
+              providerId: dest.providerId,
+              modelId: dest.modelId,
+            });
+          }
+        },
+        onConfirmSwitch: () => {
+          if (activeReview.token) {
+            contextReview = { ...activeReview, busy: true, error: undefined };
+            renderContextReviewSlot();
+            void transport
+              .call('models.commitSwitch', { token: activeReview.token })
+              .then((updated) => {
+                if (destroyed) return;
+                contextReview = undefined;
+                draftController.rebindContextRevision(updated.conversationId, updated.revision);
+                store.dispatch({ type: 'context_loaded', context: updated });
+                store.dispatch({
+                  type: 'model_selected',
+                  providerId: updated.destination.providerId,
+                  modelId: updated.destination.modelId,
+                });
+                renderContextReviewSlot();
+              })
+              .catch((err: unknown) => {
+                if (destroyed) return;
+                contextReview = { ...activeReview, busy: false, error: errorMessage(err) };
+                renderContextReviewSlot();
+              });
+            return;
+          }
+          if (activeReview.nextContextRevision) {
+            draftController.rebindContextRevision(
+              activeReview.conversationId,
+              activeReview.nextContextRevision,
+            );
+            contextReview = undefined;
+            store.dispatch({
+              type: 'run_error_set',
+              conversationId: activeReview.conversationId,
+              error: undefined,
+            });
+            renderContextReviewSlot();
+          }
+        },
+        onCancel: () => {
+          contextReview = undefined;
+          renderContextReviewSlot();
+        },
+      }),
+    );
+  };
+
+  const openStaleContextReview = async (conversationId: string): Promise<void> => {
+    try {
+      const latestCtx = await transport.call('context.get', { conversationId });
+      if (destroyed) return;
+      const curState = store.getState();
+      const summary = curState.conversations.find((c) => c.id === conversationId);
+      store.dispatch({ type: 'context_loaded', context: latestCtx });
+      contextReview = {
+        conversationId,
+        conversationTitle: summary?.title,
+        from: {
+          providerId: curState.selectedProviderId ?? summary?.providerId ?? '',
+          modelId: curState.selectedModelId ?? summary?.modelId ?? '',
+          endpointId: '',
+        },
+        to: latestCtx.destination,
+        categories: [
+          'machine_profile',
+          ...(curState.messages.length > 0 ? (['messages'] as const) : []),
+          ...(latestCtx.memory ? (['shared_memory'] as const) : []),
+          ...(latestCtx.skills ? (['skills'] as const) : []),
+        ],
+        messageCount: curState.messages.length,
+        memoryEnabled: latestCtx.memory,
+        skillsEnabled: latestCtx.skills,
+        staleDraftNotice:
+          'This conversation’s destination or context changed on another client. Your draft was preserved — review before sending or start a new chat.',
+        nextContextRevision: latestCtx.revision,
+      };
+      renderContextReviewSlot();
+    } catch {
+      // Inline error is already surfaced in workspace.
+    }
+  };
+
+  const startReviewedModelSwitch = async (
+    conversationId: string,
+    providerId: string,
+    modelId: string,
+  ): Promise<void> => {
+    try {
+      const currentState = store.getState();
+      const summary = currentState.conversations.find((c) => c.id === conversationId);
+      let expectedRevision =
+        currentState.activeContext?.revision ?? summary?.contextRevision;
+      if (!expectedRevision) {
+        const ctx = await transport.call('context.get', { conversationId });
+        if (destroyed) return;
+        expectedRevision = ctx.revision;
+        store.dispatch({ type: 'context_loaded', context: ctx });
+      }
+      const preview = await transport.call('models.previewSwitch', {
+        conversationId,
+        expectedRevision,
+        destination: { providerId, modelId },
+      });
+      if (destroyed) return;
+      contextReview = {
+        conversationId,
+        conversationTitle: summary?.title,
+        from: preview.from,
+        to: preview.to,
+        categories: preview.categories,
+        messageCount: preview.messageCount,
+        memoryEnabled: preview.memoryEnabled,
+        skillsEnabled: preview.skillsEnabled,
+        priorRoutingUnknown: preview.priorRoutingUnknown,
+        token: preview.token,
+        expiresAt: preview.expiresAt,
+      };
+      renderContextReviewSlot();
+    } catch (err) {
+      if (!destroyed) {
         store.dispatch({
           type: 'run_error_set',
           conversationId,
@@ -1538,7 +1724,15 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
     composerDraft: draftController.getText(activeDraftKey()),
     deferClearOnSubmit: true,
     onComposerDraftChange: (value) => {
-      draftController.setText(activeDraftKey(), value);
+      const curSt = store.getState();
+      const activeSummary = curSt.activeConversationId
+        ? curSt.conversations.find((c) => c.id === curSt.activeConversationId)
+        : undefined;
+      draftController.setText(
+        activeDraftKey(),
+        value,
+        curSt.activeContext?.revision ?? activeSummary?.contextRevision,
+      );
     },
     onSendMessage: (text) => {
       void handleSendMessage(text);
@@ -1877,6 +2071,11 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
           }
         },
         onSelectModel: (providerId, modelId) => {
+          const curSt = store.getState();
+          if (curSt.activeConversationId && capabilities.raw.includes('models.review')) {
+            void startReviewedModelSwitch(curSt.activeConversationId, providerId, modelId);
+            return;
+          }
           store.dispatch({ type: 'model_selected', providerId, modelId });
         },
         onPlanToggleInspect: (planId) => {

@@ -2264,4 +2264,157 @@ describe('TildeEngine', () => {
     const afterRestartDisk = await memory.read();
     assert.equal(afterRestartDisk.includes('SHOULD_NEVER_BE_WRITTEN'), false);
   });
+
+  it('phone sleeps while terminal switches to cloud', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({
+      defaultProvider: 'local-prov',
+      defaultModel: 'local-model',
+      customProviders: [
+        {
+          id: 'local-prov',
+          name: 'Local',
+          baseUrl: 'http://127.0.0.1:11434/v1',
+          api: 'openai-completions',
+          models: ['local-model'],
+          keyless: true,
+        },
+        {
+          id: 'cloud-prov',
+          name: 'Cloud',
+          baseUrl: 'http://127.0.0.1:19998/v1',
+          api: 'openai-completions',
+          models: ['cloud-model'],
+          keyless: true,
+        },
+      ],
+    });
+    const auth = createAuthManager({ paths, config, env: {} });
+    const memory = createMemoryStore(paths.memoryPath);
+
+    const cloud = { calls: 0 };
+    const localModels = buildFauxModels('local-prov', () => fauxAssistantMessage('local-ok'));
+    const cloudModels = buildFauxModels('cloud-prov', () => {
+      cloud.calls += 1;
+      return fauxAssistantMessage('cloud-ok');
+    });
+
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async (providerId) =>
+        providerId === 'cloud-prov' ? cloudModels : localModels,
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    const conv = await engine.createConversation({
+      title: 'Private local thread',
+      providerId: 'local-prov',
+      modelId: 'local-model',
+    });
+    const phoneCtxBeforeSleep = await engine.getContext(conv.id);
+
+    // Phone starts typing a draft bound to the displayed local context revision.
+    const typed = 'Sensitive local host diagnostics draft';
+    const initialDraft = await engine.getDraft(conv.id);
+    const savedDraft = await engine.saveDraft({
+      conversationId: conv.id,
+      expectedRevision: initialDraft.revision,
+      text: typed,
+      contextRevision: phoneCtxBeforeSleep.revision,
+    });
+
+    // While phone sleeps, terminal switches the conversation to cloud-prov via reviewed commit.
+    const preview = await engine.previewModelSwitch({
+      conversationId: conv.id,
+      expectedRevision: phoneCtxBeforeSleep.revision,
+      destination: { providerId: 'cloud-prov', modelId: 'cloud-model' },
+    });
+    await engine.commitModelSwitch({
+      conversationId: conv.id,
+      expectedRevision: phoneCtxBeforeSleep.revision,
+      historyRevision: preview.historyRevision,
+      to: preview.to,
+    });
+
+    // 1. Legacy client without contextRevision -> CLIENT_UPGRADE_REQUIRED.
+    let legacy: { code?: string } = {};
+    try {
+      await engine.admitSend({
+        conversationId: conv.id,
+        content: typed,
+      });
+    } catch (err) {
+      legacy = { code: (err as { code?: string }).code };
+    }
+    assert.equal(legacy.code, 'CLIENT_UPGRADE_REQUIRED');
+
+    // 2. Phone wakes and submits with its stale pre-sleep local contextRevision -> CONFIRMATION_REQUIRED.
+    let unreviewed: { code?: string } = {};
+    try {
+      await engine.admitSend({
+        conversationId: conv.id,
+        content: typed,
+        requestId: 'phone-req-1',
+        contextRevision: phoneCtxBeforeSleep.revision,
+        draftRevision: savedDraft.revision,
+      });
+    } catch (err) {
+      unreviewed = { code: (err as { code?: string }).code };
+    }
+    assert.equal(unreviewed.code, 'CONFIRMATION_REQUIRED');
+
+    // 3. Raw override bypass attempt is also rejected with CONFIRMATION_REQUIRED.
+    const cloudCtx = await engine.getContext(conv.id);
+    await assert.rejects(
+      () =>
+        engine.admitSend({
+          conversationId: conv.id,
+          content: typed,
+          requestId: 'phone-req-bypass',
+          contextRevision: cloudCtx.revision,
+          providerId: 'local-prov',
+          modelId: 'local-model',
+        }),
+      (err: unknown) => (err as { code?: string }).code === 'CONFIRMATION_REQUIRED',
+    );
+
+    // Zero calls reached the cloud provider and the typed draft stays preserved!
+    assert.equal(cloud.calls, 0);
+    const recoveredDraftRes = await engine.getDraft(conv.id);
+    const recoveredDraft = recoveredDraftRes.draft!;
+    assert.equal(recoveredDraft.text, typed);
+
+    // 4. assertDispatchContext rejects when endpoint changes after review.
+    await config.update({
+      customProviders: [
+        {
+          id: 'local-prov',
+          name: 'Local',
+          baseUrl: 'http://127.0.0.1:11434/v1',
+          api: 'openai-completions',
+          models: ['local-model'],
+          keyless: true,
+        },
+        {
+          id: 'cloud-prov',
+          name: 'Cloud',
+          baseUrl: 'http://127.0.0.1:29998/v2',
+          api: 'openai-completions',
+          models: ['cloud-model'],
+          keyless: true,
+        },
+      ],
+    });
+    await assert.rejects(
+      () => engine.assertDispatchContext(conv.id, cloudCtx.revision),
+      (err: unknown) => (err as { code?: string }).code === 'CONFIRMATION_REQUIRED',
+    );
+    assert.equal(cloud.calls, 0);
+  });
 });

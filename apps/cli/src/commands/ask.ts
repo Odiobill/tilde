@@ -9,6 +9,7 @@ import {
 import { UsageError, type CliCommand } from '../args.js';
 import { DaemonRpcError, type DaemonClient } from '../client.js';
 import { ExitCode, openTty, type CliContext } from '../context.js';
+import { formatNonInteractiveContextError } from '../context-review.js';
 import {
   createStyle,
   detectThemeName,
@@ -264,7 +265,10 @@ export async function runAsk(
 
     const capabilities = await detectCliCapabilities(client);
     const supportsIdempotent = capabilities.raw.includes('submissions.idempotent');
-    const requestId = supportsIdempotent ? `ask-${crypto.randomUUID()}` : undefined;
+    const supportsContextGate =
+      capabilities.raw.includes('send.context_gate') || capabilities.raw.includes('context.policy');
+    const requestId =
+      supportsIdempotent || supportsContextGate ? `ask-${crypto.randomUUID()}` : undefined;
 
     const conversationId = await selectConversationId(
       client,
@@ -273,12 +277,32 @@ export async function runAsk(
     );
     await saveLastAskConversationId(ctx.paths.dataDir, conversationId);
 
+    let contextRevision: string | undefined;
+    if (supportsContextGate) {
+      const ctxView = await client.call('context.get', { conversationId });
+      contextRevision = ctxView.revision;
+    }
+
     if (cmd.background) {
-      const { submissionId } = await client.call('conversations.send', {
-        conversationId,
-        content,
-        ...(requestId !== undefined ? { requestId } : {}),
-      });
+      let submissionId: string;
+      try {
+        const res = await client.call('conversations.send', {
+          conversationId,
+          content,
+          ...(requestId !== undefined ? { requestId } : {}),
+          ...(contextRevision !== undefined ? { contextRevision } : {}),
+        });
+        submissionId = res.submissionId;
+      } catch (err) {
+        if (
+          err instanceof DaemonRpcError &&
+          (err.code === 'CONFIRMATION_REQUIRED' || err.code === 'CLIENT_UPGRADE_REQUIRED')
+        ) {
+          ctx.stderr.write(`${formatNonInteractiveContextError(err.code, err.message)}\n`);
+          return ExitCode.Error;
+        }
+        throw err;
+      }
       if (cmd.json) {
         ctx.stdout.write(`${JSON.stringify({ conversationId, submissionId })}\n`);
       } else {
@@ -551,11 +575,24 @@ export async function runAsk(
       return await done;
     }
 
-    const sendResult = await client.call('conversations.send', {
-      conversationId,
-      content,
-      ...(requestId !== undefined ? { requestId } : {}),
-    });
+    let sendResult: { submissionId: string };
+    try {
+      sendResult = await client.call('conversations.send', {
+        conversationId,
+        content,
+        ...(requestId !== undefined ? { requestId } : {}),
+        ...(contextRevision !== undefined ? { contextRevision } : {}),
+      });
+    } catch (err) {
+      if (
+        err instanceof DaemonRpcError &&
+        (err.code === 'CONFIRMATION_REQUIRED' || err.code === 'CLIENT_UPGRADE_REQUIRED')
+      ) {
+        ctx.stderr.write(`${formatNonInteractiveContextError(err.code, err.message)}\n`);
+        return ExitCode.Error;
+      }
+      throw err;
+    }
     ourSubmissionId = sendResult.submissionId;
 
     for (const event of bufferedEvents.splice(0)) {

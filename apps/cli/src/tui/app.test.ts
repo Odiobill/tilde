@@ -1721,4 +1721,30 @@ describe('TildeTuiApp', () => {
     assert.equal(saves, 0);
     controller.clearAll();
   });
+
+  it('TUI draft controller binds contextRevision at first edit and never silently rebinds on remote updates (M3.4)', async () => {
+    const { createTuiDraftController } = await import('./drafts.js');
+    const controller = createTuiDraftController({
+      isConnected: () => false,
+      supportsDrafts: () => true,
+      getDraft: async () => ({ draft: null, revision: 'draft:c1:0' }),
+      saveDraft: async (p) => ({
+        conversationId: p.conversationId,
+        text: p.text,
+        revision: 'draft:c1:1',
+        contextRevision: p.contextRevision,
+        editedAt: '2026-12-25T08:00:00Z',
+      }),
+      discardDraft: async () => ({ ok: true }),
+      lookupSubmission: async () => ({ state: 'absent' }),
+    });
+
+    controller.setText('c1', 'terminal draft', 'ctx:c1:local');
+    assert.equal(controller.getBoundContextRevision('c1'), 'ctx:c1:local');
+    await controller.loadConversation('c1', 'ctx:c1:cloud');
+    assert.equal(controller.getBoundContextRevision('c1'), 'ctx:c1:local');
+    controller.rebindContextRevision('c1', 'ctx:c1:cloud');
+    assert.equal(controller.getBoundContextRevision('c1'), 'ctx:c1:cloud');
+    controller.clearAll();
+  });
 });
