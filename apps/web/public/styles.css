@@ -1985,3 +1985,110 @@ dialog.panel::backdrop { background-color: rgba(0, 0, 0, 0.48); }
   font-size: 0.75rem;
   padding: 3px 8px;
 }
+
+/* Local Skills (Settings -> Skills) */
+
+.skill-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.skill-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-canvas);
+}
+
+.skill-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.skill-name {
+  font-size: 0.92rem;
+  color: var(--color-ink);
+}
+
+.skill-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 500;
+  border: 1px solid var(--color-border);
+}
+
+.skill-badge--sage {
+  color: var(--color-sage);
+  border-color: var(--color-sage);
+}
+
+.skill-badge--accent {
+  color: var(--color-accent);
+  border-color: var(--color-accent);
+}
+
+.skill-badge--muted {
+  color: var(--color-muted);
+}
+
+.skill-description,
+.skill-meta,
+.skill-error-line,
+.skill-warning-line,
+.skill-validation-summary {
+  margin: 0;
+  font-size: 0.82rem;
+}
+
+.skill-meta,
+.skill-warning-line {
+  color: var(--color-muted);
+}
+
+.skill-error-line {
+  color: var(--color-accent);
+}
+
+.skill-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.skill-preview {
+  margin-top: 12px;
+  padding: 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-border-strong);
+  background-color: var(--color-canvas);
+}
+
+.skill-preview-title,
+.skill-preview-subtitle {
+  margin: 0 0 6px;
+  font-size: 0.86rem;
+  color: var(--color-ink);
+}
+
+.skill-preview-body {
+  margin: 8px 0 0;
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  background-color: var(--color-surface);
+  color: var(--color-ink);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  white-space: pre-wrap;
+  overflow-x: auto;
+  max-height: 260px;
+}

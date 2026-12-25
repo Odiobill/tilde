@@ -14,6 +14,7 @@ import { runMemory } from './commands/memory.js';
 import { runModels } from './commands/models.js';
 import { runRestoreCommand } from './commands/restore.js';
 import { runSetup } from './commands/setup.js';
+import { runSkills } from './commands/skills.js';
 import { runTasks } from './commands/tasks.js';
 import { runWebCommand } from './commands/web.js';
 import { CLI_VERSION, createCliContext, ExitCode, type CliContext } from './context.js';
@@ -49,6 +50,8 @@ async function dispatchCommand(cmd: CliCommand, ctx: CliContext): Promise<number
       return await runMemory(ctx, cmd);
     case 'models':
       return await runModels(ctx, cmd);
+    case 'skills':
+      return await runSkills(ctx, cmd);
     case 'doctor':
       return await runDoctor(ctx, cmd);
     case 'ask':

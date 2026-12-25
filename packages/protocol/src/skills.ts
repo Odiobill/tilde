@@ -73,3 +73,64 @@ export interface SkillBundle {
   references: SkillReferenceFile[];
   warnings: SkillWarning[];
 }
+
+export type SkillInvalidationReason = 'disabled' | 'changed' | 'conflict' | 'invalid' | 'missing';
+
+export interface SkillRootSummary {
+  id: string;
+  label: string;
+  kind: SkillSourceKind;
+  addedAt?: string;
+}
+
+export interface SkillsListParams {
+  cursor?: string;
+  limit?: number;
+  includeInvalid?: boolean;
+}
+
+export interface SkillsListResult {
+  items: SkillView[];
+  nextCursor?: string;
+  total: number;
+  roots: SkillRootSummary[];
+}
+
+export interface SkillsShowParams {
+  id: string;
+}
+
+export interface SkillsShowResult {
+  view: SkillView;
+  instructions?: string;
+  references: SkillReferenceFile[];
+}
+
+export interface SkillsValidateParams {
+  id?: string;
+}
+
+export interface SkillsValidateResult {
+  items: SkillView[];
+  validCount: number;
+  invalidCount: number;
+  conflictCount: number;
+  reviewRequiredCount: number;
+}
+
+export interface SkillsSetEnabledParams {
+  ref: SkillRef;
+  enabled: boolean;
+  expectedRevision: Revision;
+}
+
+export interface SkillsAddRootParams {
+  path: string;
+}
+
+export interface SkillsAddRootResult {
+  id: string;
+  label: string;
+  kind: 'external';
+  addedAt: string;
+}

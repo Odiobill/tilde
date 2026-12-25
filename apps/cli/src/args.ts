@@ -31,6 +31,12 @@ export type CliCommand =
       clearMemoryDefault?: boolean;
       json?: boolean;
     }
+  | {
+      kind: 'skills';
+      action: 'list' | 'show' | 'validate' | 'enable' | 'disable' | 'add-root';
+      target?: string;
+      json?: boolean;
+    }
   | { kind: 'daemon'; action: 'start' | 'stop' | 'status' | 'foreground' }
   | (WebOptions & {
       kind: 'web';
@@ -55,6 +61,7 @@ export class UsageError extends Error {
 const CONVERSATION_ID_RE = /^[1-9][0-9]*$/;
 const MEMORY_ACTIONS = new Set(['print', 'edit', 'path', 'history', 'show', 'clear', 'undo']);
 const MODELS_ACTIONS = new Set(['list', 'profiles', 'save', 'favorite', 'unfavorite', 'check']);
+const SKILLS_ACTIONS = new Set(['list', 'show', 'validate', 'enable', 'disable', 'add-root']);
 const ALLOWED_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh']);
 const DAEMON_ACTIONS = new Set(['start', 'stop', 'status', 'foreground']);
 const WEB_ACTIONS = new Set(['start', 'enable', 'disable', 'stop', 'status', 'setup-code', 'reset-password']);
@@ -659,6 +666,62 @@ function parseRestore(args: string[]): CliCommand {
   };
 }
 
+function parseSkills(args: string[]): CliCommand {
+  const { values, positionals } = runParseArgs(
+    args,
+    {
+      json: { type: 'boolean' },
+      help: { type: 'boolean', short: 'h' },
+    },
+    true,
+  );
+  if (values.help) {
+    return { kind: 'help', topic: 'skills' };
+  }
+  const action = (positionals[0] ?? 'list') as
+    | 'list'
+    | 'show'
+    | 'validate'
+    | 'enable'
+    | 'disable'
+    | 'add-root';
+  if (!SKILLS_ACTIONS.has(action)) {
+    throw new UsageError(
+      `Invalid skills action "${action}": expected list, show, validate, enable, disable, or add-root`,
+    );
+  }
+  const rest = positionals.slice(1);
+  if (action === 'list') {
+    if (rest.length > 0) {
+      throw new UsageError(`Unexpected argument "${rest[0]}" for skills list`);
+    }
+    return { kind: 'skills', action: 'list', json: Boolean(values.json) };
+  }
+  if (action === 'validate') {
+    if (rest.length > 1) {
+      throw new UsageError(`Unexpected argument "${rest[1]}" for skills validate`);
+    }
+    return {
+      kind: 'skills',
+      action: 'validate',
+      ...(rest[0] ? { target: rest[0] } : {}),
+      json: Boolean(values.json),
+    };
+  }
+  if (rest.length === 0 || rest[0]!.trim().length === 0) {
+    throw new UsageError(`skills ${action} requires a target`);
+  }
+  if (rest.length > 1) {
+    throw new UsageError(`Unexpected argument "${rest[1]}" for skills ${action}`);
+  }
+  return {
+    kind: 'skills',
+    action,
+    target: rest[0]!,
+    json: Boolean(values.json),
+  };
+}
+
 function parseHelp(args: string[]): CliCommand {
   const { positionals } = runParseArgs(
     args,
@@ -688,6 +751,7 @@ const SUBCOMMAND_PARSERS: Record<string, (args: string[]) => CliCommand> = {
   doctor: parseDoctor,
   memory: parseMemory,
   models: parseModels,
+  skills: parseSkills,
   daemon: parseDaemon,
   web: parseWeb,
   backup: parseBackup,
@@ -828,6 +892,11 @@ const TOPIC_HELP: Record<string, string> = {
     '',
     'Inspect configured providers, manage reusable model profiles and favorites, or run a user-initiated provider check.',
   ].join('\n'),
+  skills: [
+    'Usage: tilde skills [list|show <name|id>|validate [name|id]|enable <name|id>|disable <name|id>|add-root <path>] [--json]',
+    '',
+    'Discover, inspect, validate, enable, or disable local Markdown skills, or register a read-only external Pi skills directory on this host.',
+  ].join('\n'),
   daemon: [
     'Usage: tilde daemon [start|stop|status|foreground]',
     '',
@@ -900,6 +969,7 @@ export function helpText(topic?: string): string {
     '  setup                    Configure model provider and auth',
     '  doctor                   Check daemon, auth, and system health',
     '  memory [print|edit|path] Inspect or edit persistent machine memory',
+    '  skills [action]          Discover, validate, enable, or disable local skills',
     '  daemon [action]          Manage the background daemon (start|stop|status|foreground)',
     '  web [action]             Manage the local web UI bridge (start|stop|status)',
     '  backup <directory>       Create a verified private offline backup',

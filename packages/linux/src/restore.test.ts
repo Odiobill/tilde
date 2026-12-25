@@ -304,4 +304,87 @@ describe('checkSnapshot and restoreSnapshot', () => {
     await assert.rejects(() => recoverInterruptedRestore(dstPaths), RestoreInterruptedError);
     assert.equal(await fs.readFile(outsideSentinel, 'utf8'), 'do-not-delete');
   });
+
+  it('backs up Tilde-owned skills, excludes external roots, and disables restored skill approvals (M4A.2)', async () => {
+    const { root: srcRoot, paths: srcPaths } = await makeEnv('tilde-skill-bak-src-');
+    await seedGeneration(srcPaths, 'skills-src');
+
+    // Create a workspace.sqlite with schema v9 skill_approvals (enabled=1) and skill_roots.
+    const wsDb = new DatabaseSync(srcPaths.workspaceDbPath);
+    wsDb.exec(`
+      CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+      INSERT INTO schema_meta VALUES ('schema_version', '9');
+      CREATE TABLE skill_roots (id TEXT PRIMARY KEY, root_path TEXT NOT NULL UNIQUE, added_at TEXT NOT NULL) STRICT;
+      INSERT INTO skill_roots VALUES ('root_1', '/tmp/external-pi-skills', '2026-12-25T08:00:00.000Z');
+      CREATE TABLE skill_approvals (
+        skill_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        source TEXT NOT NULL,
+        source_kind TEXT NOT NULL,
+        approved_digest TEXT,
+        enabled INTEGER NOT NULL DEFAULT 0,
+        review_required INTEGER NOT NULL DEFAULT 0,
+        rev_seq INTEGER NOT NULL DEFAULT 1,
+        revision TEXT NOT NULL,
+        provenance_json TEXT,
+        updated_at TEXT NOT NULL
+      ) STRICT;
+      INSERT INTO skill_approvals VALUES (
+        'skill_1', 'disk-headroom', 'tilde/disk-headroom', 'tilde',
+        'sha256:aaaa', 1, 0, 2, 'skill:skill_1:2', '{"sourceSubmissionId":"sub-1"}', '2026-12-25T08:00:00.000Z'
+      );
+    `);
+    wsDb.close();
+    await fs.chmod(srcPaths.workspaceDbPath, 0o600);
+    await fs.writeFile(
+      srcPaths.workspaceManifestPath,
+      JSON.stringify({
+        version: 1,
+        expectedSchema: 9,
+        phase: 'ready',
+        operationId: 'op-1',
+        createdAt: '2026-12-25T08:00:00.000Z',
+        updatedAt: '2026-12-25T08:00:00.000Z',
+      }),
+      { mode: 0o600 },
+    );
+
+    const skillDir = path.join(srcPaths.skillsDir, 'disk-headroom');
+    await fs.mkdir(skillDir, { recursive: true, mode: 0o700 });
+    await fs.writeFile(
+      path.join(skillDir, 'SKILL.md'),
+      '---\nname: disk-headroom\ndescription: Check room.\n---\nBody.\n',
+      { mode: 0o600 },
+    );
+
+    const snap = path.join(srcRoot, 'skills-backup');
+    const manifest = await captureSnapshot(srcPaths, snap, 'backup');
+    assert.ok(manifest.files.some((f) => f.root === 'config' && f.relativePath === 'skills/disk-headroom/SKILL.md'));
+
+    const { paths: dstPaths } = await makeEnv('tilde-skill-bak-dst-');
+    await restoreSnapshot(snap, dstPaths);
+
+    const restoredSkillFile = await fs.readFile(path.join(dstPaths.skillsDir, 'disk-headroom', 'SKILL.md'), 'utf8');
+    assert.match(restoredSkillFile, /disk-headroom/);
+
+    const restoredDb = new DatabaseSync(dstPaths.workspaceDbPath, { readOnly: true });
+    const approval = restoredDb
+      .prepare('SELECT enabled, review_required, approved_digest, provenance_json FROM skill_approvals WHERE skill_id = ?')
+      .get('skill_1') as {
+      enabled: number;
+      review_required: number;
+      approved_digest: string | null;
+      provenance_json: string | null;
+    };
+    const rootsCount = (
+      restoredDb.prepare('SELECT COUNT(*) AS c FROM skill_roots').get() as { c: number }
+    ).c;
+    restoredDb.close();
+
+    assert.equal(approval.enabled, 0);
+    assert.equal(approval.review_required, 1);
+    assert.equal(approval.approved_digest, null);
+    assert.equal(approval.provenance_json, '{"sourceSubmissionId":"sub-1"}');
+    assert.equal(rootsCount, 0);
+  });
 });

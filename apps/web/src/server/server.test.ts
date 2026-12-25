@@ -1129,3 +1129,43 @@ it('preserves memory REVISION_CONFLICT currentContent and proposedContent across
   assert.equal(reply.error?.data?.observedAt, '2026-12-25T08:10:00.000Z');
   ws.close();
 });
+
+it('allows browser skill RPCs and rejects socket-only skills.addRoot over WebSocket (M4A.2)', async () => {
+  let webRootRegistrations = 0;
+  const { server } = await setupServer({
+    handler: async (_conn, method) => {
+      if (method === 'skills.addRoot') {
+        webRootRegistrations += 1;
+        return { id: 'bad', label: 'bad', kind: 'external', addedAt: '' };
+      }
+      return { ok: true };
+    },
+  });
+  const { ws } = await openRawWs(server.port, {
+    Host: `127.0.0.1:${server.port}`,
+    Origin: `http://127.0.0.1:${server.port}`,
+    'Sec-Fetch-Site': 'same-origin',
+  });
+  assert.ok(ws);
+
+  // Socket-only skills.addRoot must be rejected at the gateway before reaching the daemon.
+  ws.sendJson({
+    jsonrpc: '2.0',
+    id: 500,
+    method: 'skills.addRoot',
+    params: { path: '/tmp/untrusted' },
+  });
+  const denied = (await ws.nextJson()) as { id: number; error?: { code: number } };
+  assert.equal(denied.id, 500);
+  assert.equal(denied.error?.code, -32601);
+  assert.equal(webRootRegistrations, 0);
+
+  for (const [idx, method] of ['skills.list', 'skills.show', 'skills.validate', 'skills.setEnabled'].entries()) {
+    ws.sendJson({ jsonrpc: '2.0', id: 510 + idx, method, params: {} });
+    const reply = (await ws.nextJson()) as { id: number; error?: { code: number } };
+    assert.equal(reply.id, 510 + idx);
+    assert.notEqual(reply.error?.code, -32601, `${method} must be forwarded to daemon`);
+  }
+
+  ws.close();
+});

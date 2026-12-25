@@ -1702,3 +1702,78 @@ it('retires superseded OAuth starts, codes and late events within one workspace'
   await nextTurn();
   assert.match(root.textContent, /Signed in to openai-codex/);
 });
+
+it('renders Settings -> Skills with safe previews, validation, paging, and no root registration control (M4A.2)', () => {
+  const doc = createFakeDocument();
+  const state = makeState({ settingsOpen: true });
+  const calls: string[] = [];
+
+  const drawer = renderSettingsDrawer(doc.asDocument(), state, makeSettingsCallbacks({
+    section: 'Skills',
+    skills: [
+      {
+        id: 'skill_1',
+        digest: 'sha256:1111',
+        name: 'disk-headroom',
+        description: 'Check filesystem room for backups.',
+        source: 'tilde/disk-headroom',
+        sourceKind: 'tilde',
+        state: 'review-required',
+        enabled: false,
+        revision: 'skill:skill_1:2',
+        references: [{ path: 'references/thresholds.md', bytes: 20, digest: 'sha256:2222' }],
+        warnings: [
+          { code: 'UNSUPPORTED_SCRIPTS', message: 'scripts/ is ignored.' },
+        ],
+        errors: [],
+      },
+    ],
+    skillsNextCursor: 'cursor-page-2',
+    skillsPreview: {
+      view: {
+        id: 'skill_1',
+        digest: 'sha256:1111',
+        name: 'disk-headroom',
+        description: 'Check filesystem room for backups.',
+        source: 'tilde/disk-headroom',
+        sourceKind: 'tilde',
+        state: 'review-required',
+        enabled: false,
+        revision: 'skill:skill_1:2',
+        references: [{ path: 'references/thresholds.md', bytes: 20, digest: 'sha256:2222' }],
+        warnings: [],
+        errors: [],
+      },
+      instructions: '---\nname: disk-headroom\n---\nAsk for mount point.',
+      references: [
+        {
+          path: 'references/thresholds.md',
+          bytes: 20,
+          digest: 'sha256:2222',
+          content: 'Keep 15% free.',
+        },
+      ],
+    },
+    onInspectSkill: (id: string) => calls.push(`show:${id}`),
+    onToggleSkillEnabled: (id: string, digest: string, enabled: boolean, rev: string) =>
+      calls.push(`toggle:${id}:${digest}:${enabled}:${rev}`),
+    onValidateSkills: () => calls.push('validate'),
+    onLoadMoreSkills: () => calls.push('load-more'),
+  }));
+
+  const root = drawer as unknown as FakeElement;
+  assert.match(root.textContent, /disk-headroom/);
+  assert.match(root.textContent, /Review required/);
+  assert.match(root.textContent, /tilde\/disk-headroom/);
+  assert.match(root.textContent, /Ask for mount point\./);
+  assert.equal(root.querySelector('[data-action="add-skill-root"]'), null);
+
+  click(root.querySelector('[data-action="validate-skills"]')!);
+  click(root.querySelector('[data-action="toggle-skill"]')!);
+  click(root.querySelector('[data-action="load-more-skills"]')!);
+  assert.deepEqual(calls, [
+    'validate',
+    'toggle:skill_1:sha256:1111:true:skill:skill_1:2',
+    'load-more',
+  ]);
+});

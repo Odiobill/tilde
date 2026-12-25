@@ -552,6 +552,33 @@ const MIGRATIONS: readonly MigrationDefinition[] = [
       `);
     },
   },
+  {
+    version: 9,
+    name: 'local_skills_registry',
+    apply(db: DatabaseSync): void {
+      db.exec(`
+        CREATE TABLE skill_roots (
+          id TEXT PRIMARY KEY,
+          root_path TEXT NOT NULL UNIQUE,
+          added_at TEXT NOT NULL
+        ) STRICT;
+
+        CREATE TABLE skill_approvals (
+          skill_id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          source TEXT NOT NULL,
+          source_kind TEXT NOT NULL,
+          approved_digest TEXT,
+          enabled INTEGER NOT NULL DEFAULT 0,
+          review_required INTEGER NOT NULL DEFAULT 0,
+          rev_seq INTEGER NOT NULL DEFAULT 1,
+          revision TEXT NOT NULL,
+          provenance_json TEXT,
+          updated_at TEXT NOT NULL
+        ) STRICT;
+      `);
+    },
+  },
 ];
 
 function readDbSchemaVersion(db: DatabaseSync): number {

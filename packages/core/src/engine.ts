@@ -84,6 +84,15 @@ import {
   type PlanRow,
   type PlansPageParams,
   type RuntimePaths,
+  type SkillBundle,
+  type SkillRef,
+  type SkillView,
+  type SkillsAddRootResult,
+  type SkillsListParams,
+  type SkillsListResult,
+  type SkillsSetEnabledParams,
+  type SkillsShowResult,
+  type SkillsValidateResult,
   type Stamp,
   type TaskAcknowledgeParams,
   type TaskRow,
@@ -165,6 +174,10 @@ import {
   TaskNotFoundError,
   type TaskAcknowledgementStore,
 } from './task-evidence.js';
+import {
+  createSkillRegistry,
+  type SkillRegistry,
+} from './skill-registry.js';
 import {
   createTildeToolsExtension,
   PLAN_DECISION_SIGNAL,
@@ -337,6 +350,13 @@ export interface TildeEngine {
   notifyClientElevationStarted(planId: string, pid?: number): Promise<void>;
   listPlans(conversationId?: string): Promise<PlanCheckPayload[]>;
   listActiveTasks(): Promise<TaskSummary[]>;
+  listSkills(params?: SkillsListParams): Promise<SkillsListResult>;
+  showSkill(id: string): Promise<SkillsShowResult>;
+  validateSkills(id?: string): Promise<SkillsValidateResult>;
+  setSkillEnabled(params: SkillsSetEnabledParams): Promise<SkillView>;
+  addSkillRoot(rootPath: string): Promise<SkillsAddRootResult>;
+  requireApprovedSkill(ref: SkillRef): Promise<SkillBundle>;
+  getSkillRegistry(): SkillRegistry;
   subscribe(listener: (event: DaemonEvent) => void): () => void;
 }
 
@@ -761,6 +781,7 @@ export async function createTildeEngine(
   let memoryJournal: MemoryJournal | undefined;
   let contextStore: ContextStore | undefined;
   let modelProfiles: ModelProfileStore | undefined;
+  let skillRegistry: SkillRegistry | undefined;
   let unsubConfigChange: (() => void) | undefined;
   let unsubAuthChange: (() => void) | undefined;
   let modelCacheGeneration = 0;
@@ -2578,6 +2599,13 @@ export async function createTildeEngine(
       submissions = createSubmissionCoordinator(workspace);
       contextStore = createContextStore(workspace);
       modelProfiles = createModelProfileStore(workspace);
+      skillRegistry = createSkillRegistry({
+        workspace,
+        paths: options.paths,
+        onCatalogChanged: () => {
+          contextStore?.bumpAllSkillsEnabledRevisions();
+        },
+      });
       unsubConfigChange = options.config.onChange?.(() => {
         invalidateModelCacheInternal();
       });
@@ -4314,6 +4342,44 @@ export async function createTildeEngine(
 
       tasks.sort((a, b) => (a.updatedAt > b.updatedAt ? -1 : a.updatedAt < b.updatedAt ? 1 : 0));
       return tasks;
+    },
+
+    async listSkills(params?: SkillsListParams): Promise<SkillsListResult> {
+      assertStarted();
+      return await skillRegistry!.list(params);
+    },
+
+    async showSkill(id: string): Promise<SkillsShowResult> {
+      assertStarted();
+      return await skillRegistry!.show(id);
+    },
+
+    async validateSkills(id?: string): Promise<SkillsValidateResult> {
+      assertStarted();
+      return await skillRegistry!.validate(id);
+    },
+
+    async setSkillEnabled(params: SkillsSetEnabledParams): Promise<SkillView> {
+      assertStarted();
+      return await skillRegistry!.setEnabled(params);
+    },
+
+    async addSkillRoot(rootPath: string): Promise<SkillsAddRootResult> {
+      assertStarted();
+      return await skillRegistry!.addRoot(rootPath);
+    },
+
+    async requireApprovedSkill(ref: SkillRef): Promise<SkillBundle> {
+      assertStarted();
+      return await skillRegistry!.requireApproved(ref);
+    },
+
+    getSkillRegistry(): SkillRegistry {
+      assertStarted();
+      if (!skillRegistry) {
+        throw new Error('SkillRegistry is not initialized');
+      }
+      return skillRegistry;
     },
 
     subscribe(listener: (event: DaemonEvent) => void): () => void {

@@ -139,6 +139,7 @@ export const DAEMON_CAPABILITIES: readonly string[] = Object.freeze([
   'models.review',
   'models.profiles',
   'send.context_gate',
+  'skills.local',
 ]);
 
 export interface DaemonRpcDeps {
@@ -1364,6 +1365,55 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
         includeTools: obj.includeTools,
         ...(cursor !== undefined ? { cursor } : {}),
       });
+    },
+    'skills.list': async (params) => {
+      const obj = optionalParamsObject(params, 'skills.list');
+      const cursor = optionalNonEmptyString(obj, 'cursor', 'skills.list');
+      const limit = optionalPositiveInteger(obj, 'limit', 'skills.list');
+      const includeInvalid = optionalBoolean(obj, 'includeInvalid', 'skills.list');
+      return await deps.engine.listSkills({
+        ...(cursor !== undefined ? { cursor } : {}),
+        ...(limit !== undefined ? { limit } : {}),
+        ...(includeInvalid !== undefined ? { includeInvalid } : {}),
+      });
+    },
+    'skills.show': async (params) => {
+      const obj = requiredParamsObject(params, 'skills.show');
+      const id = requireNonEmptyString(obj, 'id', 'skills.show');
+      return await deps.engine.showSkill(id);
+    },
+    'skills.validate': async (params) => {
+      const obj = optionalParamsObject(params, 'skills.validate');
+      const id = optionalNonEmptyString(obj, 'id', 'skills.validate');
+      return await deps.engine.validateSkills(id);
+    },
+    'skills.setEnabled': async (params) => {
+      const obj = requiredParamsObject(params, 'skills.setEnabled');
+      const refRaw = obj.ref;
+      if (!isPlainObject(refRaw)) {
+        throw new InvalidRpcParamsError('skills.setEnabled requires object "ref"');
+      }
+      const id = requireNonEmptyString(refRaw, 'id', 'skills.setEnabled.ref');
+      const digest = requireNonEmptyString(refRaw, 'digest', 'skills.setEnabled.ref');
+      const enabled = obj.enabled;
+      if (typeof enabled !== 'boolean') {
+        throw new InvalidRpcParamsError('skills.setEnabled requires boolean "enabled"');
+      }
+      const expectedRevision = requireNonEmptyString(
+        obj,
+        'expectedRevision',
+        'skills.setEnabled',
+      );
+      return await deps.engine.setSkillEnabled({
+        ref: { id, digest },
+        enabled,
+        expectedRevision,
+      });
+    },
+    'skills.addRoot': async (params) => {
+      const obj = requiredParamsObject(params, 'skills.addRoot');
+      const rootPath = requireNonEmptyString(obj, 'path', 'skills.addRoot');
+      return await deps.engine.addSkillRoot(rootPath);
     },
   };
 

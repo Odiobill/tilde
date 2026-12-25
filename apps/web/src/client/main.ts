@@ -8,6 +8,8 @@ import type {
   MemoryRevisionDetail,
   MemoryRevisionMeta,
   PiAuthStatus,
+  SkillsShowResult,
+  SkillView,
   TaskRow,
   TaskSummary,
   TildeEvent,
@@ -684,6 +686,12 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
   let memoryHistoryLoading = false;
   let memoryPreview: MemoryRevisionDetail | undefined;
   let memoryNotice: MemoryUpdateNotice | undefined;
+  let skillsItems: SkillView[] = [];
+  let skillsNextCursor: string | undefined;
+  let skillsLoading = false;
+  let skillsError: string | undefined;
+  let skillsValidationSummary: string | undefined;
+  let skillsPreview: SkillsShowResult | undefined;
   let contextReview: ContextReviewModel | undefined;
   const contextReviewSlot = el(doc, 'div', { className: 'slot-context-review' });
   mountRoot.appendChild(contextReviewSlot);
@@ -1143,6 +1151,20 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
           ...(favsRes.status === 'fulfilled' ? { favorites: favsRes.value } : {}),
         });
       });
+    }
+    if (capabilities.raw.includes('skills.local')) {
+      void transport
+        .call('skills.list', { limit: 40 })
+        .then((res) => {
+          if (destroyed) return;
+          skillsItems = res.items;
+          skillsNextCursor = res.nextCursor;
+          skillsError = undefined;
+          if (store.getState().settingsOpen) {
+            renderSettingsSlot(store.getState());
+          }
+        })
+        .catch(() => undefined);
     }
 
     if ((managingProvider || onboardingStep === 2) && !store.getState().onboardingOpen) {
@@ -2563,6 +2585,134 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
             writeBoolPref(win, DRAFTS_DISCLOSED_KEY, true);
             renderSettingsSlot(store.getState());
             renderDraftNoticeSlot();
+          },
+          skills: skillsItems,
+          skillsNextCursor,
+          skillsLoading,
+          skillsError,
+          skillsValidationSummary,
+          skillsPreview,
+          onInspectSkill: (id) => {
+            skillsLoading = true;
+            skillsError = undefined;
+            renderSettingsSlot(store.getState());
+            void transport
+              .call('skills.show', { id })
+              .then((detail) => {
+                if (destroyed) return;
+                skillsPreview = detail;
+              })
+              .catch((err: unknown) => {
+                skillsError = errorMessage(err);
+              })
+              .finally(() => {
+                skillsLoading = false;
+                renderSettingsSlot(store.getState());
+              });
+          },
+          onToggleSkillEnabled: (id, digest, enabled, expectedRevision) => {
+            skillsLoading = true;
+            skillsError = undefined;
+            renderSettingsSlot(store.getState());
+            void transport
+              .call('skills.setEnabled', {
+                ref: { id, digest },
+                enabled,
+                expectedRevision,
+              })
+              .then(async (updated) => {
+                if (destroyed) return;
+                skillsItems = skillsItems.map((item) => (item.id === updated.id ? updated : item));
+                if (skillsPreview?.view.id === updated.id) {
+                  skillsPreview = { ...skillsPreview, view: updated };
+                }
+                const activeConvId = store.getState().activeConversationId;
+                if (activeConvId && capabilities.raw.includes('context.policy')) {
+                  const ctx = await transport
+                    .call('context.get', { conversationId: activeConvId })
+                    .catch(() => undefined);
+                  if (!destroyed && ctx) {
+                    store.dispatch({ type: 'context_loaded', context: ctx });
+                  }
+                }
+              })
+              .catch(async (err: unknown) => {
+                skillsError = errorMessage(err);
+                if (isErrorCode(err, 'REVISION_CONFLICT') || isErrorCode(err, 'SKILL_REVIEW_REQUIRED')) {
+                  const refreshed = await transport.call('skills.list', { limit: 40 }).catch(() => undefined);
+                  if (!destroyed && refreshed) {
+                    skillsItems = refreshed.items;
+                    skillsNextCursor = refreshed.nextCursor;
+                  }
+                }
+              })
+              .finally(() => {
+                skillsLoading = false;
+                renderSettingsSlot(store.getState());
+              });
+          },
+          onValidateSkills: () => {
+            skillsLoading = true;
+            skillsError = undefined;
+            renderSettingsSlot(store.getState());
+            void transport
+              .call('skills.validate', {})
+              .then((res) => {
+                if (destroyed) return;
+                skillsItems = res.items;
+                skillsNextCursor = undefined;
+                skillsValidationSummary = `Validated ${res.items.length} skill(s): ${res.validCount} valid, ${res.invalidCount} invalid, ${res.conflictCount} conflict, ${res.reviewRequiredCount} review required.`;
+              })
+              .catch((err: unknown) => {
+                skillsError = errorMessage(err);
+              })
+              .finally(() => {
+                skillsLoading = false;
+                renderSettingsSlot(store.getState());
+              });
+          },
+          onLoadMoreSkills: () => {
+            if (!skillsNextCursor) return;
+            skillsLoading = true;
+            skillsError = undefined;
+            renderSettingsSlot(store.getState());
+            void transport
+              .call('skills.list', { cursor: skillsNextCursor, limit: 40 })
+              .then((res) => {
+                if (destroyed) return;
+                const seen = new Set(skillsItems.map((item) => item.id));
+                skillsItems = [
+                  ...skillsItems,
+                  ...res.items.filter((item) => !seen.has(item.id)),
+                ];
+                skillsNextCursor = res.nextCursor;
+              })
+              .catch((err: unknown) => {
+                skillsError = errorMessage(err);
+              })
+              .finally(() => {
+                skillsLoading = false;
+                renderSettingsSlot(store.getState());
+              });
+          },
+          onToggleChatSkills: (enabled) => {
+            const activeCtx = store.getState().activeContext;
+            if (!activeCtx) return;
+            void transport
+              .call('context.update', {
+                conversationId: activeCtx.conversationId,
+                expectedRevision: activeCtx.revision,
+                skills: enabled,
+              })
+              .then((updated) => {
+                if (destroyed) return;
+                store.dispatch({ type: 'context_loaded', context: updated });
+                renderSettingsSlot(store.getState());
+              })
+              .catch((err: unknown) => {
+                skillsError = errorMessage(err);
+                renderSettingsSlot(store.getState());
+              });
           },
           onEnableNotifications: () => {
             const NotificationCtor = getNotificationCtor(win);

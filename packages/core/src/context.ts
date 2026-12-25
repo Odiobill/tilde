@@ -64,6 +64,7 @@ export interface ContextStore {
   isMemoryEnabled(conversationId: string): boolean;
   isSkillsEnabled(conversationId: string): boolean;
   isDestinationVerified(conversationId: string): boolean;
+  bumpAllSkillsEnabledRevisions(): number;
 }
 
 interface RawContextRow {
@@ -335,6 +336,28 @@ export function createContextStore(workspace: WorkspaceStore): ContextStore {
           .prepare('SELECT destination_verified FROM conversation_context WHERE conversation_id = ?')
           .get(conversationId) as { destination_verified?: number } | undefined;
         return row ? row.destination_verified !== 0 : false;
+      });
+    },
+
+    bumpAllSkillsEnabledRevisions(): number {
+      const now = new Date().toISOString();
+      return workspace.transaction((db) => {
+        const rows = db
+          .prepare(
+            'SELECT conversation_id, rev_seq FROM conversation_context WHERE skills_enabled != 0',
+          )
+          .all() as Array<{ conversation_id: string; rev_seq: number }>;
+        const stmt = db.prepare(
+          `UPDATE conversation_context
+           SET rev_seq = ?, context_revision = ?, updated_at = ?
+           WHERE conversation_id = ?`,
+        );
+        for (const row of rows) {
+          const nextSeq = (row.rev_seq ?? 0) + 1;
+          const nextRev = nextContextRevision(row.conversation_id, nextSeq);
+          stmt.run(nextSeq, nextRev, now, row.conversation_id);
+        }
+        return rows.length;
       });
     },
   };

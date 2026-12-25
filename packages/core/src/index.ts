@@ -173,3 +173,12 @@ export {
   type SkillFileAccessHook,
   type SkillFileErrorCode,
 } from './skill-files.js';
+export {
+  SkillApprovalError,
+  SkillRevisionConflictError,
+  createSkillRegistry,
+  initialSkillRevision,
+  type CreateSkillRegistryOptions,
+  type SkillApprovalErrorCode,
+  type SkillRegistry,
+} from './skill-registry.js';

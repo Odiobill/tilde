@@ -763,6 +763,54 @@ async function moveTopLevelChildren(srcDir: string, destDir: string): Promise<vo
   }
 }
 
+function disableRestoredSkillApprovals(workspaceDbPath: string): void {
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(workspaceDbPath);
+    db.exec('PRAGMA busy_timeout = 5000; PRAGMA trusted_schema = OFF;');
+    const approvalsTable = db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'skill_approvals'")
+      .get() as { name?: string } | undefined;
+    const rootsTable = db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'skill_roots'")
+      .get() as { name?: string } | undefined;
+    if (approvalsTable || rootsTable) {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        if (approvalsTable) {
+          db.exec(`
+            UPDATE skill_approvals
+            SET enabled = 0,
+                review_required = CASE
+                  WHEN enabled = 1 OR approved_digest IS NOT NULL THEN 1
+                  ELSE review_required
+                END,
+                approved_digest = NULL,
+                rev_seq = rev_seq + 1,
+                revision = 'skill:' || skill_id || ':' || (rev_seq + 1)
+          `);
+        }
+        if (rootsTable) {
+          db.exec('DELETE FROM skill_roots');
+        }
+        db.exec('COMMIT');
+      } catch (err) {
+        if (db.isTransaction) {
+          db.exec('ROLLBACK');
+        }
+        throw err;
+      }
+      try {
+        db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+      } catch {
+        // Ignore if database is not in WAL mode.
+      }
+    }
+  } finally {
+    db?.close();
+  }
+}
+
 /**
  * Restores a verified snapshot across `dataDir` and `configDir` using per-filesystem staging,
  * separate preservation of previous state, fsynced phase journaling, and read-only reconciliation.
@@ -922,6 +970,17 @@ export async function restoreSnapshot(
         .catch(() => false);
       if (exists) {
         verifySqliteReadOnly(dbPath, `restored ${path.basename(dbPath)}`);
+      }
+    }
+
+    if (manifest.mode === 'backup') {
+      const wsExists = await fs
+        .lstat(paths.workspaceDbPath)
+        .then(() => true)
+        .catch(() => false);
+      if (wsExists) {
+        disableRestoredSkillApprovals(paths.workspaceDbPath);
+        verifySqliteReadOnly(paths.workspaceDbPath, 'restored workspace.sqlite', false);
       }
     }
 

@@ -52,6 +52,18 @@ import type {
   ModelSwitchPreviewResult,
 } from './context.js';
 import type {
+  SkillView,
+  SkillsAddRootParams,
+  SkillsAddRootResult,
+  SkillsListParams,
+  SkillsListResult,
+  SkillsSetEnabledParams,
+  SkillsShowParams,
+  SkillsShowResult,
+  SkillsValidateParams,
+  SkillsValidateResult,
+} from './skills.js';
+import type {
   ConversationCancelResult,
   ConversationUpdateParams,
   Draft,
@@ -309,6 +321,26 @@ export interface TildeRpcMethods {
     params: ExportsPageParams;
     result: ExportsPageResult;
   };
+  'skills.list': {
+    params: SkillsListParams | undefined;
+    result: SkillsListResult;
+  };
+  'skills.show': {
+    params: SkillsShowParams;
+    result: SkillsShowResult;
+  };
+  'skills.validate': {
+    params: SkillsValidateParams | undefined;
+    result: SkillsValidateResult;
+  };
+  'skills.setEnabled': {
+    params: SkillsSetEnabledParams;
+    result: SkillView;
+  };
+  'skills.addRoot': {
+    params: SkillsAddRootParams;
+    result: SkillsAddRootResult;
+  };
   'events.subscribe': {
     params: { conversationId?: string; since?: Stamp } | undefined;
     result: {
@@ -374,6 +406,11 @@ export const RPC_METHOD_EXPOSURE: Readonly<Record<TildeRpcMethod, RpcExposure>> 
   'tasks.page': 'browser',
   'tasks.acknowledge': 'browser',
   'exports.page': 'browser',
+  'skills.list': 'browser',
+  'skills.show': 'browser',
+  'skills.validate': 'browser',
+  'skills.setEnabled': 'browser',
+  'skills.addRoot': 'socket_only',
   'events.subscribe': 'browser',
 });
 

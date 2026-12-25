@@ -2,10 +2,13 @@ import type {
   MemoryRevisionDetail,
   MemoryRevisionMeta,
   ModelProfile,
+  SkillsShowResult,
+  SkillView,
 } from '@tilde/protocol';
 import { renderMemorySection, type MemoryConflictState } from './memory.js';
 import { renderModels } from './models.js';
 import { renderProviders, type ProvidersCallbacks } from './providers.js';
+import { renderSkillsSection } from './skills.js';
 import { el } from '../dom.js';
 import type { ThemePreference, WebAppState } from '../state.js';
 
@@ -52,6 +55,22 @@ export interface SettingsCallbacks extends ProvidersCallbacks {
   onEnableNotifications(): void;
   draftsPersistenceEnabled?: boolean;
   onToggleDraftsPersistence?(enabled: boolean): void;
+  skills?: SkillView[];
+  skillsNextCursor?: string;
+  skillsLoading?: boolean;
+  skillsError?: string;
+  skillsValidationSummary?: string;
+  skillsPreview?: SkillsShowResult;
+  onInspectSkill?(id: string): void;
+  onToggleSkillEnabled?(
+    id: string,
+    digest: string,
+    enabled: boolean,
+    expectedRevision: string,
+  ): void;
+  onValidateSkills?(): void;
+  onLoadMoreSkills?(): void;
+  onToggleChatSkills?(enabled: boolean): void;
   onClose(): void;
 }
 
@@ -305,9 +324,25 @@ export function renderSettingsDrawer(
       : null,
   );
 
+  const skillsSection = renderSkillsSection(doc, {
+    skills: callbacks.skills,
+    nextCursor: callbacks.skillsNextCursor,
+    loading: callbacks.skillsLoading,
+    error: callbacks.skillsError,
+    validationSummary: callbacks.skillsValidationSummary,
+    preview: callbacks.skillsPreview,
+    activeContext: state.activeContext,
+    onInspectSkill: callbacks.onInspectSkill,
+    onToggleSkillEnabled: callbacks.onToggleSkillEnabled,
+    onValidateSkills: callbacks.onValidateSkills,
+    onLoadMoreSkills: callbacks.onLoadMoreSkills,
+    onToggleChatSkills: callbacks.onToggleChatSkills,
+  });
+
   const sections: Array<[string, HTMLElement]> = [
     ['Providers', renderProviders(doc, state, callbacks)],
     ['Models', modelSection],
+    ['Skills', skillsSection],
     ['Machine & memory', el(doc, 'div', {}, profileSection, memorySection)],
     ['Appearance & notifications', appearanceSection],
     ['Security & devices', callbacks.security ?? el(doc, 'p', { text: 'Local session' })],

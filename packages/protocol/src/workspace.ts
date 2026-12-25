@@ -1,4 +1,4 @@
-export const CURRENT_WORKSPACE_SCHEMA = 8;
+export const CURRENT_WORKSPACE_SCHEMA = 9;
 export const MAX_DRAFT_BYTES = 1024 * 1024;
 
 export type Revision = string;

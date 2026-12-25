@@ -491,7 +491,7 @@ export async function captureSnapshot(
 
     // Tilde-owned local skills under <configDir>/skills (M4 compatibility).
     const skillFiles: Array<{ srcPath: string; relativePath: string }> = [];
-    await collectSkillsFiles(path.join(paths.configDir, 'skills'), 'skills', expectedUid, skillFiles);
+    await collectSkillsFiles(paths.skillsDir, 'skills', expectedUid, skillFiles);
     for (const sf of skillFiles) {
       allowlist.push({ root: 'config', relativePath: sf.relativePath, srcPath: sf.srcPath });
     }
