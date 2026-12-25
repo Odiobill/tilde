@@ -5,10 +5,11 @@
  * Usage:
  *   node scripts/package-release.mjs --output <new-directory> [--json]
  *
- * Packages tracked git source files ONLY into a POSIX ustar `.tar.gz` matching
- * M5.2's documented `tilde-<version>/` layout, validates every member with
- * `validateSourceArchive`, and writes `tilde-<version>.tar.gz` + `SHA256SUMS`.
- * Never touches the network or publishes anything.
+ * Reads tracked source blobs directly from `HEAD` (`git ls-tree -r -z HEAD` +
+ * `git cat-file blob`) so uncommitted working-tree modifications can never diverge
+ * from the recorded `treeSha`. Packs into a POSIX ustar `.tar.gz` matching M5.2's
+ * documented `tilde-<version>/` layout, validates every member with `validateSourceArchive`,
+ * and writes `tilde-<version>.tar.gz` + `SHA256SUMS`. Never touches the network.
  */
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -49,19 +50,49 @@ function isExcludedRelativePath(relPath) {
   return false;
 }
 
-function listTrackedFiles(repoRoot) {
-  const res = spawnSync('git', ['ls-files', '-z'], {
+function listHeadTreeEntries(repoRoot) {
+  const res = spawnSync('git', ['ls-tree', '-r', '-z', 'HEAD'], {
     cwd: repoRoot,
     encoding: 'buffer',
+    maxBuffer: 16 * 1024 * 1024,
   });
   if (res.status !== 0) {
-    throw new Error(`git ls-files failed: ${res.stderr.toString('utf8')}`);
+    throw new Error(`git ls-tree HEAD failed: ${res.stderr.toString('utf8')}`);
   }
-  return res.stdout
-    .toString('utf8')
-    .split('\0')
-    .filter(Boolean)
-    .sort();
+  const records = res.stdout.toString('utf8').split('\0').filter(Boolean);
+  const parsed = [];
+  for (const rec of records) {
+    const tabIdx = rec.indexOf('\t');
+    if (tabIdx <= 0) continue;
+    const meta = rec.slice(0, tabIdx).split(' ');
+    const gitMode = meta[0];
+    const type = meta[1];
+    const oid = meta[2];
+    const relPath = rec.slice(tabIdx + 1).replace(/\\/g, '/');
+    // Include regular files (100644 / 100755) only; exclude symlinks (120000) and submodules (160000).
+    if (type !== 'blob' || (gitMode !== '100644' && gitMode !== '100755')) {
+      continue;
+    }
+    parsed.push({
+      relPath,
+      oid,
+      mode: gitMode === '100755' ? 0o755 : 0o644,
+    });
+  }
+  parsed.sort((a, b) => a.relPath.localeCompare(b.relPath));
+  return parsed;
+}
+
+function readGitBlob(repoRoot, oid) {
+  const res = spawnSync('git', ['cat-file', 'blob', oid], {
+    cwd: repoRoot,
+    encoding: 'buffer',
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  if (res.status !== 0) {
+    throw new Error(`git cat-file blob ${oid} failed: ${res.stderr.toString('utf8')}`);
+  }
+  return res.stdout;
 }
 
 function getTreeSha(repoRoot) {
@@ -69,7 +100,10 @@ function getTreeSha(repoRoot) {
     cwd: repoRoot,
     encoding: 'utf8',
   });
-  return res.status === 0 ? res.stdout.trim() : undefined;
+  if (res.status !== 0) {
+    throw new Error(`git rev-parse HEAD^{tree} failed: ${res.stderr}`);
+  }
+  return res.stdout.trim();
 }
 
 export async function packageRelease(options) {
@@ -88,39 +122,27 @@ export async function packageRelease(options) {
     throw new Error(`Output directory must be new or empty: ${outputDir}`);
   }
 
-  const rootPkg = JSON.parse(await fs.readFile(path.join(repoRoot, 'package.json'), 'utf8'));
+  const treeSha = getTreeSha(repoRoot);
+  const treeEntries = listHeadTreeEntries(repoRoot);
+  const pkgEntry = treeEntries.find((e) => e.relPath === 'package.json');
+  if (!pkgEntry) {
+    throw new Error('HEAD tree is missing root package.json');
+  }
+  const rootPkg = JSON.parse(readGitBlob(repoRoot, pkgEntry.oid).toString('utf8'));
   const version = String(rootPkg.version ?? '').trim();
   if (!/^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/.test(version)) {
     throw new Error(`Invalid package version "${version}"`);
   }
 
   const rootDirName = `tilde-${version}`;
-  const tracked = listTrackedFiles(repoRoot);
   const entries = [{ path: `${rootDirName}/`, type: 'directory', mode: 0o755 }];
   const seenDirs = new Set(['']);
 
-  for (const rel of tracked) {
-    const normRel = rel.replace(/\\/g, '/');
-    if (isExcludedRelativePath(normRel)) {
+  for (const item of treeEntries) {
+    if (isExcludedRelativePath(item.relPath)) {
       continue;
     }
-    const fullPath = path.join(repoRoot, normRel);
-    let stat;
-    try {
-      stat = await fs.lstat(fullPath);
-    } catch (err) {
-      if (err.code === 'ENOENT') {
-        // Tracked file deleted in working tree; skip cleanly.
-        continue;
-      }
-      throw err;
-    }
-    if (stat.isSymbolicLink() || !stat.isFile()) {
-      continue;
-    }
-
-    // Emit explicit directory entries in deterministic sorted order.
-    const parts = normRel.split('/');
+    const parts = item.relPath.split('/');
     let dirAccum = '';
     for (let i = 0; i < parts.length - 1; i += 1) {
       dirAccum = dirAccum ? `${dirAccum}/${parts[i]}` : parts[i];
@@ -129,19 +151,16 @@ export async function packageRelease(options) {
         entries.push({ path: `${rootDirName}/${dirAccum}/`, type: 'directory', mode: 0o755 });
       }
     }
-
-    const content = await fs.readFile(fullPath);
-    const mode = (stat.mode & 0o111) !== 0 ? 0o755 : 0o644;
+    const content = readGitBlob(repoRoot, item.oid);
     entries.push({
-      path: `${rootDirName}/${normRel}`,
+      path: `${rootDirName}/${item.relPath}`,
       type: 'file',
       content,
-      mode,
+      mode: item.mode,
     });
   }
 
   const archiveBytes = packUstarTarGz(entries);
-  // Self-validate with M5.2 strict ustar source-archive validator before publishing to outputDir.
   const validated = validateSourceArchive(archiveBytes);
   const sha256 = crypto.createHash('sha256').update(archiveBytes).digest('hex');
 
@@ -154,6 +173,7 @@ export async function packageRelease(options) {
   await fs.writeFile(sha256SumsPath, `${sha256}  ${archiveName}\n`, { mode: 0o644 });
 
   return {
+    source: 'git-head-tree',
     version,
     archiveName,
     archivePath,
@@ -161,7 +181,7 @@ export async function packageRelease(options) {
     sha256,
     sizeBytes: archiveBytes.length,
     entryCount: validated.entries.length,
-    treeSha: getTreeSha(repoRoot),
+    treeSha,
   };
 }
 
@@ -188,7 +208,7 @@ if (isMain) {
       process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
     } else {
       process.stdout.write(
-        `Packaged ${res.archiveName} (${res.entryCount} entries, ${res.sizeBytes} bytes)\n` +
+        `Packaged ${res.archiveName} from HEAD tree ${res.treeSha} (${res.entryCount} entries, ${res.sizeBytes} bytes)\n` +
           `SHA-256: ${res.sha256}\n` +
           `Output:  ${res.archivePath}\n`,
       );

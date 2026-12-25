@@ -208,8 +208,16 @@ export async function planRemoval(
   }
 
   for (const unit of validated.ownedUnits) {
-    const unitSafeRoot = systemdUserDir ? isContainedInDir(unit.path, systemdUserDir) : false;
-    if (!unitSafeRoot && !unit.path.endsWith(`/${unit.name}`)) {
+    const expectedUnitPath = systemdUserDir
+      ? path.posix.join(path.posix.normalize(systemdUserDir), unit.name)
+      : undefined;
+    const unitSafeRoot = Boolean(
+      systemdUserDir &&
+        expectedUnitPath &&
+        isContainedInDir(unit.path, systemdUserDir) &&
+        path.posix.normalize(unit.path) === expectedUnitPath,
+    );
+    if (!unitSafeRoot) {
       unsafePaths.push({
         path: unit.path,
         reason: `Owned unit path "${unit.path}" is outside expected systemd user unit directory`,
@@ -341,6 +349,8 @@ function validateFileRecord(entry: unknown, label: string): InstallationFileReco
   };
 }
 
+const ALLOWED_SYSTEMD_UNIT_NAMES = new Set(['tilde-agentd.service', 'tilde-web.service']);
+
 function validateUnitRecord(entry: unknown, label: string): InstallationUnitRecord {
   if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
     throw new InstallationError('MANIFEST_INVALID', `${label} must be an object`);
@@ -348,7 +358,7 @@ function validateUnitRecord(entry: unknown, label: string): InstallationUnitReco
   const obj = entry as Record<string, unknown>;
   if (
     typeof obj.name !== 'string' ||
-    obj.name.trim().length === 0 ||
+    !ALLOWED_SYSTEMD_UNIT_NAMES.has(obj.name) ||
     !isAbsolutePosix(obj.path) ||
     !isSha256Hex(obj.sha256)
   ) {

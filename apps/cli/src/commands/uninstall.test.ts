@@ -100,64 +100,68 @@ describe('tilde uninstall (M5.4)', () => {
       },
     };
 
-    let disarmedIds: string[] = [];
-    const fakeDaemon = new FakeDaemonClient();
-    fakeDaemon.respond('health', () => ({ ok: true as const, pid: 1234, version: '0.3.0', installationId: 'inst-uninstall-1' }));
-    fakeDaemon.respond('schedules.list', () => ({
-      hostZone: 'Europe/Rome',
-      items: [
-        {
+    const disarmedIds: string[] = [];
+    const makeFakeDaemon = () => {
+      const d = new FakeDaemonClient();
+      d.respond('health', () => ({ ok: true as const, pid: 1234, version: '0.3.0', installationId: 'inst-uninstall-1' }));
+      d.respond('tasks.list', () => []);
+      d.respond('schedules.list', () => ({
+        hostZone: 'Europe/Rome',
+        items: [
+          {
+            schedule: {
+              id: 'sched-1',
+              revision: 'rev-1',
+              zone: 'Europe/Rome',
+              hour: 8,
+              minute: 0,
+              weekdays: [1],
+              mountId: '/',
+              backupBytes: '1000',
+              status: 'armed',
+            },
+            status: { state: 'scheduled', label: 'Scheduled' },
+            activeBinding: {
+              id: bindingId,
+              scheduleId: 'sched-1',
+              revision: 'rev-1',
+              installationId: 'inst-uninstall-1',
+              launcherPath: editedLauncher,
+              cronLine: tildeCronLine,
+              state: 'armed',
+            },
+          },
+        ],
+      }));
+      d.respond('schedules.remove', (params) => {
+        const p = params as { id: string };
+        disarmedIds.push(p.id);
+        return {
+          ok: true as const,
           schedule: {
-            id: 'sched-1',
-            revision: 'rev-1',
+            id: p.id,
+            revision: 'rev-2',
             zone: 'Europe/Rome',
             hour: 8,
             minute: 0,
             weekdays: [1],
             mountId: '/',
             backupBytes: '1000',
-            status: 'armed',
+            status: 'removed',
           },
-          status: { state: 'scheduled', label: 'Scheduled' },
-          activeBinding: {
+          disarmedBinding: {
             id: bindingId,
-            scheduleId: 'sched-1',
+            scheduleId: p.id,
             revision: 'rev-1',
             installationId: 'inst-uninstall-1',
             launcherPath: editedLauncher,
             cronLine: tildeCronLine,
-            state: 'armed',
+            state: 'disarmed',
           },
-        },
-      ],
-    }));
-    fakeDaemon.respond('schedules.remove', (params) => {
-      const p = params as { id: string };
-      disarmedIds.push(p.id);
-      return {
-        ok: true as const,
-        schedule: {
-          id: p.id,
-          revision: 'rev-2',
-          zone: 'Europe/Rome',
-          hour: 8,
-          minute: 0,
-          weekdays: [1],
-          mountId: '/',
-          backupBytes: '1000',
-          status: 'removed',
-        },
-        disarmedBinding: {
-          id: bindingId,
-          scheduleId: p.id,
-          revision: 'rev-1',
-          installationId: 'inst-uninstall-1',
-          launcherPath: editedLauncher,
-          cronLine: tildeCronLine,
-          state: 'disarmed',
-        },
-      };
-    });
+        };
+      });
+      return d;
+    };
 
     const dryPlan = await planRemoval(manifest, { expectedUid: uid, paths });
     assert.deepEqual(dryPlan.modifiedToPreserve, [editedLauncher]);
@@ -174,7 +178,7 @@ describe('tilde uninstall (M5.4)', () => {
         paths,
         stdout: dryStdout,
         stderr: new PassThrough(),
-        connect: async () => fakeDaemon,
+        connect: async () => makeFakeDaemon(),
       });
 
       const beforeDryTilde = await fs.readFile(editedLauncher, 'utf8');
@@ -210,7 +214,7 @@ describe('tilde uninstall (M5.4)', () => {
         paths,
         stdout: out,
         stderr: errOut,
-        connect: async () => fakeDaemon,
+        connect: async () => makeFakeDaemon(),
       });
 
       const code = await runUninstallCommand(
@@ -287,6 +291,138 @@ describe('tilde uninstall (M5.4)', () => {
       assert.match(getStderr(), /adopt|legacy|manifest/i);
       // Legacy files remain untouched
       await fs.access(path.join(prefix, 'bin', 'tilde'));
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('removes multiple armed schedules cleanly in one crontab edit while preserving unrelated jobs and refuses when active daemon submissions exist (M5 review C2 & I2)', async () => {
+    const { root, paths, env } = await makeTempPaths();
+    const prefix = path.join(root, 'prefix');
+    const uid = process.getuid!();
+    await fs.mkdir(path.join(prefix, 'bin'), { recursive: true });
+    await fs.mkdir(path.join(prefix, 'lib', 'tilde'), { recursive: true });
+    await fs.mkdir(paths.dataDir, { recursive: true, mode: 0o700 });
+    await fs.mkdir(paths.configDir, { recursive: true, mode: 0o700 });
+
+    const tildeBin = path.join(prefix, 'bin', 'tilde');
+    await fs.writeFile(tildeBin, '#!/bin/sh\necho orig\n', { mode: 0o755 });
+    const tildeHash = await computeFileSha256(tildeBin);
+
+    await writeInstallationManifest(
+      {
+        manifestVersion: 1,
+        installationId: 'inst-multi-cron',
+        prefix,
+        uid,
+        version: '0.3.0',
+        installedAt: '2026-12-25T00:00:00.000Z',
+        updatedAt: '2026-12-25T00:00:00.000Z',
+        ownerKind: 'managed',
+        runtimeOwned: false,
+        nodePath: process.execPath,
+        managedFiles: [{ path: tildeBin, kind: 'launcher', ...tildeHash }],
+        ownedDirectories: [path.join(prefix, 'lib', 'tilde')],
+        ownedUnits: [],
+      },
+      uid,
+    );
+
+    const b1 = '11111111111111111111111111111111';
+    const b2 = '22222222222222222222222222222222';
+    const line1 = `0 8 * * 1 '${tildeBin}' schedule run ${b1}`;
+    const line2 = `0 9 * * 5 '${tildeBin}' schedule run ${b2}`;
+    const unrelated = ['0 3 * * * /usr/local/bin/unrelated.sh'];
+    let crontab = [
+      ...unrelated,
+      `# tilde schedule ${b1}`,
+      line1,
+      `# tilde schedule ${b2}`,
+      line2,
+      '',
+    ].join('\n');
+
+    const cronRunner: CrontabRunner = {
+      list: async () => ({ stdout: crontab, stderr: '', exitCode: 0 }),
+      edit: async () => {
+        crontab = `${unrelated.join('\n')}\n`;
+        return { exitCode: 0, stderr: '' };
+      },
+    };
+
+    // Part A (I2): refuse uninstall while daemon reports an active running task
+    const busyDaemon = new FakeDaemonClient();
+    busyDaemon.respond('tasks.list', () => [
+      {
+        conversationId: '1',
+        title: 'Busy task',
+        status: 'running' as const,
+        updatedAt: '2026-12-25T00:00:00.000Z',
+      },
+    ]);
+    const busyCtx = createCliContext({
+      env: { ...env, TILDE_INSTALL_PREFIX: prefix, NO_COLOR: '1' },
+      paths,
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      connect: async () => busyDaemon,
+    });
+
+    try {
+      const busyCode = await runUninstallCommand(
+        busyCtx,
+        { kind: 'uninstall', dryRun: false, yes: true, json: true },
+        { cronRunner, stopServices: async () => {} },
+      );
+      assert.equal(busyCode, ExitCode.Error, 'uninstall must refuse while active daemon submissions exist');
+      await fs.access(tildeBin);
+
+      // Part B (C2): with 0 active tasks and 2 armed schedules, single crontab -e removes both cleanly
+      const makeIdleDaemon = () => {
+        const d = new FakeDaemonClient();
+        d.respond('tasks.list', () => []);
+        d.respond('schedules.list', () => ({
+          hostZone: 'UTC',
+          items: [
+            {
+              schedule: { id: 's1', revision: 'r1', zone: 'UTC', hour: 8, minute: 0, weekdays: [1], mountId: '/', backupBytes: '100', status: 'armed' },
+              status: { state: 'scheduled', label: 'Scheduled' },
+              activeBinding: { id: b1, scheduleId: 's1', revision: 'r1', installationId: 'inst-multi-cron', launcherPath: tildeBin, cronLine: line1, state: 'armed' },
+            },
+            {
+              schedule: { id: 's2', revision: 'r1', zone: 'UTC', hour: 9, minute: 0, weekdays: [5], mountId: '/', backupBytes: '200', status: 'armed' },
+              status: { state: 'scheduled', label: 'Scheduled' },
+              activeBinding: { id: b2, scheduleId: 's2', revision: 'r1', installationId: 'inst-multi-cron', launcherPath: tildeBin, cronLine: line2, state: 'armed' },
+            },
+          ],
+        }));
+        d.respond('schedules.remove', (p) => {
+          const id = (p as { id: string }).id;
+          const bId = id === 's1' ? b1 : b2;
+          const cLine = id === 's1' ? line1 : line2;
+          return {
+            ok: true as const,
+            schedule: { id, revision: 'r2', zone: 'UTC', hour: 8, minute: 0, weekdays: [1], mountId: '/', backupBytes: '100', status: 'removed' },
+            disarmedBinding: { id: bId, scheduleId: id, revision: 'r1', installationId: 'inst-multi-cron', launcherPath: tildeBin, cronLine: cLine, state: 'disarmed' },
+          };
+        });
+        return d;
+      };
+
+      const okCtx = createCliContext({
+        env: { ...env, TILDE_INSTALL_PREFIX: prefix, PATH: '/nonexistent', NO_COLOR: '1' },
+        paths,
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        connect: async () => makeIdleDaemon(),
+      });
+      const okCode = await runUninstallCommand(
+        okCtx,
+        { kind: 'uninstall', dryRun: false, yes: true, json: true },
+        { cronRunner, stopServices: async () => {} },
+      );
+      assert.equal(okCode, ExitCode.Ok);
+      assert.equal(crontab.trim(), unrelated[0]);
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }

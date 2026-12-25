@@ -24,6 +24,7 @@ import {
   type RuntimePaths,
 } from '@tilde/protocol';
 import { ensureDaemon, probeDaemonStatus, stopDaemon } from './autostart.js';
+import { connectDaemon } from './client.js';
 import { findExecutable, runCommand, SYSTEMD_UNIT } from './system.js';
 import {
   inspectWebAccessCompatibility,
@@ -327,6 +328,24 @@ export function createDefaultServiceController(
         throw new Error('Web maintenance verification returned unexpected payload');
       }
     },
+    async checkActiveSubmissions(): Promise<number> {
+      const status = await probeDaemonStatus({ paths, env });
+      if (!status.running) {
+        return 0;
+      }
+      const client = await connectDaemon(paths.socketPath, { timeoutMs: 1500 });
+      try {
+        const tasks = await client.call('tasks.list', undefined, { timeoutMs: 3000 });
+        return tasks.filter(
+          (t) =>
+            t.status === 'running' ||
+            t.status === 'awaiting_plan' ||
+            t.status === 'awaiting_elevation',
+        ).length;
+      } finally {
+        client.close();
+      }
+    },
   };
 }
 
@@ -344,12 +363,20 @@ export async function buildUpgradePreflight(
   const installPaths = resolveInstallationPaths(staged.prefix);
   const controller = options?.services ?? createDefaultServiceController(paths, env);
 
-  const [installReport, serviceStates, webAccess, readiness] = await Promise.all([
+  const [installReport, serviceStates, webAccess, readiness, activeSubs] = await Promise.all([
     inspectInstallation(staged.prefix, { expectedUid: uid, paths, env }),
     controller.probeStates(),
     inspectWebAccessCompatibility(paths, uid),
     checkMaintenanceReadiness(new PlanStore(paths.runsDir)),
+    controller.checkActiveSubmissions ? controller.checkActiveSubmissions().catch(() => -1) : Promise.resolve(0),
   ]);
+
+  const blockers = readiness.blockers.map((b) => `${b.planId}: ${b.reason}`);
+  if (activeSubs > 0) {
+    blockers.push(`${activeSubs} active daemon submission(s) in progress`);
+  } else if (activeSubs < 0) {
+    blockers.push('Running daemon could not be queried for active submissions');
+  }
 
   const isLegacy = installReport.status === 'legacy' || !(await pathExists(paths.workspaceManifestPath));
   const migrationImpact = isLegacy
@@ -373,7 +400,7 @@ export async function buildUpgradePreflight(
     serviceStates,
     webAccessMode: webAccess.mode,
     ...(webAccess.origin ? { webPublicOrigin: webAccess.origin } : {}),
-    readinessBlockers: readiness.blockers.map((b) => `${b.planId}: ${b.reason}`),
+    readinessBlockers: blockers,
   };
 }
 
@@ -545,15 +572,16 @@ export async function applyUpgrade(
     }
 
     // 3. Switch binaries & launchers atomically while holding the maintenance fence.
+    // Mark switchedBinaries BEFORE moving libDir so partial rename failures roll back cleanly.
     await fs.mkdir(path.dirname(installPaths.libDir), { recursive: true });
+    switchedBinaries = true;
     if (hadPriorLib) {
       await fs.rename(installPaths.libDir, prevLibDir);
     }
     await fs.rename(staged.appDir, installPaths.libDir);
-    switchedBinaries = true;
 
-    // Preserve user-edited launchers only if they already exist and were modified relative to manifest;
-    // otherwise atomically write fresh launchers pointing to the new generation.
+    // Preserve user-edited launchers and carry forward their original installed digest so
+    // inspectInstallation and planRemoval continue classifying them as modifiedToPreserve!
     const editedSet = new Set(priorReport.modifiedFiles);
     if (!editedSet.has(installPaths.tildeBin)) {
       await writeLauncherAtomic(
@@ -570,13 +598,18 @@ export async function applyUpgrade(
       );
     }
 
+    const priorFilesByPath = new Map(
+      (priorManifest?.managedFiles ?? []).map((f) => [f.path, f]),
+    );
     const managedFiles: InstallationFileRecord[] = [];
     for (const [filePath, kind] of [
       [installPaths.tildeBin, 'launcher'],
       [installPaths.agentdBin, 'launcher'],
       [path.join(installPaths.libDir, 'package.json'), 'app-meta'],
     ] as const) {
-      if (await pathExists(filePath)) {
+      if (editedSet.has(filePath) && priorFilesByPath.has(filePath)) {
+        managedFiles.push(priorFilesByPath.get(filePath)!);
+      } else if (await pathExists(filePath)) {
         const info = await computeFileSha256(filePath);
         managedFiles.push({ path: filePath, kind, ...info });
       }
@@ -656,6 +689,7 @@ export async function applyUpgrade(
 
     // Pre-admission failure: attempt coherent rollback to the matched prior generation.
     if (journal && !journal.admitted) {
+      let rollbackVerified = false;
       try {
         await restorePreviousBinaries();
         await fs
@@ -671,35 +705,12 @@ export async function applyUpgrade(
         await fs.unlink(installPaths.upgradeJournalPath).catch(() => undefined);
         await lease.release();
         releaseFence = false;
-
-        if (options?.onBeforeRollbackReopen) {
-          await options.onBeforeRollbackReopen();
-        }
-        // Reopen ONLY services that were running before the upgrade attempt.
-        if (serviceStates.daemonRunning) {
-          await controller.startDaemon(serviceStates.daemonManager);
-        }
-        if (serviceStates.webRunning) {
-          await controller.startWeb(serviceStates.webManager);
-        }
-
-        return {
-          outcome: 'rolled_back',
-          operationId,
-          admitted: false,
-          activeVersion: priorReport.version ?? null,
-          previousVersion: priorReport.version ?? null,
-          targetVersion: staged.version,
-          prefix: installPaths.prefixDir,
-          rollbackDir: rollbackStateDir,
-          serviceStates,
-          error: failureMessage,
-        };
+        rollbackVerified = true;
       } catch (rollbackErr) {
         // Rollback could not be proved complete: leave execution stopped & fence intact!
         releaseFence = false;
         await updateJournal('stopped_manual_recovery', false).catch(() => undefined);
-        const recoveryCommand = `node scripts/recover.mjs --restore "${rollbackStateDir}"`;
+        const recoveryCommand = `npm ci --ignore-scripts && npm run build && node scripts/recover.mjs --restore "${rollbackStateDir}"`;
         return {
           outcome: 'stopped_manual_recovery',
           operationId,
@@ -718,6 +729,52 @@ export async function applyUpgrade(
           recoveryCommand,
         };
       }
+
+      if (rollbackVerified) {
+        if (options?.onBeforeRollbackReopen) {
+          await options.onBeforeRollbackReopen();
+        }
+        // Reopen ONLY services that were running before the upgrade attempt; keep any restart error
+        // distinct from rollback state verification so we never misreport the fence as still held.
+        const restartErrors: string[] = [];
+        const finalStates: UpgradeServiceStates = { ...serviceStates };
+        if (serviceStates.daemonRunning) {
+          try {
+            await controller.startDaemon(serviceStates.daemonManager);
+          } catch (startErr) {
+            finalStates.daemonRunning = false;
+            restartErrors.push(
+              `daemon restart failed: ${startErr instanceof Error ? startErr.message : String(startErr)}`,
+            );
+          }
+        }
+        if (serviceStates.webRunning) {
+          try {
+            await controller.startWeb(serviceStates.webManager);
+          } catch (startErr) {
+            finalStates.webRunning = false;
+            restartErrors.push(
+              `web restart failed: ${startErr instanceof Error ? startErr.message : String(startErr)}`,
+            );
+          }
+        }
+
+        return {
+          outcome: 'rolled_back',
+          operationId,
+          admitted: false,
+          activeVersion: priorReport.version ?? null,
+          previousVersion: priorReport.version ?? null,
+          targetVersion: staged.version,
+          prefix: installPaths.prefixDir,
+          rollbackDir: rollbackStateDir,
+          serviceStates: finalStates,
+          error:
+            restartErrors.length > 0
+              ? `${failureMessage}; rolled back cleanly but ${restartErrors.join('; ')}`
+              : failureMessage,
+        };
+      }
     }
 
     if (releaseFence) {
@@ -727,10 +784,16 @@ export async function applyUpgrade(
   }
 }
 
+function isSafeChildPath(candidate: string, parentDir: string): boolean {
+  if (!path.posix.isAbsolute(candidate)) return false;
+  const rel = path.posix.relative(path.posix.normalize(parentDir), path.posix.normalize(candidate));
+  return rel !== '' && !rel.startsWith('..') && !path.posix.isAbsolute(rel);
+}
+
 /**
  * Recovers an interrupted upgrade journal left behind by a crash during generation switch.
- * Automatically rolls back only when `journal.admitted === false`; after admission,
- * refuses silent rollback and directs the user to explicit `restore`.
+ * Verifies private journal permissions and path containment under rollbackDir, acquires a
+ * fresh maintenance lease, and automatically rolls back ONLY when `journal.admitted === false`.
  */
 export async function recoverUpgradeJournal(
   prefix: string,
@@ -743,9 +806,31 @@ export async function recoverUpgradeJournal(
     return { recovered: false, action: 'none', detail: 'No interrupted upgrade journal found.' };
   }
 
+  const journalStat = await fs.lstat(installPaths.upgradeJournalPath);
+  if (
+    journalStat.isSymbolicLink() ||
+    !journalStat.isFile() ||
+    journalStat.uid !== uid ||
+    (journalStat.mode & 0o077) !== 0
+  ) {
+    throw new Error(
+      `UNSAFE_UPGRADE_JOURNAL: Upgrade journal at ${installPaths.upgradeJournalPath} failed ownership or 0600 permission checks`,
+    );
+  }
+
   const journal = JSON.parse(
     await fs.readFile(installPaths.upgradeJournalPath, 'utf8'),
   ) as UpgradeJournal;
+  if (
+    !journal ||
+    typeof journal !== 'object' ||
+    journal.version !== 1 ||
+    typeof journal.operationId !== 'string' ||
+    journal.prefix !== installPaths.prefixDir ||
+    journal.uid !== uid
+  ) {
+    throw new Error('INVALID_UPGRADE_JOURNAL: Upgrade journal metadata is corrupt or mismatched');
+  }
   if (journal.admitted) {
     return {
       recovered: false,
@@ -754,37 +839,69 @@ export async function recoverUpgradeJournal(
     };
   }
 
-  // Restore matched previous binaries + state snapshot cleanly.
-  if (await pathExists(journal.prevLibDir)) {
-    if (await pathExists(installPaths.libDir)) {
+  // Enforce strict containment of rollback paths inside <prefix>/lib/tilde-runtime/rollback
+  for (const [label, target] of [
+    ['prevLibDir', journal.prevLibDir],
+    ['prevLaunchersDir', journal.prevLaunchersDir],
+    ['rollbackStateDir', journal.rollbackStateDir],
+  ] as const) {
+    if (!isSafeChildPath(target, installPaths.rollbackDir)) {
+      throw new Error(`UNSAFE_UPGRADE_JOURNAL: ${label} escapes rollback directory`);
+    }
+  }
+
+  const recoveryOpId = `upgrade-recover-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
+  const lease = await acquireMaintenance(paths, {
+    operationId: recoveryOpId,
+    reason: 'upgrade-recovery',
+  });
+
+  try {
+    // Restore matched previous binaries + state snapshot under maintenance exclusion.
+    if (journal.hadPriorLib) {
+      if (await pathExists(journal.prevLibDir)) {
+        if (await pathExists(installPaths.libDir)) {
+          await fs.rm(installPaths.libDir, { recursive: true, force: true });
+        }
+        await fs.rename(journal.prevLibDir, installPaths.libDir);
+      }
+    } else if (await pathExists(installPaths.libDir)) {
       await fs.rm(installPaths.libDir, { recursive: true, force: true });
     }
-    await fs.rename(journal.prevLibDir, installPaths.libDir);
-  }
-  for (const binName of ['tilde', 'tilde-agentd']) {
-    const saved = path.join(journal.prevLaunchersDir, binName);
-    const target = path.join(installPaths.binDir, binName);
-    if (await pathExists(saved)) {
-      await copyFileIfExists(saved, target);
+
+    for (const binName of ['tilde', 'tilde-agentd']) {
+      const saved = path.join(journal.prevLaunchersDir, binName);
+      const target = path.join(installPaths.binDir, binName);
+      if (await pathExists(saved)) {
+        await copyFileIfExists(saved, target);
+      } else if (!journal.hadPriorLib) {
+        await fs.unlink(target).catch(() => undefined);
+      }
     }
-  }
-  if (journal.prevManifest) {
-    await writeInstallationManifest(journal.prevManifest, uid);
-  } else if (!journal.hadPriorManifest) {
-    await fs.unlink(installPaths.manifestPath).catch(() => undefined);
-  }
+    if (journal.prevManifest) {
+      await writeInstallationManifest(journal.prevManifest, uid);
+    } else if (!journal.hadPriorManifest) {
+      await fs.unlink(installPaths.manifestPath).catch(() => undefined);
+    }
 
-  if (await pathExists(journal.rollbackStateDir)) {
-    await restoreSnapshot(journal.rollbackStateDir, paths, {
-      maintenanceOperationId: journal.operationId,
-      currentBootId: options?.currentBootId,
-    });
-  }
+    await fs
+      .unlink(path.join(paths.configDir, LEGACY_PREFLIGHT_VERIFIED_FILENAME))
+      .catch(() => undefined);
 
-  await fs.unlink(installPaths.upgradeJournalPath).catch(() => undefined);
-  return {
-    recovered: true,
-    action: 'rolled_back',
-    detail: `Rolled back interrupted pre-admission upgrade ${journal.operationId} to matched prior generation.`,
-  };
+    if (await pathExists(journal.rollbackStateDir)) {
+      await restoreSnapshot(journal.rollbackStateDir, paths, {
+        maintenanceOperationId: recoveryOpId,
+        currentBootId: options?.currentBootId,
+      });
+    }
+
+    await fs.unlink(installPaths.upgradeJournalPath).catch(() => undefined);
+    return {
+      recovered: true,
+      action: 'rolled_back',
+      detail: `Rolled back interrupted pre-admission upgrade ${journal.operationId} to matched prior generation.`,
+    };
+  } finally {
+    await lease.release().catch(() => undefined);
+  }
 }

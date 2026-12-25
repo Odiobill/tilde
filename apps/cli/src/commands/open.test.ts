@@ -199,6 +199,23 @@ describe('tilde open (M5.5)', () => {
       });
       assert.equal(directCode, ExitCode.Ok);
       assert.match(getDirectErr(), /unencrypted|direct http|warning/i);
+
+      // M5 review I3: mismatched running bridge mode (local bridge running while direct policy saved) must refuse!
+      const mismatchCode = await runOpen(directCtx, { kind: 'open', json: false }, {
+        inspectRunningBridge: async () => ({
+          pid: process.pid,
+          port: 43210,
+          url: 'http://127.0.0.1:43210',
+          mode: 'local',
+          adminSecret: 'secret',
+          startedAt: '2026-12-25T00:00:00.000Z',
+          version: '0.3.0',
+        }),
+        spawnOpener: async () => {
+          assert.fail('must not open mismatched mode bridge');
+        },
+      });
+      assert.equal(mismatchCode, ExitCode.Error);
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }

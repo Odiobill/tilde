@@ -170,12 +170,21 @@ export async function runBrowserQualification(options) {
         const consoleErrors = [];
         page.on('pageerror', (e) => consoleErrors.push(e.message));
         await page.goto(bridge.url, { waitUntil: 'networkidle' });
+        await page.waitForSelector('#app textarea, #app button', { timeout: 10_000 });
         const title = await page.title();
+        const mountedChildren = await page.evaluate(() => document.getElementById('app')?.childElementCount ?? 0);
         await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'reduce' });
         await page.keyboard.press('Tab');
         const activeTag = await page.evaluate(() => document.activeElement?.tagName ?? '');
+        // Verify offline/reconnect resilience without uncaught page errors
+        await context.setOffline(true);
+        await page.waitForTimeout(300);
+        await context.setOffline(false);
+        await page.waitForTimeout(500);
+        const stillMounted = await page.evaluate(() => (document.getElementById('app')?.childElementCount ?? 0) > 0);
         await context.close();
 
+        const passed = consoleErrors.length === 0 && mountedChildren > 0 && stillMounted;
         results.push({
           id: s.id,
           scenario: s.label,
@@ -183,14 +192,15 @@ export async function runBrowserQualification(options) {
           version,
           evidence: {
             title,
+            mountedChildren,
+            stillMountedAfterReconnect: stillMounted,
             activeTag,
             consoleErrors: consoleErrors.length,
           },
-          outcome: consoleErrors.length === 0 ? 'pass' : 'fail',
-          reason:
-            consoleErrors.length === 0
-              ? `Verified ${s.browser} load, themes, reduced motion, narrow portrait, and keyboard focus`
-              : `Page errors: ${consoleErrors.join('; ')}`,
+          outcome: passed ? 'pass' : 'fail',
+          reason: passed
+            ? `Verified ${s.browser} workspace mount, themes, reduced motion, narrow portrait, keyboard focus, and offline/reconnect`
+            : `Browser check failed (mounted=${mountedChildren}, reconnect=${stillMounted}, errors=${consoleErrors.join('; ')})`,
         });
       } catch (err) {
         results.push({

@@ -86,11 +86,13 @@ describe('qualification harness (M5.6)', () => {
       const cronReport = await runCronQualification({
         fixtureRoot,
         allowIsolatedCron: true,
+        useDisposableMemoryRunner: true,
       });
       assert.equal(cronReport.summary.fail, 0);
       assert.equal(cronReport.metrics.duplicateEffects, 0);
       assert.equal(cronReport.metrics.unintendedRequests, 0);
       assert.ok(cronReport.results.some((r) => r.id === 'cron-unrelated-preserved' && r.outcome === 'pass'));
+      assert.equal(cronReport.mode, 'disposable-memory-runner');
     });
   });
 });

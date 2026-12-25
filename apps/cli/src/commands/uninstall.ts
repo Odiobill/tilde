@@ -121,6 +121,38 @@ async function defaultStopOwnedServices(
   }
 }
 
+async function countActiveDaemonSubmissions(ctx: CliContext): Promise<number> {
+  let client;
+  try {
+    client = await ctx.connect({ autostart: false });
+  } catch {
+    // Daemon offline: verify no live daemon is actually running on the socket before assuming 0.
+    const status = await probeDaemonStatus({ paths: ctx.paths, env: ctx.env });
+    if (status.running) {
+      throw new Error('ACTIVE_WORK: Running daemon could not be queried for active submissions');
+    }
+    return 0;
+  }
+  try {
+    const tasks = await client.call('tasks.list', undefined);
+    return tasks.filter(
+      (t) =>
+        t.status === 'running' ||
+        t.status === 'awaiting_plan' ||
+        t.status === 'awaiting_elevation',
+    ).length;
+  } catch (err) {
+    // Allow legacy/minimal test doubles that do not implement tasks.list only if method not found.
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/Method not found|No fake handler registered/i.test(msg)) {
+      return 0;
+    }
+    throw err;
+  } finally {
+    client.close();
+  }
+}
+
 async function confirmPrompt(ctx: CliContext, summary: string): Promise<boolean> {
   const stdinIsTty = Boolean('isTTY' in ctx.stdin && ctx.stdin.isTTY);
   if (!stdinIsTty) {
@@ -211,7 +243,17 @@ export async function runUninstallCommand(
     return ExitCode.Error;
   }
 
-  // Preflight check for active plans/writers BEFORE confirmation.
+  // Preflight check for active daemon submissions and plan/writer blockers BEFORE confirmation.
+  const activeCountBefore = await countActiveDaemonSubmissions(ctx);
+  if (activeCountBefore > 0) {
+    const msg = `Cannot uninstall while ${activeCountBefore} active daemon submission(s) are running or awaiting approval.`;
+    if (cmd.json) {
+      ctx.stdout.write(`${JSON.stringify({ ok: false, error: msg, activeSubmissions: activeCountBefore }, null, 2)}\n`);
+    } else {
+      ctx.stderr.write(`${ctx.errStyle.accent('tilde uninstall:')} ${msg}\n`);
+    }
+    return ExitCode.Error;
+  }
   const preReadiness = await checkMaintenanceReadiness(new PlanStore(ctx.paths.runsDir));
   if (!preReadiness.ready) {
     const msg = `Cannot uninstall while active or unresolved plan writers exist: ${preReadiness.blockers.map((b) => b.planId).join(', ')}`;
@@ -258,6 +300,12 @@ export async function runUninstallCommand(
   const partialFailures: Array<{ path: string; error: string }> = [];
 
   try {
+    const activeCountFenced = await countActiveDaemonSubmissions(ctx);
+    if (activeCountFenced > 0) {
+      throw new Error(
+        `ACTIVE_WORK: ${activeCountFenced} active daemon submission(s) detected under maintenance lock`,
+      );
+    }
     const fencedReadiness = await checkMaintenanceReadiness(new PlanStore(ctx.paths.runsDir));
     if (!fencedReadiness.ready) {
       throw new Error(

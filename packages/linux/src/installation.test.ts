@@ -7,7 +7,9 @@ import { resolveInstallationPaths, resolveRuntimePaths } from '@tilde/protocol';
 import {
   computeFileSha256,
   inspectInstallation,
+  planRemoval,
   readInstallation,
+  validateInstallationManifest,
   writeInstallationManifest,
   type InstallationManifest,
 } from './installation.js';
@@ -209,6 +211,72 @@ describe('installation inventory and ownership (M5.1)', () => {
       assert.equal(permReport.manifestValid, false);
       assert.equal(permReport.managedRemoval, false);
       assert.ok(permReport.permissionIssues.length > 0);
+    });
+  });
+
+  it('planRemoval rejects unit paths escaping systemd user dir and non-allowlisted unit names (M5 review C1)', async () => {
+    await withTempDir(async (root) => {
+      const uid = process.getuid!();
+      const prefix = path.join(root, 'prefix');
+      const outsideFile = path.join(root, 'outside', 'tilde-agentd.service');
+      await fs.mkdir(path.dirname(outsideFile), { recursive: true });
+      await fs.writeFile(outsideFile, 'do not delete me\n', { mode: 0o644 });
+      const hash = await computeFileSha256(outsideFile);
+
+      // 1. Escaping unit path outside XDG_CONFIG_HOME/systemd/user must be flagged unsafe & blocked!
+      const escapingManifest: InstallationManifest = {
+        manifestVersion: 1,
+        installationId: 'inst-escape-1',
+        prefix,
+        uid,
+        version: '0.3.0',
+        installedAt: '2026-12-25T00:00:00.000Z',
+        updatedAt: '2026-12-25T00:00:00.000Z',
+        ownerKind: 'managed',
+        runtimeOwned: false,
+        nodePath: process.execPath,
+        managedFiles: [],
+        ownedDirectories: [],
+        ownedUnits: [
+          {
+            name: 'tilde-agentd.service',
+            path: outsideFile,
+            sha256: hash.sha256,
+          },
+        ],
+      };
+
+      const plan = await planRemoval(escapingManifest, {
+        expectedUid: uid,
+        env: { HOME: path.join(root, 'home'), XDG_CONFIG_HOME: path.join(root, 'cfg') },
+      });
+      assert.equal(plan.canProceed, false);
+      assert.equal(plan.ownedUnitsToRemove.length, 0);
+      assert.ok(plan.unsafePaths.some((u) => u.path === outsideFile));
+
+      // 2. Also blocked when HOME and XDG_CONFIG_HOME are unset
+      const planNoEnv = await planRemoval(escapingManifest, {
+        expectedUid: uid,
+        env: {},
+      });
+      assert.equal(planNoEnv.canProceed, false);
+      assert.equal(planNoEnv.ownedUnitsToRemove.length, 0);
+
+      // 3. Non-allowlisted / traversal unit name rejected by validateInstallationManifest
+      assert.throws(
+        () =>
+          validateInstallationManifest({
+            ...escapingManifest,
+            ownedUnits: [
+              {
+                name: '../evil.service',
+                path: outsideFile,
+                sha256: hash.sha256,
+              },
+            ],
+          }),
+        /MANIFEST_INVALID/,
+      );
     });
   });
 });

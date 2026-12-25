@@ -58,8 +58,15 @@ describe('candidate release packaging (M5.7)', () => {
         'utf8',
       );
       // Verify release notes truthfully report unrun physical/duration checks rather than false passes
+      // and do not claim Node 22 was verified locally when only Node 24 ran locally, and document build before recover.mjs.
       let unverifiedClaims = 0;
       if (!/unrun/i.test(releaseNotes) || !/candidate/i.test(releaseNotes)) {
+        unverifiedClaims += 1;
+      }
+      if (/verified on Node 22 and Node 24/i.test(releaseNotes)) {
+        unverifiedClaims += 1;
+      }
+      if (!/npm ci --ignore-scripts && npm run build[\s\S]*scripts\/recover\.mjs/i.test(releaseNotes)) {
         unverifiedClaims += 1;
       }
 
@@ -67,6 +74,18 @@ describe('candidate release packaging (M5.7)', () => {
       assert.equal(stableTag, 'v0.2.1');
       assert.deepEqual(unexpectedArchiveMembers, []);
       assert.equal(unverifiedClaims, 0);
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('packages blobs directly from HEAD tree so uncommitted edits cannot diverge from treeSha (M5 review I6)', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'tilde-pkg-head-'));
+    const outDir = path.join(tmpRoot, 'out');
+    try {
+      const result = await packageRelease({ outputDir: outDir, repoRoot: REPO_ROOT });
+      assert.equal(result.source, 'git-head-tree');
+      assert.ok(result.treeSha && /^[0-9a-f]{40}$/.test(result.treeSha));
     } finally {
       await fs.rm(tmpRoot, { recursive: true, force: true });
     }

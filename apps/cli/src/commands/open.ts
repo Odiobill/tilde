@@ -143,6 +143,18 @@ export async function runOpen(
     ? await options.inspectRunningBridge()
     : await inspectExistingBridge(ctx.paths).catch(() => undefined);
 
+  if (running && running.mode && running.mode !== webAccess.mode) {
+    const msg = `Running web gateway mode (${running.mode}) does not match saved policy (${webAccess.mode}). Refusing to open an unverified listener; inspect with \`tilde web status\` or \`tilde doctor\`.`;
+    if (cmd.json) {
+      ctx.stdout.write(
+        `${JSON.stringify({ ok: false, opened: false, mode: webAccess.mode, runningMode: running.mode, error: msg }, null, 2)}\n`,
+      );
+    } else {
+      ctx.stderr.write(`${ctx.errStyle.accent('tilde open:')} ${msg}\n`);
+    }
+    return ExitCode.Error;
+  }
+
   let targetOrigin: string;
   let startedLocal = false;
 

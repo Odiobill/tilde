@@ -3,7 +3,9 @@
  * Standalone recovery entry point runnable directly from an extracted verified Tilde
  * source/release directory even when the installed launcher (`<prefix>/bin/tilde`) is broken.
  *
- * Usage:
+ * From a freshly extracted source archive, build first:
+ *   npm ci --ignore-scripts && npm run build
+ * Then run:
  *   node scripts/recover.mjs --check <snapshot-dir> [--json]
  *   node scripts/recover.mjs --restore <snapshot-dir> [--json]
  *   node scripts/recover.mjs --recover [--prefix <dir>] [--allow-dirty] [--json]
@@ -11,20 +13,31 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import {
-  checkSnapshot,
-  recoverInterruptedRestore,
-  restoreSnapshot,
-} from '../packages/linux/dist/index.js';
-import {
-  recoverStaleMaintenance,
-  resolveRuntimePaths,
-} from '../packages/protocol/dist/index.js';
+
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+
+async function loadCompiledModules() {
+  const linuxModPath = path.resolve(SCRIPT_DIR, '../packages/linux/dist/index.js');
+  const protoModPath = path.resolve(SCRIPT_DIR, '../packages/protocol/dist/index.js');
+  try {
+    await fs.access(linuxModPath);
+    await fs.access(protoModPath);
+  } catch {
+    throw new Error(
+      'Compiled workspace outputs not found. From an extracted source release, run `npm ci --ignore-scripts && npm run build` first, then re-run `node scripts/recover.mjs`.',
+    );
+  }
+  const [linuxMod, protoMod] = await Promise.all([import(linuxModPath), import(protoModPath)]);
+  return { linuxMod, protoMod };
+}
 
 function printUsage() {
   process.stdout.write(
     [
       'Tilde offline recovery entry point (runs without the installed launcher)',
+      '',
+      'From a freshly extracted source release, first run:',
+      '  npm ci --ignore-scripts && npm run build',
       '',
       'Usage:',
       '  node scripts/recover.mjs --check <snapshot-dir> [--json]',
@@ -118,11 +131,12 @@ async function main() {
     return;
   }
 
-  const paths = resolveRuntimePaths(process.env);
+  const { linuxMod, protoMod } = await loadCompiledModules();
+  const paths = protoMod.resolveRuntimePaths(process.env);
   const currentBootId = process.env.TILDE_CURRENT_BOOT_ID || undefined;
 
   if (parsed.mode === 'check') {
-    const manifest = await checkSnapshot(path.resolve(parsed.targetDir), paths);
+    const manifest = await linuxMod.checkSnapshot(path.resolve(parsed.targetDir), paths);
     emit(
       parsed.json,
       {
@@ -141,8 +155,8 @@ async function main() {
 
   if (parsed.mode === 'restore') {
     const resolvedDir = path.resolve(parsed.targetDir);
-    const manifest = await checkSnapshot(resolvedDir, paths);
-    await restoreSnapshot(resolvedDir, paths, {
+    const manifest = await linuxMod.checkSnapshot(resolvedDir, paths);
+    await linuxMod.restoreSnapshot(resolvedDir, paths, {
       ...(currentBootId ? { currentBootId } : {}),
     });
     emit(
@@ -160,27 +174,38 @@ async function main() {
   }
 
   if (parsed.mode === 'recover') {
-    const restoreRecovery = await recoverInterruptedRestore(paths);
-    const lockRecovery = await recoverStaleMaintenance(paths, {
+    const restoreRecovery = await linuxMod.recoverInterruptedRestore(paths);
+    const lockRecovery = await protoMod.recoverStaleMaintenance(paths, {
       allowDirty: parsed.allowDirty,
     });
 
-    let upgradeRecovery = { recovered: false, action: 'none', detail: 'No prefix specified for upgrade journal check.' };
+    let upgradeRecovery = {
+      recovered: false,
+      action: 'none',
+      detail: 'No prefix specified for upgrade journal check.',
+    };
     const prefix = parsed.prefixDir || process.env.TILDE_INSTALL_PREFIX || '';
     if (prefix) {
-      const cliUpgradeModPath = path.resolve(
-        path.dirname(fileURLToPath(import.meta.url)),
-        '../apps/cli/dist/upgrade-transaction.js',
-      );
+      const cliUpgradeModPath = path.resolve(SCRIPT_DIR, '../apps/cli/dist/upgrade-transaction.js');
+      let hasCliUpgradeMod = false;
       try {
         await fs.access(cliUpgradeModPath);
-        const mod = await import(cliUpgradeModPath);
-        upgradeRecovery = await mod.recoverUpgradeJournal(prefix, paths, {
-          ...(currentBootId ? { currentBootId } : {}),
-        });
-      } catch {
-        // Optional when only packages/* are built.
+        hasCliUpgradeMod = true;
+      } catch (err) {
+        if (err && err.code !== 'ENOENT') {
+          throw err;
+        }
       }
+      if (!hasCliUpgradeMod) {
+        throw new Error(
+          `Compiled CLI upgrade recovery module missing at ${cliUpgradeModPath}. Run \`npm ci --ignore-scripts && npm run build\` before recovering prefix "${prefix}".`,
+        );
+      }
+      // Never swallow errors from recoverUpgradeJournal — corrupt journals or unsafe rollback paths must fail!
+      const mod = await import(cliUpgradeModPath);
+      upgradeRecovery = await mod.recoverUpgradeJournal(prefix, paths, {
+        ...(currentBootId ? { currentBootId } : {}),
+      });
     }
 
     emit(

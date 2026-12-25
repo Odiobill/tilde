@@ -1272,9 +1272,22 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
         currentState.config?.defaultModel ?? provider?.defaultModel ?? provider?.models?.[0];
     }
 
+    let initialQueryConvId: string | undefined;
+    if (!preferredConvId && !currentState.activeConversationId && win?.location?.search) {
+      try {
+        const param = new URLSearchParams(win.location.search).get('conversation')?.trim();
+        if (param && /^[1-9][0-9]*$/.test(param)) {
+          initialQueryConvId = param;
+        }
+      } catch {
+        // Ignore malformed search query safely.
+      }
+    }
+
     const targetConvId =
       preferredConvId ??
       currentState.activeConversationId ??
+      initialQueryConvId ??
       (conversations && conversations.length > 0 ? conversations[0]?.id : undefined);
     if (targetConvId) {
       await openThread(targetConvId, preferredAnchor);

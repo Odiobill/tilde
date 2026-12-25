@@ -406,31 +406,47 @@ export function verifyCronEntryRemoved(
   removedBlock: string,
   bindingId?: string,
 ): void {
+  verifyCronEntriesRemoved(before, after, [{ block: removedBlock, bindingId }]);
+}
+
+/**
+ * Verifies that one or more reviewed Tilde crontab entries were removed in a single
+ * `crontab -e` edit without modifying any unrelated user lines.
+ */
+export function verifyCronEntriesRemoved(
+  before: string,
+  after: string,
+  entries: ReadonlyArray<{ block: string; bindingId?: string }>,
+): void {
   const normBefore = before.replace(/\r\n/g, '\n');
   const normAfter = after.replace(/\r\n/g, '\n');
-  const normBlock = removedBlock.replace(/\r\n/g, '\n');
-  if (normAfter.includes(normBlock)) {
-    throw new UserCronError('ENTRY_MISMATCH', 'Target crontab entry is still present');
+  let expected = normBefore;
+
+  for (const entry of entries) {
+    const normBlock = entry.block.replace(/\r\n/g, '\n');
+    if (normAfter.includes(normBlock)) {
+      throw new UserCronError('ENTRY_MISMATCH', 'Target crontab entry is still present');
+    }
+    const derivedBindingId =
+      entry.bindingId ??
+      (/^#\s*tilde schedule\s+([a-f0-9]{16,64})\b/m.exec(normBlock)?.[1] ?? undefined);
+    if (derivedBindingId && crontabReferencesBinding(normAfter, derivedBindingId)) {
+      throw new UserCronError(
+        'ENTRY_MISMATCH',
+        `Crontab still contains a marker or command referencing binding ${derivedBindingId}`,
+      );
+    }
+
+    const idx = expected.indexOf(normBlock);
+    if (idx >= 0) {
+      const prefix = expected.slice(0, idx);
+      const suffix = expected.slice(idx + normBlock.length);
+      const suffixWithoutNewline = suffix.startsWith('\n') ? suffix.slice(1) : suffix;
+      expected = `${prefix}${suffixWithoutNewline}`;
+    }
   }
-  const derivedBindingId =
-    bindingId ??
-    (/^#\s*tilde schedule\s+([a-f0-9]{16,64})\b/m.exec(normBlock)?.[1] ?? undefined);
-  if (derivedBindingId && crontabReferencesBinding(normAfter, derivedBindingId)) {
-    throw new UserCronError(
-      'ENTRY_MISMATCH',
-      `Crontab still contains a marker or command referencing binding ${derivedBindingId}`,
-    );
-  }
-  // Verify removing only the target block from `before` yields `after` when block existed verbatim.
-  const idx = normBefore.indexOf(normBlock);
-  if (idx < 0) {
-    return;
-  }
-  const prefix = normBefore.slice(0, idx);
-  const suffix = normBefore.slice(idx + normBlock.length);
-  const suffixWithoutNewline = suffix.startsWith('\n') ? suffix.slice(1) : suffix;
-  const expectedA = `${prefix}${suffixWithoutNewline}`;
-  if (normAfter !== expectedA && normAfter.trimEnd() !== expectedA.trimEnd()) {
+
+  if (normAfter !== expected && normAfter.trimEnd() !== expected.trimEnd()) {
     throw new UserCronError(
       'UNRELATED_LINES_MODIFIED',
       'Unrelated crontab lines were modified during removal',

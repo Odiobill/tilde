@@ -10,6 +10,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  createSystemCrontabRunner,
   guideCrontabInstall,
   renderCron,
   verifyCronEntryRemoved,
@@ -79,27 +80,54 @@ export async function runCronQualification(options) {
     const prep = await store.prepare({ id: created.id, launcherPath });
     const cronBlock = renderCron(prep.schedule, prep.binding, launcherPath);
 
-    // Disposable in-memory crontab runner preserves unrelated lines and tests exact install/remove.
+    // In real isolated CI containers (when neither cronRunner nor useDisposableMemoryRunner is set),
+    // exercise the actual system `crontab` binary using a disposable VISUAL/EDITOR script.
     const unrelatedLines = ['MAILTO=ops@example.test', '15 3 * * * /usr/local/bin/unrelated-job'];
     let crontabText = `${unrelatedLines.join('\n')}\n`;
-    const disposableRunner = options?.cronRunner ?? {
-      list: async () => ({ stdout: crontabText, stderr: '', exitCode: 0 }),
-      edit: async () => {
-        if (!crontabText.includes(prep.binding.id)) {
-          crontabText = `${crontabText}${cronBlock}\n`;
-        } else {
-          crontabText = `${unrelatedLines.join('\n')}\n`;
-        }
-        return { exitCode: 0, stderr: '' };
-      },
-    };
+    const useMemoryRunner = Boolean(options?.cronRunner || options?.useDisposableMemoryRunner);
+    const mode = useMemoryRunner ? 'disposable-memory-runner' : 'system-crontab';
+
+    let activeRunner;
+    let readLiveCrontab;
+    if (useMemoryRunner) {
+      activeRunner = options?.cronRunner ?? {
+        list: async () => ({ stdout: crontabText, stderr: '', exitCode: 0 }),
+        edit: async () => {
+          if (!crontabText.includes(prep.binding.id)) {
+            crontabText = `${crontabText}${cronBlock}\n`;
+          } else {
+            crontabText = `${unrelatedLines.join('\n')}\n`;
+          }
+          return { exitCode: 0, stderr: '' };
+        },
+      };
+      readLiveCrontab = async () => crontabText;
+    } else {
+      // Write a tiny POSIX sh editor script that inserts/removes only the reviewed Tilde block on the disposable container user's crontab.
+      const editorScript = path.join(runRoot, 'cron-editor.sh');
+      const blockFile = path.join(runRoot, 'cron-block.txt');
+      const unrelatedFile = path.join(runRoot, 'unrelated.txt');
+      await fs.writeFile(blockFile, `${cronBlock}\n`, { mode: 0o600 });
+      await fs.writeFile(unrelatedFile, `${unrelatedLines.join('\n')}\n`, { mode: 0o600 });
+      await fs.writeFile(
+        editorScript,
+        `#!/bin/sh\nset -eu\nTARGET="$1"\nif grep -q "${prep.binding.id}" "$TARGET" 2>/dev/null; then\n  cp "${unrelatedFile}" "$TARGET"\nelse\n  cp "${unrelatedFile}" "$TARGET"\n  cat "${blockFile}" >> "$TARGET"\nfi\n`,
+        { mode: 0o700 },
+      );
+      const sysEnv = { ...process.env, VISUAL: editorScript, EDITOR: editorScript };
+      activeRunner = createSystemCrontabRunner(sysEnv);
+      readLiveCrontab = async () => {
+        const listed = await activeRunner.list();
+        return listed.stdout;
+      };
+    }
 
     const uid = typeof process.getuid === 'function' ? process.getuid() : 1000;
     await guideCrontabInstall({
       schedule: prep.schedule,
       binding: prep.binding,
       launcherPath,
-      runner: disposableRunner,
+      runner: activeRunner,
       uid,
       onArm: async (afterText) => {
         await store.arm({
@@ -120,7 +148,7 @@ export async function runCronQualification(options) {
       scheduleStore: store,
       skillRegistry,
       getHostZone: () => 'UTC',
-      readCrontab: async () => crontabText,
+      readCrontab: readLiveCrontab,
       collectDisk: async () => ({
         mountId: '/',
         totalBytes: '100000000',
@@ -148,18 +176,19 @@ export async function runCronQualification(options) {
     }
 
     // Verify removal preserves unrelated lines
-    const beforeRemove = crontabText;
-    await disposableRunner.edit();
-    verifyCronEntryRemoved(beforeRemove, crontabText, cronBlock, prep.binding.id);
+    const beforeRemove = await readLiveCrontab();
+    await activeRunner.edit();
+    const afterRemove = await readLiveCrontab();
+    verifyCronEntryRemoved(beforeRemove, afterRemove, cronBlock, prep.binding.id);
 
     results.push({
       id: 'cron-unrelated-preserved',
       scenario: 'Disposable user cron preserves unrelated lines during install and removal',
       platform,
       version,
-      evidence: { unrelatedLineCount: unrelatedLines.length },
+      evidence: { mode, unrelatedLineCount: unrelatedLines.length },
       outcome: 'pass',
-      reason: 'Verified unrelated user cron entries remained identical',
+      reason: `Verified unrelated user cron entries remained identical (${mode})`,
     });
     results.push({
       id: 'cron-dedup-and-zero-default-calls',
@@ -167,6 +196,7 @@ export async function runCronQualification(options) {
       platform,
       version,
       evidence: {
+        mode,
         firstStatus: first.status,
         secondStatus: second.status,
         modelCalls,
@@ -192,6 +222,7 @@ export async function runCronQualification(options) {
     generatedAt: new Date().toISOString(),
     platform,
     version,
+    mode: options?.cronRunner || options?.useDisposableMemoryRunner ? 'disposable-memory-runner' : 'system-crontab',
     metrics: { duplicateEffects, unintendedRequests },
     summary,
     results,

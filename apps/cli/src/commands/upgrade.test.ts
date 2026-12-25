@@ -7,7 +7,15 @@ import { DatabaseSync } from 'node:sqlite';
 import { PassThrough } from 'node:stream';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { packUstarTarGz, stageRelease, type TarEntryInput } from '@tilde/linux';
+import {
+  computeFileSha256,
+  packUstarTarGz,
+  planRemoval,
+  readInstallation,
+  stageRelease,
+  writeInstallationManifest,
+  type TarEntryInput,
+} from '@tilde/linux';
 import { openAccessStore, resolveWebPolicy } from '@tilde/web';
 import { createCliContext, ExitCode } from '../context.js';
 import { runCli } from '../main.js';
@@ -411,6 +419,121 @@ describe('tilde upgrade (M5.2)', () => {
       );
       const recovery = await recoverUpgradeJournal(prefix, paths);
       assert.equal(recovery.action, 'requires_explicit_restore');
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves prior manifest digest for user-edited launcher across upgrade so later uninstall keeps it, and handles partial rename rollback cleanly (M5 review C3 & I1)', async () => {
+    const { root, paths, env } = await makeTempPaths();
+    const prefix = path.join(root, 'prefix');
+    const uid = process.getuid!();
+    await fs.mkdir(path.join(prefix, 'bin'), { recursive: true });
+    await fs.mkdir(path.join(prefix, 'lib', 'tilde'), { recursive: true });
+    await fs.mkdir(paths.dataDir, { recursive: true, mode: 0o700 });
+    await fs.mkdir(paths.configDir, { recursive: true, mode: 0o700 });
+
+    const stateDb = new DatabaseSync(paths.stateDbPath);
+    stateDb.exec('CREATE TABLE t (id INTEGER PRIMARY KEY);');
+    stateDb.close();
+    await fs.chmod(paths.stateDbPath, 0o600);
+
+    const tildeBin = path.join(prefix, 'bin', 'tilde');
+    const agentdBin = path.join(prefix, 'bin', 'tilde-agentd');
+    const pkgPath = path.join(prefix, 'lib', 'tilde', 'package.json');
+    await fs.writeFile(tildeBin, '#!/bin/sh\necho orig-tilde\n', { mode: 0o755 });
+    await fs.writeFile(agentdBin, '#!/bin/sh\necho orig-agentd\n', { mode: 0o755 });
+    await fs.writeFile(pkgPath, JSON.stringify({ name: 'tilde', version: '0.2.1' }));
+
+    const origTildeHash = await computeFileSha256(tildeBin);
+    const origAgentdHash = await computeFileSha256(agentdBin);
+    const origPkgHash = await computeFileSha256(pkgPath);
+
+    await writeInstallationManifest(
+      {
+        manifestVersion: 1,
+        installationId: 'inst-c3-test',
+        prefix,
+        uid,
+        version: '0.2.1',
+        installedAt: '2026-12-25T00:00:00.000Z',
+        updatedAt: '2026-12-25T00:00:00.000Z',
+        ownerKind: 'managed',
+        runtimeOwned: false,
+        nodePath: process.execPath,
+        managedFiles: [
+          { path: tildeBin, kind: 'launcher', ...origTildeHash },
+          { path: agentdBin, kind: 'launcher', ...origAgentdHash },
+          { path: pkgPath, kind: 'app-meta', ...origPkgHash },
+        ],
+        ownedDirectories: [path.join(prefix, 'lib', 'tilde')],
+        ownedUnits: [],
+      },
+      uid,
+    );
+
+    // User edits bin/tilde BEFORE upgrade
+    const customLauncherContent = '#!/bin/sh\n# custom user launcher\necho custom\n';
+    await fs.writeFile(tildeBin, customLauncherContent, { mode: 0o755 });
+
+    const controller: UpgradeServiceController = {
+      probeStates: async () => ({
+        daemonRunning: false,
+        daemonManager: 'spawned',
+        daemonEnabled: false,
+        webRunning: false,
+        webManager: 'spawned',
+        webEnabled: false,
+      }),
+      stopWeb: async () => {},
+      stopDaemon: async () => {},
+      startDaemon: async () => {},
+      startWeb: async () => {},
+      verifyDaemonMaintenance: async () => {},
+      verifyWebMaintenance: async () => {},
+    };
+
+    const bundleBytes = makeFixtureBundle('0.3.0');
+    const archivePath = path.join(root, 'tilde-0.3.0.tar.gz');
+    await fs.writeFile(archivePath, bundleBytes);
+    const sha = crypto.createHash('sha256').update(bundleBytes).digest('hex');
+
+    try {
+      const staged = await stageRelease(archivePath, sha, prefix, {
+        env,
+        runNpmCi: async () => {},
+        runBuildStep: async () => {},
+      });
+      const res = await applyUpgrade(staged, paths, { env, services: controller });
+      assert.equal(res.outcome, 'upgraded');
+      assert.equal(await fs.readFile(tildeBin, 'utf8'), customLauncherContent);
+
+      // After upgrade, planRemoval MUST still classify the edited launcher as modifiedToPreserve!
+      const afterManifest = await readInstallation(prefix, { expectedUid: uid });
+      const removalPlan = await planRemoval(afterManifest, { expectedUid: uid, paths, env });
+      assert.ok(
+        removalPlan.modifiedToPreserve.includes(tildeBin),
+        'edited launcher must remain modifiedToPreserve after upgrade',
+      );
+      assert.equal(removalPlan.ownedToRemove.includes(tildeBin), false);
+
+      // I1: Partial rename failure (staged.appDir missing after libDir moved) must restore prior libDir!
+      const stagedBroken = await stageRelease(archivePath, sha, prefix, {
+        env,
+        runNpmCi: async () => {},
+        runBuildStep: async () => {},
+      });
+      // Remove stagedBroken.appDir right before switch so second rename fails AFTER first rename!
+      const partialRes = await applyUpgrade(stagedBroken, paths, {
+        env,
+        services: controller,
+        onBeforeSwitch: async () => {
+          await fs.rm(stagedBroken.appDir, { recursive: true, force: true });
+        },
+      });
+      assert.equal(partialRes.outcome, 'rolled_back');
+      // Prior lib/tilde MUST still exist on disk after rollback!
+      await fs.access(path.join(prefix, 'lib', 'tilde', 'package.json'));
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }

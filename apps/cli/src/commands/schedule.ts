@@ -14,7 +14,7 @@ import {
   readUserCrontab,
   renderCron,
   validateLauncherExecutable,
-  verifyCronEntryRemoved,
+  verifyCronEntriesRemoved,
   type CrontabRunner,
 } from '@tilde/linux';
 import {
@@ -463,12 +463,14 @@ export async function runScheduleCommand(
             return ExitCode.Error;
           }
           const after = await readUserCrontab(runner);
-          for (const b of matchingBindings) {
-            const block = b.cronLine
-              ? `# tilde schedule ${b.id}\n${b.cronLine}`
-              : `# tilde schedule ${b.id}`;
-            verifyCronEntryRemoved(before, after, block, b.id);
-          }
+          verifyCronEntriesRemoved(
+            before,
+            after,
+            matchingBindings.map((b) => ({
+              block: b.cronLine ? `# tilde schedule ${b.id}\n${b.cronLine}` : `# tilde schedule ${b.id}`,
+              bindingId: b.id,
+            })),
+          );
         }
       }
 
@@ -602,9 +604,15 @@ export async function disarmSchedulesForUninstall(
   }
 
   const after = await readUserCrontab(runner);
+  verifyCronEntriesRemoved(
+    before,
+    after,
+    matching.map((b) => ({
+      block: b.cronLine ? `# tilde schedule ${b.id}\n${b.cronLine}` : `# tilde schedule ${b.id}`,
+      bindingId: b.id,
+    })),
+  );
   for (const b of matching) {
-    const block = b.cronLine ? `# tilde schedule ${b.id}\n${b.cronLine}` : `# tilde schedule ${b.id}`;
-    verifyCronEntryRemoved(before, after, block, b.id);
     removedBindingIds.push(b.id);
   }
 

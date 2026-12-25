@@ -134,6 +134,7 @@ export {
   renderCronLine,
   renderCronMarker,
   validateLauncherExecutable,
+  verifyCronEntriesRemoved,
   verifyCronEntryRemoved,
   verifyUnrelatedCrontabPreserved,
   type CrontabEditResult,

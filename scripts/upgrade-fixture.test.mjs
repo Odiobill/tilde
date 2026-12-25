@@ -163,5 +163,17 @@ describe('upgrade fixture seeding', () => {
     const restoreJson = JSON.parse(restoreRes.stdout);
     assert.equal(restoreJson.ok, true);
     assert.equal(restoreJson.restored, true);
+
+    // M5 review C4: corrupt upgrade journal MUST fail recover.mjs --recover (never silently report ok:true!)
+    const badPrefix = path.join(targetRoot, 'bad-prefix');
+    const rtDir = path.join(badPrefix, 'lib', 'tilde-runtime');
+    await fs.mkdir(rtDir, { recursive: true, mode: 0o700 });
+    await fs.writeFile(path.join(rtDir, 'upgrade-journal.json'), '{not-valid-json', { mode: 0o600 });
+    const badRec = spawnSync(
+      process.execPath,
+      ['scripts/recover.mjs', '--recover', '--prefix', badPrefix, '--json'],
+      { encoding: 'utf8', env: targetEnv },
+    );
+    assert.notEqual(badRec.status, 0, 'corrupt upgrade journal must not be silently swallowed as ok:true');
   });
 });
