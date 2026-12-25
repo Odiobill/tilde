@@ -71,3 +71,57 @@ jobs:
             tilde web stop
             tilde daemon stop
           EOF
+
+  qualify-browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+
+      - name: Install test-only Playwright tooling outside shipped dependency tree
+        run: |
+          mkdir -p /tmp/tilde-browser-tools
+          npm --prefix /tmp/tilde-browser-tools install --no-save playwright
+          /tmp/tilde-browser-tools/node_modules/.bin/playwright install --with-deps chromium webkit
+
+      - name: Run isolated browser qualification against disposable fixture
+        env:
+          TILDE_BROWSER_TOOLS_DIR: /tmp/tilde-browser-tools
+        run: |
+          mkdir -p /tmp/tilde-qualify-browser
+          touch /tmp/tilde-qualify-browser/.tilde-fixture
+          node scripts/qualify-browser.mjs --fixture /tmp/tilde-qualify-browser
+
+  qualify-cron:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container: node:22-bookworm-slim
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install cron and sudo only in isolated container
+        run: apt-get update && apt-get install -y --no-install-recommends cron sudo && rm -rf /var/lib/apt/lists/*
+
+      - name: Run isolated cron qualification as disposable non-root user
+        shell: sh
+        run: |
+          set -eu
+          useradd -m -s /bin/sh tilde-cron
+          cp -a . /home/tilde-cron/tilde
+          chown -R tilde-cron:tilde-cron /home/tilde-cron/tilde
+          sudo -u tilde-cron -H sh -eu <<'EOF'
+            cd /home/tilde-cron/tilde
+            npm ci --ignore-scripts
+            npm run build
+            mkdir -p /tmp/tilde-qualify-cron
+            touch /tmp/tilde-qualify-cron/.tilde-fixture
+            TILDE_ALLOW_ISOLATED_CRON=1 node scripts/qualify-cron.mjs --fixture /tmp/tilde-qualify-cron
+          EOF
