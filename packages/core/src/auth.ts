@@ -102,6 +102,7 @@ const SECRET_DETECTION_RULES: ReadonlyArray<{ label: string; pattern: RegExp }> 
   { label: 'AWS access key', pattern: /\bAKIA[0-9A-Z]{16}\b/g },
   { label: 'Bearer token', pattern: /\bBearer\s+[A-Za-z0-9._~+/-]{12,}=*\b/gi },
   { label: 'Private key block', pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/g },
+  { label: 'URL credentials', pattern: /\bhttps?:\/\/[^\s/@:'"]+:[^\s/@'"]+@[^\s'"]+/gi },
   {
     label: 'Credential assignment',
     pattern: /\b(?:api[_-]?key|secret|password|passwd|access[_-]?token|refresh[_-]?token|auth[_-]?token)\s*[:=]\s*['"]?[A-Za-z0-9._~/+=-]{8,}['"]?/gi,
@@ -276,6 +277,7 @@ export class AuthManager {
   private readonly metadataFetch: typeof fetch;
   private readonly paths: RuntimePaths;
   private readonly config: ConfigStore;
+  private readonly env: NodeJS.ProcessEnv;
   private readonly authContext: AuthContext;
   private readonly homeDir: string;
   private readonly providersFactory: () => Provider[];
@@ -307,6 +309,7 @@ export class AuthManager {
     this.config = options.config;
     const env = options.env ?? process.env;
     this.homeDir = env.HOME && path.isAbsolute(env.HOME) ? path.normalize(env.HOME) : os.homedir();
+    this.env = env;
     this.authContext = options.authContext ?? createEnvAuthContext(env, this.homeDir);
     this.providersFactory = options.providersFactory ?? builtinProviders;
     this.deviceId = options.deviceId ?? crypto.randomUUID();
@@ -559,6 +562,45 @@ export class AuthManager {
     }
 
     return statuses;
+  }
+
+  async getKnownSecretValues(): Promise<string[]> {
+    const secrets = new Set<string>();
+    const authPath = await this.resolveAuthPath();
+    try {
+      const raw = await fs.readFile(authPath, 'utf8');
+      const parsed = JSON.parse(raw) as unknown;
+      if (isPlainObject(parsed)) {
+        const collect = (val: unknown): void => {
+          if (typeof val === 'string') {
+            if (val.trim().length >= MIN_REDACT_SECRET_LENGTH) {
+              secrets.add(val);
+            }
+          } else if (isPlainObject(val)) {
+            for (const [k, v] of Object.entries(val)) {
+              if (/key|token|secret|password|refresh|access/i.test(k)) {
+                collect(v);
+              } else if (isPlainObject(v)) {
+                collect(v);
+              }
+            }
+          }
+        };
+        collect(parsed);
+      }
+    } catch {
+      // Auth file missing or unreadable.
+    }
+    for (const [key, value] of Object.entries(this.env)) {
+      if (
+        typeof value === 'string' &&
+        value.trim().length >= MIN_REDACT_SECRET_LENGTH &&
+        /(?:API_KEY|TOKEN|SECRET|PASSWORD)/i.test(key)
+      ) {
+        secrets.add(value);
+      }
+    }
+    return [...secrets];
   }
 
   async checkProvider(providerId: string): Promise<ProviderCheck> {

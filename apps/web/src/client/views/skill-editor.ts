@@ -64,13 +64,46 @@ export function renderSkillEditorModal(
   state: SkillEditorState,
   callbacks: SkillEditorCallbacks,
 ): HTMLElement {
+  const saveDisabled = state.saving || state.dirty || !state.valid;
+
+  const digestMeta = el(doc, 'p', {
+    className: 'skill-meta',
+    text: `Reviewed digest: ${state.expectedDigest.slice(0, 27)}${state.dirty ? ' (edited — revalidate before saving)' : ''}`,
+  });
+
+  const saveDisabledBtn = el(doc, 'button', {
+    className: 'btn btn-secondary',
+    attrs: { type: 'button', disabled: saveDisabled ? true : undefined },
+    dataset: { action: 'skill-editor-save-disabled' },
+    text: 'Save disabled',
+    on: { click: () => callbacks.onSave(false) },
+  });
+
+  const saveEnableBtn = el(doc, 'button', {
+    className: 'btn btn-primary',
+    attrs: { type: 'button', disabled: saveDisabled ? true : undefined },
+    dataset: { action: 'skill-editor-save-enable' },
+    text: 'Save & enable',
+    on: { click: () => callbacks.onSave(true) },
+  });
+
+  const markDirtyInPlace = (
+    field: 'name' | 'description' | 'assumptions' | 'instructions' | 'checks',
+    value: string,
+  ): void => {
+    callbacks.onFieldChange(field, value);
+    saveDisabledBtn.setAttribute('disabled', '');
+    saveEnableBtn.setAttribute('disabled', '');
+    digestMeta.textContent = `Reviewed digest: ${state.expectedDigest.slice(0, 27)} (edited — revalidate before saving)`;
+  };
+
   const nameInput = el(doc, 'input', {
     className: 'input',
     attrs: { type: 'text', 'aria-label': 'Skill name' },
     dataset: { field: 'skill-draft-name' },
     on: {
       input: (ev: Event) =>
-        callbacks.onFieldChange('name', (ev.target as HTMLInputElement).value),
+        markDirtyInPlace('name', (ev.target as HTMLInputElement).value),
     },
   });
   nameInput.value = state.name;
@@ -81,7 +114,7 @@ export function renderSkillEditorModal(
     dataset: { field: 'skill-draft-description' },
     on: {
       input: (ev: Event) =>
-        callbacks.onFieldChange('description', (ev.target as HTMLInputElement).value),
+        markDirtyInPlace('description', (ev.target as HTMLInputElement).value),
     },
   });
   descInput.value = state.description;
@@ -92,7 +125,7 @@ export function renderSkillEditorModal(
     dataset: { field: 'skill-draft-assumptions' },
     on: {
       input: (ev: Event) =>
-        callbacks.onFieldChange('assumptions', (ev.target as HTMLTextAreaElement).value),
+        markDirtyInPlace('assumptions', (ev.target as HTMLTextAreaElement).value),
     },
   });
   assumptionsInput.value = state.assumptions;
@@ -103,7 +136,7 @@ export function renderSkillEditorModal(
     dataset: { field: 'skill-draft-instructions' },
     on: {
       input: (ev: Event) =>
-        callbacks.onFieldChange('instructions', (ev.target as HTMLTextAreaElement).value),
+        markDirtyInPlace('instructions', (ev.target as HTMLTextAreaElement).value),
     },
   });
   instructionsInput.value = state.instructions;
@@ -114,12 +147,10 @@ export function renderSkillEditorModal(
     dataset: { field: 'skill-draft-checks' },
     on: {
       input: (ev: Event) =>
-        callbacks.onFieldChange('checks', (ev.target as HTMLTextAreaElement).value),
+        markDirtyInPlace('checks', (ev.target as HTMLTextAreaElement).value),
     },
   });
   checksInput.value = state.checks;
-
-  const saveDisabled = state.saving || state.dirty || !state.valid;
 
   const panel = el(
     doc,
@@ -217,10 +248,7 @@ export function renderSkillEditorModal(
       el(doc, 'label', { className: 'field-label', text: 'Expected checks' }),
       checksInput,
     ),
-    el(doc, 'p', {
-      className: 'skill-meta',
-      text: `Reviewed digest: ${state.expectedDigest.slice(0, 27)}${state.dirty ? ' (edited — revalidate before saving)' : ''}`,
-    }),
+    digestMeta,
     state.isReplacement && state.diff
       ? el(
           doc,
@@ -257,20 +285,8 @@ export function renderSkillEditorModal(
         text: 'Discard',
         on: { click: () => callbacks.onDiscard() },
       }),
-      el(doc, 'button', {
-        className: 'btn btn-secondary',
-        attrs: { type: 'button', disabled: saveDisabled ? true : undefined },
-        dataset: { action: 'skill-editor-save-disabled' },
-        text: 'Save disabled',
-        on: { click: () => callbacks.onSave(false) },
-      }),
-      el(doc, 'button', {
-        className: 'btn btn-primary',
-        attrs: { type: 'button', disabled: saveDisabled ? true : undefined },
-        dataset: { action: 'skill-editor-save-enable' },
-        text: 'Save & enable',
-        on: { click: () => callbacks.onSave(true) },
-      }),
+      saveDisabledBtn,
+      saveEnableBtn,
     ),
   );
 

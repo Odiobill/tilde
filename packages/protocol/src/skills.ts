@@ -95,6 +95,7 @@ export interface SkillsListResult {
   nextCursor?: string;
   total: number;
   roots: SkillRootSummary[];
+  warnings?: SkillWarning[];
 }
 
 export interface SkillsShowParams {
@@ -117,6 +118,7 @@ export interface SkillsValidateResult {
   invalidCount: number;
   conflictCount: number;
   reviewRequiredCount: number;
+  warnings?: SkillWarning[];
 }
 
 export interface SkillsSetEnabledParams {
@@ -201,6 +203,9 @@ export interface SkillDraft {
   checks: string;
   text: string;
   expectedDigest: string;
+  isReplacement?: boolean;
+  existingDigest?: string;
+  diff?: string;
   provenance: SkillProvenance;
   valid: boolean;
   errors: SkillError[];
@@ -232,4 +237,18 @@ export interface SkillsSaveParams {
   expectedDigest: string;
   text: string;
   enable: boolean;
+}
+
+export interface SkillsDiscardParams {
+  reviewId: string;
+}
+
+export interface SkillsDiscardResult {
+  ok: true;
+  discarded: boolean;
+}
+
+export interface SkillsConfirmSuccessParams {
+  conversationId: string;
+  submissionId: string;
 }

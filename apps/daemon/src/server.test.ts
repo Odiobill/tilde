@@ -2879,4 +2879,154 @@ describe('DaemonServer & tilde-agentd IPC', () => {
       await engine.close();
     }
   });
+
+  it('wires manual Save as skill, real sanitized evidence, isolated tool-free model drafting, active API key redaction, and skills.discard over IPC (Review #4 & #9)', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({
+      defaultProvider: 'local-prov',
+      defaultModel: 'local-prov-model',
+      customProviders: [
+        {
+          id: 'local-prov',
+          name: 'Local',
+          baseUrl: 'http://127.0.0.1:11434/v1',
+          api: 'openai-completions',
+          models: ['local-prov-model'],
+          keyless: true,
+        },
+      ],
+    });
+    const auth = createAuthManager({ paths, config, env: {} });
+    // Store a custom non-sk API key that only knownSecrets can catch!
+    const customApiKey = 'CUSTOM_NONSTANDARD_TOKEN_XYZ999888';
+    await auth.setApiKey('openai', customApiKey);
+    const memory = createMemoryStore(paths.memoryPath);
+
+    let draftModelPrompt = '';
+    let draftModelToolCount = -1;
+    let callCount = 0;
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () =>
+        buildFauxModels('local-prov', (ctx) => {
+          callCount += 1;
+          if (callCount === 1) {
+            // Simple completed check (prose only, suggestions will be off)
+            return fauxAssistantMessage(`Checked /mnt/data cleanly.`);
+          }
+          // Isolated tool-free draftWithModel call
+          draftModelPrompt = JSON.stringify(ctx);
+          draftModelToolCount = (ctx as { tools?: unknown[] }).tools?.length ?? 0;
+          return fauxAssistantMessage(
+            [
+              '---',
+              'name: manual-disk-check',
+              'description: Check space on a chosen mount.',
+              '---',
+              '',
+              'Ask for mount point and compare free bytes.',
+            ].join('\n'),
+          );
+        }),
+    });
+    await engine.start();
+
+    const server = createDaemonServer({ paths, engine, config, auth, memory });
+    serversToStop.push(server);
+    await server.start();
+
+    const client = await connectRpcClient(paths.socketPath);
+    try {
+      // Turn OFF automatic suggestions -> manual Save as skill must STILL work!
+      await client.call('skills.setSuggestions', { enabled: false });
+
+      const conv = await client.call<{ id: string }>('conversations.create', {
+        title: 'Manual disk space check',
+        providerId: 'local-prov',
+        modelId: 'local-prov-model',
+      });
+      const ctx0 = await client.call<{ revision: string }>('context.get', {
+        conversationId: conv.id,
+      });
+
+      let completedSubId = '';
+      const done = new Promise<void>((resolve, reject) => {
+        const unsub = engine.subscribe((ev) => {
+          if (ev.type === 'run_completed' && ev.conversationId === conv.id && ev.submissionId) {
+            completedSubId = ev.submissionId;
+            unsub();
+            resolve();
+          } else if (ev.type === 'run_failed' && ev.conversationId === conv.id) {
+            unsub();
+            reject(new Error(ev.error));
+          }
+        });
+      });
+
+      await client.call('conversations.send', {
+        conversationId: conv.id,
+        content: 'Check free space on /mnt/data',
+        requestId: 'req-manual-1',
+        contextRevision: ctx0.revision,
+      });
+      await done;
+
+      // Manual "Save as skill" via skills.confirmSuccess works even with suggestions off
+      const manualOffer = await client.call<{ submissionId: string; conversationId: string }>(
+        'skills.confirmSuccess',
+        { conversationId: conv.id, submissionId: completedSubId },
+      );
+      assert.equal(manualOffer.submissionId, completedSubId);
+
+      // Consent model drafting invokes ONE isolated tool-free request
+      const draft = await client.call<{
+        reviewId: string;
+        modelInvoked: boolean;
+        name: string;
+        text: string;
+      }>('skills.draft', {
+        submissionId: completedSubId,
+        evidenceIds: [],
+        contextRevision: ctx0.revision,
+        consent: true,
+      });
+      assert.equal(draft.modelInvoked, true);
+      assert.equal(draft.name, 'manual-disk-check');
+      assert.equal(draftModelToolCount, 0);
+      assert.ok(draftModelPrompt.length > 0);
+
+      // Active custom API key from auth must be blocked by knownSecrets in previewSave
+      const secretPreview = await client.call<{ valid: boolean; errors: Array<{ code: string }> }>(
+        'skills.previewSave',
+        {
+          reviewId: draft.reviewId,
+          text: `${draft.text}\nUse ${customApiKey}\n`,
+        },
+      );
+      assert.equal(secretPreview.valid, false);
+      assert.ok(secretPreview.errors.some((e) => e.code === 'DETECTED_SECRET'));
+
+      // Explicit skills.discard revokes reviewId immediately on daemon
+      const discarded = await client.call<{ ok: true; discarded: boolean }>('skills.discard', {
+        reviewId: draft.reviewId,
+      });
+      assert.equal(discarded.discarded, true);
+      await assert.rejects(
+        () =>
+          client.call('skills.previewSave', {
+            reviewId: draft.reviewId,
+            text: draft.text,
+          }),
+        RpcError,
+      );
+    } finally {
+      await client.close();
+      await engine.close();
+    }
+  });
 });

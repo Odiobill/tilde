@@ -539,7 +539,7 @@ function assertSafeFileStats(
   }
 }
 
-async function readBoundedRegularFile(
+export async function readBoundedRegularFile(
   filePath: string,
   expectedUid: number,
   maxBytes: number,
@@ -1122,10 +1122,11 @@ async function scanSkillsInternal(
   paths: RuntimePaths,
   externalRoots: readonly string[],
   options: ScanSkillsOptions = {},
-): Promise<ScannedSkillInternal[]> {
+): Promise<{ discovered: ScannedSkillInternal[]; rootWarnings: SkillWarning[] }> {
   const expectedUid = options.expectedUid ?? defaultUid();
   const roots = await resolveScannedRoots(paths, externalRoots);
   const discovered: ScannedSkillInternal[] = [];
+  const rootWarnings: SkillWarning[] = [];
 
   for (const root of roots) {
     let rootStat: Stats;
@@ -1135,12 +1136,25 @@ async function scanSkillsInternal(
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
         continue;
       }
+      rootWarnings.push({
+        code: 'UNSAFE_SKILL_ROOT',
+        message: `Skill root "${root.displayPrefix}" could not be inspected.`,
+        path: root.displayPrefix,
+      });
       continue;
     }
 
     try {
       assertSafeDirStats(rootStat, expectedUid, root.displayPrefix);
-    } catch {
+    } catch (err) {
+      rootWarnings.push({
+        code: 'UNSAFE_SKILL_ROOT',
+        message:
+          err instanceof Error
+            ? err.message
+            : `Skill root "${root.displayPrefix}" has unsafe permissions or ownership.`,
+        path: root.displayPrefix,
+      });
       continue;
     }
 
@@ -1148,6 +1162,11 @@ async function scanSkillsInternal(
     try {
       entries = await fs.readdir(root.rootPath, { withFileTypes: true });
     } catch {
+      rootWarnings.push({
+        code: 'UNSAFE_SKILL_ROOT',
+        message: `Skill root "${root.displayPrefix}" could not be read.`,
+        path: root.displayPrefix,
+      });
       continue;
     }
     entries.sort((a, b) => a.name.localeCompare(b.name));
@@ -1208,7 +1227,19 @@ async function scanSkillsInternal(
     return a.view.source.localeCompare(b.view.source);
   });
 
-  return discovered;
+  return { discovered, rootWarnings };
+}
+
+export async function scanSkillsWithWarnings(
+  paths: RuntimePaths,
+  externalRoots: readonly string[] = [],
+  options: ScanSkillsOptions = {},
+): Promise<{ items: SkillView[]; warnings: SkillWarning[] }> {
+  const { discovered, rootWarnings } = await scanSkillsInternal(paths, externalRoots, options);
+  return {
+    items: discovered.map((item) => item.view),
+    warnings: rootWarnings,
+  };
 }
 
 export async function scanSkills(
@@ -1216,7 +1247,7 @@ export async function scanSkills(
   externalRoots: readonly string[] = [],
   options: ScanSkillsOptions = {},
 ): Promise<SkillView[]> {
-  const discovered = await scanSkillsInternal(paths, externalRoots, options);
+  const { discovered } = await scanSkillsInternal(paths, externalRoots, options);
   return discovered.map((item) => item.view);
 }
 
@@ -1229,7 +1260,7 @@ export async function readSkill(
   if (!ref || typeof ref.id !== 'string' || typeof ref.digest !== 'string') {
     throw new SkillFileError('SKILL_INVALID', 'Skill reference requires id and digest.');
   }
-  const discovered = await scanSkillsInternal(paths, externalRoots, options);
+  const { discovered } = await scanSkillsInternal(paths, externalRoots, options);
   const match = discovered.find((item) => item.view.id === ref.id);
   if (!match) {
     throw new SkillFileError('SKILL_NOT_FOUND', `Skill ${ref.id} was not found.`);
@@ -1261,7 +1292,7 @@ export async function readSkillForInspection(
   externalRoots: readonly string[] = [],
   options: ScanSkillsOptions = {},
 ): Promise<{ view: SkillView; bundle?: SkillBundle }> {
-  const discovered = await scanSkillsInternal(paths, externalRoots, options);
+  const { discovered } = await scanSkillsInternal(paths, externalRoots, options);
   const match = discovered.find((item) => item.view.id === id);
   if (!match) {
     throw new SkillFileError('SKILL_NOT_FOUND', `Skill ${id} was not found.`);
@@ -1276,10 +1307,26 @@ export interface WriteSkillFileResult {
   filePath: string;
 }
 
+const skillWriteQueues = new Map<string, Promise<unknown>>();
+
+function serializeSkillWrite<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = skillWriteQueues.get(key) ?? Promise.resolve();
+  const next = prev.then(fn, fn);
+  const tail = next.catch(() => undefined);
+  skillWriteQueues.set(key, tail);
+  void tail.finally(() => {
+    if (skillWriteQueues.get(key) === tail) {
+      skillWriteQueues.delete(key);
+    }
+  });
+  return next;
+}
+
 /**
  * Atomically publishes a validated SKILL.md into `<configDir>/skills/<name>/SKILL.md`
  * with `0700` directories and `0600` file permissions.
  *
+ * - Serializes concurrent writes per skill target path to prevent replacement TOCTOU races.
  * - New skills use strict `O_CREAT | O_EXCL` (`wx`) no-overwrite creation.
  * - Replacements re-verify `expectedExistingDigest` against the live on-disk file
  *   before staging a private temp file, fsyncing, and atomically renaming.
@@ -1297,97 +1344,97 @@ export async function writeSkillFileAtomically(
   if (!isValidSkillName(name)) {
     throw new SkillFileError('SKILL_INVALID', `Invalid skill name "${name}".`);
   }
-  const expectedUid = options.expectedUid ?? defaultUid();
-  const payload = Buffer.from(content, 'utf8');
-  if (payload.byteLength > MAX_SKILL_MAIN_BYTES) {
-    throw new SkillFileError(
-      'SKILL_INVALID',
-      `SKILL.md exceeds ${MAX_SKILL_MAIN_BYTES} bytes.`,
-    );
-  }
+  const lockKey = path.resolve(paths.skillsDir, name);
+  return await serializeSkillWrite(lockKey, async () => {
+    const expectedUid = options.expectedUid ?? defaultUid();
+    const payload = Buffer.from(content, 'utf8');
+    if (payload.byteLength > MAX_SKILL_MAIN_BYTES) {
+      throw new SkillFileError(
+        'SKILL_INVALID',
+        `SKILL.md exceeds ${MAX_SKILL_MAIN_BYTES} bytes.`,
+      );
+    }
 
-  await ensurePrivateDir(paths.configDir, expectedUid);
-  await ensurePrivateDir(paths.skillsDir, expectedUid);
+    await ensurePrivateDir(paths.configDir, expectedUid);
+    await ensurePrivateDir(paths.skillsDir, expectedUid);
 
-  const skillDir = path.join(paths.skillsDir, name);
-  const targetPath = path.join(skillDir, 'SKILL.md');
-  const sourceIdentity = 'tilde:skills';
-  const id = computeSkillId(sourceIdentity, name);
-  const source = `tilde/${name}`;
+    const skillDir = path.join(paths.skillsDir, name);
+    const targetPath = path.join(skillDir, 'SKILL.md');
+    const sourceIdentity = 'tilde:skills';
+    const id = computeSkillId(sourceIdentity, name);
+    const source = `tilde/${name}`;
 
-  if (!options.isReplacement) {
-    // Strictly refuse overwriting any pre-existing SKILL.md.
+    if (!options.isReplacement) {
+      await ensurePrivateDir(skillDir, expectedUid);
+      let fh: fs.FileHandle | undefined;
+      try {
+        fh = await fs.open(targetPath, 'wx', 0o600);
+        await fh.writeFile(payload);
+        await fh.chmod(0o600);
+        await fh.sync();
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+          throw new SkillFileError(
+            'SKILL_CHANGED_DURING_READ',
+            `Skill "${name}" already exists on disk; review replacement diff before saving.`,
+          );
+        }
+        throw err;
+      } finally {
+        await fh?.close().catch(() => undefined);
+      }
+      const digest = computeSkillDigest(sourceIdentity, payload, []);
+      return { id, digest, source, filePath: targetPath };
+    }
+
     await ensurePrivateDir(skillDir, expectedUid);
+    let liveBytes: Buffer;
+    try {
+      const read = await readBoundedRegularFile(
+        targetPath,
+        expectedUid,
+        MAX_SKILL_MAIN_BYTES,
+        `${source}/SKILL.md`,
+      );
+      liveBytes = read.bytes;
+    } catch (err) {
+      throw new SkillFileError(
+        'SKILL_CHANGED_DURING_READ',
+        `Existing skill "${name}" changed or disappeared before replacement: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    const liveDigest = `sha256:${sha256Hex(liveBytes)}`;
+    if (!options.expectedExistingDigest || liveDigest !== options.expectedExistingDigest) {
+      throw new SkillFileError(
+        'SKILL_CHANGED_DURING_READ',
+        `Skill "${name}" was modified concurrently on disk; preview a fresh diff before replacing.`,
+      );
+    }
+
+    const tmpPath = path.join(
+      skillDir,
+      `.SKILL.md.tmp-${process.pid}-${crypto.randomUUID()}`,
+    );
     let fh: fs.FileHandle | undefined;
     try {
-      fh = await fs.open(targetPath, 'wx', 0o600);
+      fh = await fs.open(tmpPath, 'wx', 0o600);
       await fh.writeFile(payload);
       await fh.chmod(0o600);
       await fh.sync();
+      await fh.close();
+      fh = undefined;
+      await fs.rename(tmpPath, targetPath);
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
-        throw new SkillFileError(
-          'SKILL_CHANGED_DURING_READ',
-          `Skill "${name}" already exists on disk; review replacement diff before saving.`,
-        );
-      }
-      throw err;
-    } finally {
       await fh?.close().catch(() => undefined);
+      await fs.unlink(tmpPath).catch(() => undefined);
+      throw err;
     }
-    const digest = computeSkillDigest(sourceIdentity, payload, []);
+
+    const scanned = await scanSkills(paths, [], { expectedUid });
+    const updated = scanned.find((s) => s.id === id);
+    const digest = updated?.digest ?? computeSkillDigest(sourceIdentity, payload, []);
     return { id, digest, source, filePath: targetPath };
-  }
-
-  // Replacement path: re-verify live on-disk digest matches expectedExistingDigest before replacing!
-  await ensurePrivateDir(skillDir, expectedUid);
-  let liveBytes: Buffer;
-  try {
-    const read = await readBoundedRegularFile(
-      targetPath,
-      expectedUid,
-      MAX_SKILL_MAIN_BYTES,
-      `${source}/SKILL.md`,
-    );
-    liveBytes = read.bytes;
-  } catch (err) {
-    throw new SkillFileError(
-      'SKILL_CHANGED_DURING_READ',
-      `Existing skill "${name}" changed or disappeared before replacement: ${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
-  const liveDigest = `sha256:${sha256Hex(liveBytes)}`;
-  if (!options.expectedExistingDigest || liveDigest !== options.expectedExistingDigest) {
-    throw new SkillFileError(
-      'SKILL_CHANGED_DURING_READ',
-      `Skill "${name}" was modified concurrently on disk; preview a fresh diff before replacing.`,
-    );
-  }
-
-  const tmpPath = path.join(
-    skillDir,
-    `.SKILL.md.tmp-${process.pid}-${crypto.randomUUID()}`,
-  );
-  let fh: fs.FileHandle | undefined;
-  try {
-    fh = await fs.open(tmpPath, 'wx', 0o600);
-    await fh.writeFile(payload);
-    await fh.chmod(0o600);
-    await fh.sync();
-    await fh.close();
-    fh = undefined;
-    await fs.rename(tmpPath, targetPath);
-  } catch (err) {
-    await fh?.close().catch(() => undefined);
-    await fs.unlink(tmpPath).catch(() => undefined);
-    throw err;
-  }
-
-  // Re-scan digest including any existing references under the skill directory.
-  const scanned = await scanSkills(paths, [], { expectedUid });
-  const updated = scanned.find((s) => s.id === id);
-  const digest = updated?.digest ?? computeSkillDigest(sourceIdentity, payload, []);
-  return { id, digest, source, filePath: targetPath };
+  });
 }
 
 export async function validateExternalRootPath(

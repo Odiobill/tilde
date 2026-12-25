@@ -273,6 +273,16 @@ export async function runSkills(ctx: CliContext, cmd: SkillsCommand): Promise<nu
         return ExitCode.Error;
       }
 
+      if (preview.isReplacement && cmd.expectedDigest !== preview.expectedDigest) {
+        if (preview.diff) {
+          ctx.stderr.write(`--- Replacement diff ---\n${preview.diff}\n`);
+        }
+        ctx.stderr.write(
+          `${ctx.errStyle.accent('tilde:')} Replacing existing skill "${preview.name}" requires reviewing the diff and passing --expected-digest ${preview.expectedDigest}\n`,
+        );
+        return ExitCode.Error;
+      }
+
       const saved = await client.call('skills.save', {
         reviewId: draft.reviewId,
         expectedDigest: preview.expectedDigest,

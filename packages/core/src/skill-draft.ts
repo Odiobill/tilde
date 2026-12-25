@@ -1,18 +1,20 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
-import type {
-  Destination,
-  RuntimePaths,
-  SkillDraft,
-  SkillError,
-  SkillProvenance,
-  SkillsDraftParams,
-  SkillsPreviewSaveParams,
-  SkillsPreviewSaveResult,
-  SkillsSaveParams,
-  SkillView,
-  SkillWarning,
+import {
+  MAX_SKILL_MAIN_BYTES,
+  type Destination,
+  type RuntimePaths,
+  type SkillDraft,
+  type SkillError,
+  type SkillProvenance,
+  type SkillsDraftParams,
+  type SkillsPreviewSaveParams,
+  type SkillsPreviewSaveResult,
+  type SkillsSaveParams,
+  type SkillView,
+  type SkillWarning,
 } from '@tilde/protocol';
 import { detectSecretPatterns, redactSecrets } from './auth.js';
 import type { ContextStore } from './context.js';
@@ -20,6 +22,7 @@ import {
   computeSkillDigest,
   computeSkillId,
   isValidSkillName,
+  readBoundedRegularFile,
   SkillFileError,
   validateSkillDocument,
   writeSkillFileAtomically,
@@ -50,8 +53,9 @@ export interface CreateSkillDraftCoordinatorOptions {
     sanitizedPrompt: string,
     destination: Destination,
   ) => Promise<string>;
-  knownSecrets?: () => Iterable<string>;
+  knownSecrets?: () => Promise<Iterable<string>> | Iterable<string>;
   reviewTtlMs?: number;
+  maxReviewsPerConnection?: number;
 }
 
 export interface SkillDraftCoordinator {
@@ -81,9 +85,14 @@ interface ActiveDraftReview {
 }
 
 const DEFAULT_REVIEW_TTL_MS = 30 * 60 * 1000;
+const DEFAULT_MAX_REVIEWS_PER_CONNECTION = 16;
 
 const CALLBACK_URL_RE =
-  /\bhttps?:\/\/[^\s"'<>]+?(?:[?&](?:code|state|token|access_token|refresh_token|api_key|key|secret)=[^\s"'<>]*|\/(?:oauth\/)?callback\b[^\s"'<>]*)/gi;
+  /\bhttps?:\/\/[^\s"'<>]+?(?:[?&](?:code|state|token|access_token|refresh_token|api_key|key|secret|auth|sig|jwt|session)=[^\s"'<>]*|\/(?:oauth\/)?callback\b[^\s"'<>]*)/gi;
+
+const EMBEDDED_URL_CREDS_RE = /\bhttps?:\/\/[^\s/@:'"]+:[^\s/@'"]+@[^\s"'<>]+/gi;
+
+const DANGEROUS_SCHEME_RE = /\b(?:javascript|data|file):[^\s"'<>]*/gi;
 
 const SUSPICIOUS_INSTRUCTION_RULES: ReadonlyArray<{ message: string; pattern: RegExp }> = [
   {
@@ -119,6 +128,8 @@ export function sanitizeSkillEvidenceText(
   let out = redactSecrets(raw, extraSecrets);
   // Redact OAuth/callback URLs with query parameters or callback paths
   out = out.replace(CALLBACK_URL_RE, '[REDACTED_URL]');
+  out = out.replace(EMBEDDED_URL_CREDS_RE, '[REDACTED_URL]');
+  out = out.replace(DANGEROUS_SCHEME_RE, '[REDACTED_URI]');
   // Redact common secret patterns
   out = out.replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, '[REDACTED_SECRET]');
   out = out.replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g, '[REDACTED_SECRET]');
@@ -158,6 +169,15 @@ export function detectSuspiciousSkillInstructions(text: string): SkillError[] {
     errors.push({
       code: 'DETECTED_CALLBACK_URL',
       message: 'Detected callback or tokenized URL in skill text; remove it before saving.',
+      path: 'SKILL.md',
+    });
+  }
+
+  DANGEROUS_SCHEME_RE.lastIndex = 0;
+  if (DANGEROUS_SCHEME_RE.test(text)) {
+    errors.push({
+      code: 'DETECTED_CALLBACK_URL',
+      message: 'Detected unsafe URI scheme (javascript:, data:, or file:) in skill text; remove it before saving.',
       path: 'SKILL.md',
     });
   }
@@ -292,7 +312,59 @@ export function createSkillDraftCoordinator(
 ): SkillDraftCoordinator {
   const { paths, registry, proposals, contextStore } = options;
   const reviewTtlMs = options.reviewTtlMs ?? DEFAULT_REVIEW_TTL_MS;
+  const maxReviewsPerConn =
+    options.maxReviewsPerConnection ?? DEFAULT_MAX_REVIEWS_PER_CONNECTION;
   const reviews = new Map<string, ActiveDraftReview>();
+
+  const loadKnownSecrets = async (): Promise<string[]> => {
+    if (!options.knownSecrets) return [];
+    const vals = await options.knownSecrets();
+    return [...vals];
+  };
+
+  const enforceConnectionReviewCap = (connectionId: string): void => {
+    const owned: string[] = [];
+    for (const [id, rev] of reviews.entries()) {
+      if (rev.connectionId === connectionId) {
+        owned.push(id);
+      }
+    }
+    while (owned.length >= maxReviewsPerConn) {
+      const oldest = owned.shift();
+      if (oldest) {
+        reviews.delete(oldest);
+      }
+    }
+  };
+
+  const parseBodySections = (
+    body: string,
+    fallbacks: { assumptions: string; instructions: string; checks: string },
+  ): { assumptions: string; instructions: string; checks: string } => {
+    const trimmed = body.trim();
+    if (!trimmed) {
+      return fallbacks;
+    }
+    const sectionMap = new Map<string, string[]>();
+    let current = 'instructions';
+    for (const line of trimmed.split(/\r?\n/)) {
+      const heading = /^##\s+(assumptions|instructions|checks)\b/i.exec(line.trim());
+      if (heading) {
+        current = heading[1]!.toLowerCase();
+        if (!sectionMap.has(current)) sectionMap.set(current, []);
+        continue;
+      }
+      const list = sectionMap.get(current) ?? [];
+      list.push(line);
+      sectionMap.set(current, list);
+    }
+    const joinSec = (key: string): string => (sectionMap.get(key) ?? []).join('\n').trim();
+    return {
+      assumptions: joinSec('assumptions'),
+      instructions: joinSec('instructions') || trimmed,
+      checks: joinSec('checks'),
+    };
+  };
 
   const pruneExpired = (): void => {
     const now = Date.now();
@@ -323,18 +395,26 @@ export function createSkillDraftCoordinator(
     }
     const targetPath = path.join(paths.skillsDir, name, 'SKILL.md');
     try {
-      const buf = await fs.readFile(targetPath);
-      return {
-        exists: true,
-        content: buf.toString('utf8'),
-        existingDigest: `sha256:${sha256Hex(buf)}`,
-      };
+      await fs.lstat(targetPath);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
         return { exists: false };
       }
       throw err;
     }
+    const expectedUid =
+      typeof process.getuid === 'function' ? process.getuid() : os.userInfo().uid;
+    const read = await readBoundedRegularFile(
+      targetPath,
+      expectedUid,
+      MAX_SKILL_MAIN_BYTES,
+      `tilde/${name}/SKILL.md`,
+    );
+    return {
+      exists: true,
+      content: read.text,
+      existingDigest: `sha256:${sha256Hex(read.bytes)}`,
+    };
   };
 
   return {
@@ -356,7 +436,20 @@ export function createSkillDraftCoordinator(
         );
       }
 
-      const extraSecrets = options.knownSecrets ? [...options.knownSecrets()] : [];
+      // Validate caller-supplied evidenceIds belong to this submission's offer (Review #14).
+      const allowedEvidence = new Set(offer.evidenceIds);
+      if (params.evidenceIds.length > 0) {
+        for (const eid of params.evidenceIds) {
+          if (!allowedEvidence.has(eid)) {
+            throw new SkillApprovalError(
+              'SKILL_INVALID',
+              `Evidence ID "${eid}" does not belong to submission "${params.submissionId}".`,
+            );
+          }
+        }
+      }
+
+      const extraSecrets = await loadKnownSecrets();
       const requestedIds =
         params.evidenceIds.length > 0 ? params.evidenceIds : offer.evidenceIds;
       const rawEvidence = options.resolveEvidence
@@ -378,22 +471,22 @@ export function createSkillDraftCoordinator(
         `Reusable diagnostic procedure derived from ${offer.sourceTitle}.`,
         extraSecrets,
       );
-      const defaultAssumptions =
+      let assumptions =
         'Ask the user for machine-specific inputs (such as mount point, target path, or threshold) if not provided.';
-      const defaultInstructions = [
+      let instructions = [
         '1. Confirm required user inputs before running checks.',
         ...sanitizedEvidence.map((ev, i) => `${i + 2}. ${ev.summary}`),
         `${sanitizedEvidence.length + 2}. Explain observations clearly and leave any cleanup or privileged actions to explicit user Plan Checks.`,
       ].join('\n');
-      const defaultChecks =
+      let checks =
         'Verify command exit status and report exact observed values without assuming cleanup.';
 
       let text = renderSkillDraftMarkdown({
         name: suggestedName,
         description: defaultDescription,
-        assumptions: defaultAssumptions,
-        instructions: defaultInstructions,
-        checks: defaultChecks,
+        assumptions,
+        instructions,
+        checks,
       });
       let modelInvoked = false;
 
@@ -409,6 +502,15 @@ export function createSkillDraftCoordinator(
         if (typeof generated === 'string' && generated.trim().length > 0) {
           text = generated;
           modelInvoked = true;
+          const parsedGen = validateSkillDocument(generated);
+          const parsedSecs = parseBodySections(parsedGen.body, {
+            assumptions,
+            instructions,
+            checks,
+          });
+          assumptions = parsedSecs.assumptions;
+          instructions = parsedSecs.instructions;
+          checks = parsedSecs.checks;
         }
       }
 
@@ -417,6 +519,10 @@ export function createSkillDraftCoordinator(
       const description = checked.description || defaultDescription;
       const existing = await inspectExistingLocalSkill(name);
       const expectedDigest = computeDraftExpectedDigest(name, text);
+      const diff =
+        existing.exists && existing.content !== undefined
+          ? buildSimpleLineDiff(existing.content, text)
+          : undefined;
 
       const now = new Date();
       const expiresAt = new Date(now.getTime() + reviewTtlMs);
@@ -428,6 +534,7 @@ export function createSkillDraftCoordinator(
         draftedAt: now.toISOString(),
       };
 
+      enforceConnectionReviewCap(connectionId);
       reviews.set(reviewId, {
         reviewId,
         connectionId,
@@ -457,11 +564,14 @@ export function createSkillDraftCoordinator(
         sanitizedEvidence,
         name,
         description,
-        assumptions: defaultAssumptions,
-        instructions: defaultInstructions,
-        checks: defaultChecks,
+        assumptions,
+        instructions,
+        checks,
         text,
         expectedDigest,
+        isReplacement: existing.exists,
+        ...(existing.existingDigest ? { existingDigest: existing.existingDigest } : {}),
+        ...(diff !== undefined ? { diff } : {}),
         provenance,
         valid: checked.valid,
         errors: checked.errors,
@@ -477,7 +587,7 @@ export function createSkillDraftCoordinator(
       params: SkillsPreviewSaveParams,
     ): Promise<SkillsPreviewSaveResult> {
       const review = getOwnedReview(connectionId, params.reviewId);
-      const extraSecrets = options.knownSecrets ? [...options.knownSecrets()] : [];
+      const extraSecrets = await loadKnownSecrets();
       const checked = validateProposedSkillText(params.text, extraSecrets);
       const name = checked.name;
       const existing = await inspectExistingLocalSkill(name);
@@ -509,7 +619,7 @@ export function createSkillDraftCoordinator(
 
     async save(connectionId: string, params: SkillsSaveParams): Promise<SkillView> {
       const review = getOwnedReview(connectionId, params.reviewId);
-      const extraSecrets = options.knownSecrets ? [...options.knownSecrets()] : [];
+      const extraSecrets = await loadKnownSecrets();
       const checked = validateProposedSkillText(params.text, extraSecrets);
       if (!checked.valid) {
         const first = checked.errors[0]!;
@@ -532,7 +642,7 @@ export function createSkillDraftCoordinator(
       }
 
       // Never allow overwriting a skill owned by an external root with the same name without conflict awareness.
-      const listedBefore = await registry.list({ limit: 100 });
+      const listedBefore = await registry.listAll();
       const externalSameName = listedBefore.items.find(
         (s) => s.sourceKind === 'external' && s.name === checked.name,
       );
@@ -565,7 +675,7 @@ export function createSkillDraftCoordinator(
       });
       proposals.markSaved(review.submissionId);
 
-      const refreshed = await registry.list({ limit: 100 });
+      const refreshed = await registry.listAll();
       const savedView = refreshed.items.find(
         (s) => s.id === computeSkillId('tilde:skills', checked.name),
       );

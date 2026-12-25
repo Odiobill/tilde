@@ -305,4 +305,109 @@ describe('tilde skills CLI', () => {
       await fs.rm(root, { recursive: true, force: true });
     }
   });
+
+  it('refuses replacement in tilde skills draft --save unless --expected-digest matches (Review #1)', async () => {
+    const { root, paths, env } = await makeTempPaths();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const getStderr = captureStream(stderr);
+    let saveCalls = 0;
+
+    const makeFake = () => {
+      const fake = new FakeDaemonClient();
+      fake.respond('skills.offers', () => ({
+        suggestionsEnabled: true,
+        offers: [
+          {
+            submissionId: 'sub-rep-1',
+            conversationId: '4',
+            sourceTitle: 'Disk check',
+            reason: 'Verified check.',
+            evidenceIds: ['act-1'],
+            status: 'offered' as const,
+            createdAt: '2026-12-25T09:00:00.000Z',
+          },
+        ],
+      }));
+      fake.respond('context.get', () => ({
+        conversationId: '4',
+        revision: 'ctx:4:1',
+        destination: { providerId: 'local', modelId: 'qwen3:8b', endpointId: 'ep1' },
+        memory: true,
+        skills: true,
+      }));
+      fake.respond('skills.draft', () => ({
+        reviewId: 'rev-rep-1',
+        submissionId: 'sub-rep-1',
+        conversationId: '4',
+        destination: { providerId: 'local', modelId: 'qwen3:8b', endpointId: 'ep1' },
+        usageNotice: 'Local draft.',
+        sanitizedEvidence: [],
+        name: 'disk-headroom',
+        description: 'Updated.',
+        assumptions: '',
+        instructions: 'Updated body.',
+        checks: '',
+        text: '---\nname: disk-headroom\ndescription: Updated.\n---\n\nUpdated body.\n',
+        expectedDigest: 'sha256:rep-digest',
+        isReplacement: true,
+        existingDigest: 'sha256:old-digest',
+        diff: '- Old\n+ Updated',
+        provenance: {
+          sourceConversationId: '4',
+          sourceSubmissionId: 'sub-rep-1',
+          evidenceIds: ['act-1'],
+          draftedAt: '2026-12-25T09:00:00.000Z',
+        },
+        valid: true,
+        errors: [],
+        warnings: [],
+        requiresConsent: false,
+        modelInvoked: false,
+        expiresAt: '2026-12-25T09:30:00.000Z',
+      }));
+      fake.respond('skills.previewSave', () => ({
+        reviewId: 'rev-rep-1',
+        expectedDigest: 'sha256:rep-digest',
+        name: 'disk-headroom',
+        valid: true,
+        errors: [],
+        warnings: [],
+        isReplacement: true,
+        existingDigest: 'sha256:old-digest',
+        diff: '- Old\n+ Updated',
+      }));
+      fake.respond('skills.save', () => {
+        saveCalls += 1;
+        return makeSkillView();
+      });
+      return fake;
+    };
+
+    const ctx = createCliContext({
+      env: { ...env, NO_COLOR: '1' },
+      paths,
+      stdout,
+      stderr,
+      connect: async () => makeFake(),
+    });
+
+    try {
+      // Without --expected-digest, replacing an existing skill must fail without calling skills.save!
+      const codeFail = await runCli(['skills', 'draft', 'sub-rep-1', '--save'], ctx);
+      assert.equal(codeFail, ExitCode.Error);
+      assert.equal(saveCalls, 0);
+      assert.match(getStderr(), /--expected-digest/);
+
+      // With matching --expected-digest, replacement save proceeds!
+      const codeOk = await runCli(
+        ['skills', 'draft', 'sub-rep-1', '--save', '--expected-digest', 'sha256:rep-digest'],
+        ctx,
+      );
+      assert.equal(codeOk, ExitCode.Ok);
+      assert.equal(saveCalls, 1);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
 });

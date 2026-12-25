@@ -1191,16 +1191,40 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
       });
     }
     if (capabilities.raw.includes('skills.local')) {
+      const fetchAllSkillPages = async (): Promise<{
+        firstPageItems: SkillView[];
+        firstNextCursor?: string;
+        allItems: SkillView[];
+      }> => {
+        const first = await transport.call('skills.list', { limit: 40 });
+        const all: SkillView[] = [...(first.items ?? [])];
+        let cursor = first.nextCursor;
+        let guard = 0;
+        while (cursor && guard < 20) {
+          guard += 1;
+          const next = await transport.call('skills.list', { cursor, limit: 100 });
+          if (Array.isArray(next.items)) {
+            const seen = new Set(all.map((s) => s.id));
+            all.push(...next.items.filter((s) => !seen.has(s.id)));
+          }
+          cursor = next.nextCursor;
+        }
+        return {
+          firstPageItems: first.items ?? [],
+          firstNextCursor: first.nextCursor,
+          allItems: all,
+        };
+      };
       void Promise.allSettled([
-        transport.call('skills.list', { limit: 40 }),
+        fetchAllSkillPages(),
         transport.call('skills.offers', undefined),
       ]).then(([listRes, offersRes]) => {
         if (destroyed) return;
         if (listRes.status === 'fulfilled') {
-          skillsItems = listRes.value.items;
-          skillsNextCursor = listRes.value.nextCursor;
+          skillsItems = listRes.value.firstPageItems;
+          skillsNextCursor = listRes.value.firstNextCursor;
           skillsError = undefined;
-          persistentComposerRef?.setEnabledSkills(skillsItems);
+          persistentComposerRef?.setEnabledSkills(listRes.value.allItems);
         }
         if (offersRes.status === 'fulfilled' && offersRes.value) {
           if (typeof offersRes.value.suggestionsEnabled === 'boolean') {
@@ -1438,6 +1462,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
         onConsentDraft: () => {
           if (!skillEditorState) return;
           const activeDraft = skillEditorState.draft;
+          void transport.call('skills.discard', { reviewId: activeDraft.reviewId }).catch(() => undefined);
           void openSkillDraftReview(
             {
               submissionId: activeDraft.submissionId,
@@ -1500,7 +1525,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
               text,
               enable,
             })
-            .then((saved) => {
+            .then(async (saved) => {
               if (destroyed) return;
               skillEditorState = undefined;
               skillOffers = skillOffers.filter((o) => o.submissionId !== submissionId);
@@ -1510,6 +1535,17 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
                   ? skillsItems.map((s) => (s.id === saved.id ? saved : s))
                   : [...skillsItems, saved];
               persistentComposerRef?.setEnabledSkills(skillsItems);
+              if (enable) {
+                const activeConvId = store.getState().activeConversationId;
+                if (activeConvId && capabilities.raw.includes('context.policy')) {
+                  const ctx = await transport
+                    .call('context.get', { conversationId: activeConvId })
+                    .catch(() => undefined);
+                  if (!destroyed && ctx) {
+                    store.dispatch({ type: 'context_loaded', context: ctx });
+                  }
+                }
+              }
               renderSkillEditorSlot();
               renderWorkspaceSlot(store.getState());
               if (store.getState().settingsOpen) {
@@ -1527,8 +1563,12 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
             });
         },
         onDiscard: () => {
+          const reviewId = skillEditorState?.draft.reviewId;
           skillEditorState = undefined;
           renderSkillEditorSlot();
+          if (reviewId) {
+            void transport.call('skills.discard', { reviewId }).catch(() => undefined);
+          }
         },
       }),
     );
@@ -1557,7 +1597,8 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
         expectedDigest: draft.expectedDigest,
         valid: draft.valid,
         dirty: false,
-        isReplacement: false,
+        isReplacement: Boolean(draft.isReplacement),
+        ...(draft.diff !== undefined ? { diff: draft.diff } : {}),
         errors: draft.errors,
         warnings: draft.warnings,
         saving: false,
@@ -2871,6 +2912,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
                   if (!destroyed && refreshed) {
                     skillsItems = refreshed.items;
                     skillsNextCursor = refreshed.nextCursor;
+                    persistentComposerRef?.setEnabledSkills(skillsItems);
                   }
                 }
               })
@@ -2889,6 +2931,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
                 if (destroyed) return;
                 skillsItems = res.items;
                 skillsNextCursor = undefined;
+                persistentComposerRef?.setEnabledSkills(skillsItems);
                 skillsValidationSummary = `Validated ${res.items.length} skill(s): ${res.validCount} valid, ${res.invalidCount} invalid, ${res.conflictCount} conflict, ${res.reviewRequiredCount} review required.`;
               })
               .catch((err: unknown) => {
@@ -2914,6 +2957,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
                   ...res.items.filter((item) => !seen.has(item.id)),
                 ];
                 skillsNextCursor = res.nextCursor;
+                persistentComposerRef?.setEnabledSkills(skillsItems);
               })
               .catch((err: unknown) => {
                 skillsError = errorMessage(err);

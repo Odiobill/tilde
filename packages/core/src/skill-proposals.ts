@@ -190,9 +190,12 @@ export function createSkillProposalStore(
       }
 
       // Prefer matching existing skill first without calling any model or writing any files.
-      const listed = await registry.list({ limit: 100, includeInvalid: false });
+      const listed = await registry.listAll();
       const queryText = [task.title, offerOptions?.summaryHint ?? ''].join(' ').trim();
-      const matchingSkill = findMatchingExistingSkill(listed.items, queryText);
+      const matchingSkill = findMatchingExistingSkill(
+        listed.items.filter((v) => v.state !== 'invalid' && v.state !== 'missing'),
+        queryText,
+      );
 
       const reason = matchingSkill
         ? `Matches existing skill "${matchingSkill.name}". Reuse it or review a new draft from this verified check.`

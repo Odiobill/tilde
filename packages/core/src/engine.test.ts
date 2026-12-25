@@ -2743,4 +2743,146 @@ describe('TildeEngine', () => {
     assert.equal(seenSystemPrompts[2]!.includes('UNIQUE_DISK_HEADROOM_CATALOG_DESC'), false);
     assert.equal(seenSystemPrompts[2]!.includes('UNIQUE_DISK_HEADROOM_BODY_TEXT'), false);
   });
+
+  it('emits context_updated on skill catalog change, cleans up turn state, isolates consecutive turns, and filters non-diagnostic auto-offers (Review #5, #10, #11, #13)', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({
+      defaultProvider: 'prov-a',
+      defaultModel: 'prov-a-model',
+      customProviders: [
+        {
+          id: 'prov-a',
+          name: 'Prov A',
+          baseUrl: 'http://127.0.0.1:11434/v1',
+          api: 'openai-completions',
+          models: ['prov-a-model'],
+          keyless: true,
+        },
+      ],
+    });
+    const auth = createAuthManager({ paths, config, env: {} });
+    const memory = createMemoryStore(paths.memoryPath);
+
+    const skillDir = path.join(paths.skillsDir, 'disk-headroom');
+    await fs.mkdir(skillDir, { recursive: true, mode: 0o700 });
+    await fs.writeFile(
+      path.join(skillDir, 'SKILL.md'),
+      '---\nname: disk-headroom\ndescription: Disk check.\n---\n\nONLY_WHEN_EXPLICITLY_SELECTED\n',
+      { mode: 0o600 },
+    );
+
+    const seenPrompts: string[] = [];
+    let turnNum = 0;
+    const targetFile = path.join(paths.dataDir, 'mutated.txt');
+    const modelsA = buildFauxModels('prov-a', (ctx) => {
+      const latestSys = ctx.messages.filter((m) => m.role === 'system').at(-1);
+      const latestText = latestSys
+        ? [
+            typeof latestSys.content === 'string' ? latestSys.content : '',
+            ...(latestSys.sections ? Object.values(latestSys.sections) : []),
+          ].join('\n')
+        : '';
+      seenPrompts.push(latestText);
+      turnNum += 1;
+      // On turn 3, invoke file_write (mutating, non-diagnostic) -> must NOT auto-offer a skill!
+      if (turnNum === 3) {
+        return fauxAssistantMessage([
+          fauxToolCall('file_write', { path: targetFile, content: 'hello' }),
+        ]);
+      }
+      return fauxAssistantMessage('done');
+    });
+
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      storage: new MemoryStorage(),
+      modelsFactory: async () => modelsA,
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    const conv = await engine.createConversation({
+      title: 'Review fixes test',
+      providerId: 'prov-a',
+      modelId: 'prov-a-model',
+    });
+    const ctx0 = await engine.getContext(conv.id);
+
+    const contextUpdatedEvents: string[] = [];
+    const skillOffers: string[] = [];
+    const unsub = engine.subscribe((ev) => {
+      if (ev.type === 'context_updated' && ev.conversationId === conv.id) {
+        contextUpdatedEvents.push(ev.context.revision);
+      }
+      if (ev.type === 'skill_offer') {
+        skillOffers.push(ev.submissionId);
+      }
+    });
+
+    // Review #11: enabling a skill must emit context_updated for skills-enabled conversations
+    const [skill] = (await engine.listSkills()).items;
+    const enabled = await engine.setSkillEnabled({
+      ref: { id: skill!.id, digest: skill!.digest },
+      enabled: true,
+      expectedRevision: skill!.revision,
+    });
+    assert.ok(contextUpdatedEvents.length >= 1, 'Expected context_updated event on skill enable');
+    const ctxAfterEnable = await engine.getContext(conv.id);
+    assert.notEqual(ctxAfterEnable.revision, ctx0.revision);
+    assert.equal(contextUpdatedEvents.at(-1), ctxAfterEnable.revision);
+
+    const waitCompleted = (subId: string) =>
+      new Promise<void>((resolve, reject) => {
+        const u = engine.subscribe((ev) => {
+          if (ev.type === 'run_completed' && ev.submissionId === subId) {
+            u();
+            resolve();
+          } else if (ev.type === 'run_failed' && ev.submissionId === subId) {
+            u();
+            reject(new Error(ev.error));
+          }
+        });
+      });
+
+    // Turn 1: explicit skill selected
+    const sub1 = await engine.admitSend({
+      conversationId: conv.id,
+      content: 'turn 1 with skill',
+      requestId: 'req-t1',
+      contextRevision: ctxAfterEnable.revision,
+      skill: { id: enabled.id, digest: enabled.digest },
+    });
+    await waitCompleted(sub1.submissionId);
+    assert.ok(seenPrompts[0]!.includes('ONLY_WHEN_EXPLICITLY_SELECTED'));
+
+    // Review #10: turn state cleared on completion
+    assert.equal(engine.getSkillContext().getTurnBinding(sub1.submissionId), undefined);
+
+    // Review #5: Turn 2 without skill must NOT inherit Turn 1's selectedSkill!
+    const sub2 = await engine.admitSend({
+      conversationId: conv.id,
+      content: 'turn 2 without skill',
+      requestId: 'req-t2',
+      contextRevision: ctxAfterEnable.revision,
+    });
+    await waitCompleted(sub2.submissionId);
+    assert.equal(seenPrompts[1]!.includes('ONLY_WHEN_EXPLICITLY_SELECTED'), false);
+
+    // Review #13: Turn 3 runs mutating file_write -> must NOT auto-offer a skill!
+    const sub3 = await engine.admitSend({
+      conversationId: conv.id,
+      content: 'write a file',
+      requestId: 'req-t3',
+      contextRevision: ctxAfterEnable.revision,
+    });
+    await waitCompleted(sub3.submissionId);
+    assert.equal(skillOffers.includes(sub3.submissionId), false);
+
+    unsub();
+  });
 });

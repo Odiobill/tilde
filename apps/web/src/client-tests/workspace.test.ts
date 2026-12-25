@@ -2458,3 +2458,211 @@ it('opens Web skill editor on Review draft, revalidates edits via previewSave, a
   assert.equal(saveCall.params.enable, false);
   assert.equal(saveCall.params.expectedDigest, 'sha256:web2');
 });
+
+it('pages all enabled skills for Web composer, disables Save in-place on edit, shows replacement diff on open, and calls skills.discard (Review #1, #6, #8, #9)', async (t) => {
+  const { mountTildeWebApp } = await import('../client/main.js');
+  const mountDoc = createFakeDocument();
+  const root = mountDoc.createElement('div');
+  root.setAttribute('id', 'app');
+  mountDoc.body.appendChild(root);
+  const win = {
+    matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
+    location: { hash: '', host: '127.0.0.1:8787', origin: 'http://127.0.0.1:8787' },
+    localStorage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+  } as unknown as Window;
+
+  const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const transport = {
+    status: () => 'connected' as const,
+    onStatus: (fn: (s: 'connected') => void) => {
+      fn('connected');
+      return () => undefined;
+    },
+    onEvent: () => () => undefined,
+    session: async () => ({ mode: 'local', phase: 'local', stableUrl: false }),
+    sessionAction: async () => undefined,
+    devices: async () => ({ currentId: '', devices: [] }),
+    revokeDevice: async () => undefined,
+    connect: () => undefined,
+    close: () => undefined,
+    setVisible: () => undefined,
+    call: async (method: string, params: Record<string, unknown>) => {
+      rpcCalls.push({ method, params });
+      if (method === 'health') {
+        return {
+          ok: true,
+          pid: 1,
+          version: '0.3.0',
+          capabilities: ['workspace.pages', 'history.pages', 'context.policy', 'skills.local'],
+        };
+      }
+      if (method === 'events.subscribe') return { ok: true, subscribed: true };
+      if (method === 'config.get') return { defaultProvider: 'local', defaultModel: 'qwen3:8b' };
+      if (method === 'profile.get') {
+        return {
+          hostname: 'box',
+          distro: { id: 'debian', name: 'Debian', version: '12', prettyName: 'Debian 12' },
+          kernel: '6.1',
+          arch: 'x86_64',
+          initSystem: 'systemd',
+          systemdUserActive: false,
+          packageManagers: ['apt'],
+          session: { sessionType: 'tty' },
+          shell: '/bin/bash',
+          cpuModel: 'CPU',
+          cpuCores: 4,
+          memoryGb: 8,
+          gpus: [],
+          collectedAt: '2026-12-25T09:00:00.000Z',
+        };
+      }
+      if (method === 'auth.listProviders') {
+        return [{ providerId: 'local', name: 'Local', kind: 'custom', configured: true, models: ['qwen3:8b'] }];
+      }
+      if (method === 'auth.detectPi') return { found: false, providers: [] };
+      if (method === 'memory.get') return { content: '', revision: 'mem:0' };
+      if (method === 'conversations.page') return { items: [], revision: '1' };
+      if (method === 'tasks.page') return { items: [], revision: '1' };
+      if (method === 'skills.list') {
+        if (!params.cursor) {
+          return {
+            items: [
+              {
+                id: 'skill_p1',
+                digest: 'sha256:p1',
+                name: 'skill-page-1',
+                description: 'Page 1 skill',
+                source: 'tilde/skill-page-1',
+                sourceKind: 'tilde',
+                state: 'enabled',
+                enabled: true,
+                revision: 'skill:skill_p1:1',
+                references: [],
+                warnings: [],
+                errors: [],
+              },
+            ],
+            nextCursor: 'page2',
+            total: 2,
+            roots: [],
+          };
+        }
+        return {
+          items: [
+            {
+              id: 'skill_p2',
+              digest: 'sha256:p2',
+              name: 'skill-page-2',
+              description: 'Page 2 skill',
+              source: 'tilde/skill-page-2',
+              sourceKind: 'tilde',
+              state: 'enabled',
+              enabled: true,
+              revision: 'skill:skill_p2:1',
+              references: [],
+              warnings: [],
+              errors: [],
+            },
+          ],
+          total: 2,
+          roots: [],
+        };
+      }
+      if (method === 'skills.offers') {
+        return {
+          suggestionsEnabled: true,
+          offers: [
+            {
+              submissionId: 'sub-rep-web',
+              conversationId: '20',
+              sourceTitle: 'Disk headroom',
+              reason: 'Verified check.',
+              evidenceIds: ['act-1'],
+              status: 'offered',
+              createdAt: '2026-12-25T09:05:00.000Z',
+            },
+          ],
+        };
+      }
+      if (method === 'context.get') {
+        return {
+          conversationId: '20',
+          revision: 'ctx:20:1',
+          destination: { providerId: 'local', modelId: 'qwen3:8b', endpointId: 'ep1' },
+          memory: true,
+          skills: true,
+        };
+      }
+      if (method === 'skills.draft') {
+        return {
+          reviewId: 'rev-rep-web',
+          submissionId: 'sub-rep-web',
+          conversationId: '20',
+          destination: { providerId: 'local', modelId: 'qwen3:8b', endpointId: 'ep1' },
+          usageNotice: 'Local draft.',
+          sanitizedEvidence: [],
+          name: 'disk-headroom',
+          description: 'Updated.',
+          assumptions: '',
+          instructions: 'New body.',
+          checks: '',
+          text: '---\nname: disk-headroom\ndescription: Updated.\n---\n\nNew body.\n',
+          expectedDigest: 'sha256:repweb1',
+          isReplacement: true,
+          existingDigest: 'sha256:oldweb',
+          diff: '- Old body\n+ New body',
+          provenance: {
+            sourceConversationId: '20',
+            sourceSubmissionId: 'sub-rep-web',
+            evidenceIds: ['act-1'],
+            draftedAt: '2026-12-25T09:05:00.000Z',
+          },
+          valid: true,
+          errors: [],
+          warnings: [],
+          requiresConsent: false,
+          modelInvoked: false,
+          expiresAt: '2026-12-25T09:35:00.000Z',
+        };
+      }
+      if (method === 'skills.discard') {
+        return { ok: true, discarded: true };
+      }
+      return {};
+    },
+  };
+
+  const app = mountTildeWebApp({
+    doc: mountDoc.asDocument(),
+    win,
+    transport: transport as unknown as import('../client/transport.js').TildeTransport,
+  });
+  t.after(() => app.destroy());
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  // Review #6: composer selector must include skill-page-2 fetched beyond page 1
+  const skillSelect = root.querySelector('[data-field="composer-skill"]')!;
+  assert.match(skillSelect.textContent, /skill-page-2/);
+
+  // Review #1: opening editor on replacement draft displays diff immediately
+  root.querySelector('[data-action="review-skill-draft"]')!.dispatchEvent(new FakeEvent('click'));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.match(root.textContent, /- Old body/);
+
+  // Review #8: typing into instructions disables Save buttons in-place immediately
+  const instrInput = root.querySelector('[data-field="skill-draft-instructions"]')!;
+  const saveDisabledBtn = root.querySelector('[data-action="skill-editor-save-disabled"]')!;
+  instrInput.value = 'Edited body without revalidation';
+  instrInput.dispatchEvent(new FakeEvent('input'));
+  assert.equal(saveDisabledBtn.hasAttribute('disabled'), true);
+
+  // Review #9: clicking Discard calls skills.discard on daemon
+  root.querySelector('[data-action="skill-editor-discard"]')!.dispatchEvent(new FakeEvent('click'));
+  await new Promise((r) => setImmediate(r));
+  assert.ok(rpcCalls.some((c) => c.method === 'skills.discard' && c.params.reviewId === 'rev-rep-web'));
+});

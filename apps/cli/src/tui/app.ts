@@ -707,7 +707,11 @@ export class TildeTuiApp {
       return;
     }
     if (text === '/skill discard') {
+      const reviewId = this.pendingSkillDraft?.reviewId;
       this.pendingSkillDraft = undefined;
+      if (reviewId && this.client && !this.reconnecting) {
+        await this.client.call('skills.discard', { reviewId }).catch(() => undefined);
+      }
       this.footer.setNotice('Discarded pending skill draft.');
       this.requestRender();
       return;
@@ -1545,8 +1549,23 @@ export class TildeTuiApp {
       return;
     }
     try {
-      const res = await client.call('skills.list', { limit: 100 });
-      const match = res.items.find((s) => s.id === arg || s.name === arg);
+      const allSkills: Array<{
+        id: string;
+        name: string;
+        digest: string;
+        state: string;
+        enabled: boolean;
+      }> = [];
+      let cursor: string | undefined;
+      do {
+        const res = await client.call('skills.list', {
+          ...(cursor ? { cursor } : {}),
+          limit: 100,
+        });
+        allSkills.push(...res.items);
+        cursor = res.nextCursor;
+      } while (cursor);
+      const match = allSkills.find((s) => s.id === arg || s.name === arg);
       if (!match) {
         this.footer.setNotice(`Skill "${arg}" not found. Run 'tilde skills list'.`);
         this.requestRender();
@@ -1631,14 +1650,22 @@ export class TildeTuiApp {
         reviewId: draft.reviewId,
         text: draft.text,
       });
+      if (!preview.valid) {
+        await client.call('skills.discard', { reviewId: draft.reviewId }).catch(() => undefined);
+        const firstErr = preview.errors[0]?.message ?? 'validation failed';
+        this.footer.setNotice(`Draft "${draft.name}" invalid: ${firstErr}`);
+        this.requestRender();
+        return;
+      }
       this.pendingSkillDraft = {
         reviewId: draft.reviewId,
         expectedDigest: preview.expectedDigest,
         text: draft.text,
         name: preview.name || draft.name,
       };
+      const replacementNote = preview.isReplacement ? ' [replaces existing skill — inspect with tilde skills draft]' : '';
       this.footer.setNotice(
-        `Draft "${this.pendingSkillDraft.name}" ready (${preview.valid ? 'valid' : 'invalid'}) · /skill save · /skill save enable · /skill discard`,
+        `Draft "${this.pendingSkillDraft.name}" (${preview.expectedDigest.slice(0, 19)})${replacementNote} · /skill save · /skill save enable · /skill discard`,
       );
       this.requestRender();
     } catch (err) {

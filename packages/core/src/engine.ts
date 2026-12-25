@@ -13,7 +13,7 @@ import type {
   ToolResultMessage,
   UserMessage,
 } from '@earendil-works/pi-ai';
-import { createModels } from '@earendil-works/pi-ai';
+import { contentText, createModels } from '@earendil-works/pi-ai';
 import { CodemodeSandbox } from '@earendil-works/pi-codemode';
 import {
   AgentDoc,
@@ -86,9 +86,12 @@ import {
   type RuntimePaths,
   type SkillBundle,
   type SkillDraft,
+  type SkillOffer,
   type SkillRef,
   type SkillView,
   type SkillsAddRootResult,
+  type SkillsConfirmSuccessParams,
+  type SkillsDiscardResult,
   type SkillsDismissResult,
   type SkillsDraftParams,
   type SkillsListParams,
@@ -387,8 +390,11 @@ export interface TildeEngine {
     params: SkillsPreviewSaveParams,
   ): Promise<SkillsPreviewSaveResult>;
   saveSkill(connectionId: string, params: SkillsSaveParams): Promise<SkillView>;
+  discardSkillDraft(connectionId: string, reviewId: string): SkillsDiscardResult;
+  confirmSkillSuccess(params: SkillsConfirmSuccessParams): Promise<SkillOffer>;
   disposeSkillDraftConnection(connectionId: string): void;
   getSkillRegistry(): SkillRegistry;
+  getSkillContext(): SkillContext;
   getSkillProposalStore(): SkillProposalStore;
   subscribe(listener: (event: DaemonEvent) => void): () => void;
 }
@@ -819,6 +825,25 @@ export async function createTildeEngine(
   let skillProposals: SkillProposalStore | undefined;
   let skillDrafts: SkillDraftCoordinator | undefined;
   const selectedSkillPromptCache = new Map<string, string>();
+  const pendingDispatchByConv = new Map<
+    string,
+    {
+      conversationId: string;
+      submissionId: string;
+      contextRevision: string;
+      providerId?: string;
+      modelId?: string;
+      endpointId?: string;
+      memoryEnabled: boolean;
+      skillsEnabled: boolean;
+      selectedSkill?: SkillRef;
+    }
+  >();
+  const submissionEvidenceCache = new Map<
+    string,
+    Array<{ id: string; summary: string }>
+  >();
+  const MAX_EVIDENCE_CACHE = 64;
   let unsubConfigChange: (() => void) | undefined;
   let unsubAuthChange: (() => void) | undefined;
   let modelCacheGeneration = 0;
@@ -880,6 +905,15 @@ export async function createTildeEngine(
     }
   };
   const finishTrackedSubmission = (convId: string, submissionId: string): void => {
+    skillContext?.clearTurn(submissionId);
+    selectedSkillPromptCache.delete(submissionId);
+    const parsedId = parseConversationId(convId);
+    if (parsedId !== undefined) {
+      const obs = observedConversations.get(parsedId);
+      if (obs?.activeSubmissionId === submissionId) {
+        obs.activeSubmissionId = undefined;
+      }
+    }
     const queue = queuedSubmissionsByConv.get(convId);
     if (queue) {
       const idx = queue.indexOf(submissionId);
@@ -1343,6 +1377,8 @@ export async function createTildeEngine(
           void emitConversationUpdated(state.piId);
         }
       }
+    } else if (state.activeSubmissionId !== undefined) {
+      state.activeSubmissionId = undefined;
     }
 
     if (live?.generation?.message) {
@@ -1676,20 +1712,47 @@ export async function createTildeEngine(
           // Evaluate verified diagnostic evidence for a quiet reusable-skill suggestion (zero model calls).
           if (skillProposals && completedTask.state === 'completed') {
             const verifiedEvidenceIds: string[] = [];
+            const evidenceSummaries: Array<{ id: string; summary: string }> = [];
             for (const act of boundedFinalMsg?.activities ?? []) {
-              if (
+              const isVerifiedShell =
+                act.kind === 'shell' && act.status === 'completed' && act.exitCode === 0;
+              const isVerifiedReadFile =
+                act.kind === 'file' &&
                 act.status === 'completed' &&
+                (act.name === 'file_read' || act.name === 'dir_list');
+              const isVerifiedCodemode =
+                act.kind === 'codemode' &&
+                act.status === 'completed' &&
+                (act.exitCode === undefined || act.exitCode === 0);
+              if (
                 act.name !== 'skill_load' &&
-                (act.kind === 'shell' || act.kind === 'codemode' || act.kind === 'file') &&
-                (act.exitCode === undefined || act.exitCode === 0)
+                (isVerifiedShell || isVerifiedReadFile || isVerifiedCodemode)
               ) {
                 verifiedEvidenceIds.push(act.id);
+                evidenceSummaries.push({
+                  id: act.id,
+                  summary: `${act.name}: ${act.title}`,
+                });
               }
             }
             for (const p of donePlans) {
               if (p.status === 'completed' && p.exitCode === 0) {
-                verifiedEvidenceIds.push(`plan:${p.planId}`);
+                const pid = `plan:${p.planId}`;
+                verifiedEvidenceIds.push(pid);
+                evidenceSummaries.push({
+                  id: pid,
+                  summary: `Completed plan: ${p.summary}`,
+                });
               }
+            }
+            if (evidenceSummaries.length > 0) {
+              if (submissionEvidenceCache.size >= MAX_EVIDENCE_CACHE) {
+                const oldestKey = submissionEvidenceCache.keys().next().value;
+                if (oldestKey !== undefined) {
+                  submissionEvidenceCache.delete(oldestKey);
+                }
+              }
+              submissionEvidenceCache.set(submissionId, evidenceSummaries);
             }
             if (verifiedEvidenceIds.length > 0) {
               await skillProposals
@@ -2593,22 +2656,11 @@ export async function createTildeEngine(
           meta.lastMessagePreview = truncatePreview(input.content);
         }, BACKGROUND_CONTEXT);
 
-        const submission = await conversation.submit(
-          {
-            type: 'input',
-            content: input.content,
-            whenBusy: 'followUp',
-            requestId: input.requestId!,
-          },
-          BACKGROUND_CONTEXT,
-        );
-
-        const submissionId = String(submission.id);
-        options.onAfterSubmitBeforeAck?.();
-        submissions!.markAccepted(input.conversationId, input.requestId!, fingerprint, submissionId);
-        submissions!.recordDispatchContext({
+        // Stage pending dispatch context BEFORE conversation.submit() so an immediate Pi wakeup
+        // cannot fall back to a previous turn's context or selectedSkill (Review #5).
+        pendingDispatchByConv.set(input.conversationId, {
           conversationId: input.conversationId,
-          submissionId,
+          submissionId: `pending:${input.requestId!}`,
           contextRevision: ensured.revision,
           ...(ensured.destination.providerId ? { providerId: ensured.destination.providerId } : {}),
           ...(ensured.destination.modelId ? { modelId: ensured.destination.modelId } : {}),
@@ -2617,6 +2669,38 @@ export async function createTildeEngine(
           skillsEnabled: ensured.skills,
           ...(input.skill ? { selectedSkill: input.skill } : {}),
         });
+
+        let submission!: Submission;
+        let submissionId: string;
+        try {
+          submission = await conversation.submit(
+            {
+              type: 'input',
+              content: input.content,
+              whenBusy: 'followUp',
+              requestId: input.requestId!,
+            },
+            BACKGROUND_CONTEXT,
+          );
+
+          submissionId = String(submission.id);
+          options.onAfterSubmitBeforeAck?.();
+          submissions!.markAccepted(input.conversationId, input.requestId!, fingerprint, submissionId);
+          submissions!.recordDispatchContext({
+            conversationId: input.conversationId,
+            submissionId,
+            contextRevision: ensured.revision,
+            ...(ensured.destination.providerId ? { providerId: ensured.destination.providerId } : {}),
+            ...(ensured.destination.modelId ? { modelId: ensured.destination.modelId } : {}),
+            ...(ensured.destination.endpointId ? { endpointId: ensured.destination.endpointId } : {}),
+            memoryEnabled: ensured.memory,
+            skillsEnabled: ensured.skills,
+            ...(input.skill ? { selectedSkill: input.skill } : {}),
+          });
+          enqueueTrackedSubmission(input.conversationId, submissionId);
+        } finally {
+          pendingDispatchByConv.delete(input.conversationId);
+        }
 
         if (input.draftRevision && drafts) {
           const ack = drafts.acknowledgeDraftWithMeta(input.conversationId, input.draftRevision);
@@ -2631,8 +2715,6 @@ export async function createTildeEngine(
             });
           }
         }
-
-        enqueueTrackedSubmission(input.conversationId, submissionId);
         const now = nowIso();
         const sendMeta = await activeHarness
           .snapshot(TildeMetaDoc, piId, BACKGROUND_CONTEXT)
@@ -2690,7 +2772,16 @@ export async function createTildeEngine(
         workspace,
         paths: options.paths,
         onCatalogChanged: () => {
-          contextStore?.bumpAllSkillsEnabledRevisions();
+          const bumped = contextStore?.bumpAllSkillsEnabledRevisions() ?? [];
+          const ts = nowIso();
+          for (const ctx of bumped) {
+            emit({
+              type: 'context_updated',
+              conversationId: ctx.conversationId,
+              context: ctx,
+              timestamp: ts,
+            });
+          }
         },
       });
       skillProposals = createSkillProposalStore({
@@ -2713,6 +2804,71 @@ export async function createTildeEngine(
         registry: skillRegistry,
         proposals: skillProposals,
         contextStore,
+        knownSecrets: () =>
+          typeof options.auth.getKnownSecretValues === 'function'
+            ? options.auth.getKnownSecretValues()
+            : [],
+        resolveEvidence: async (submissionId, evidenceIds) => {
+          const cached = submissionEvidenceCache.get(submissionId) ?? [];
+          const byId = new Map(cached.map((item) => [item.id, item]));
+          const results: Array<{ id: string; summary: string }> = [];
+          for (const id of evidenceIds) {
+            const hit = byId.get(id);
+            if (hit) {
+              results.push(hit);
+              continue;
+            }
+            if (id.startsWith('plan:')) {
+              const plan = await planStore.get(id.slice('plan:'.length)).catch(() => undefined);
+              if (plan && plan.status === 'completed' && plan.exitCode === 0) {
+                results.push({ id, summary: `Completed plan: ${plan.summary}` });
+                continue;
+              }
+            }
+            results.push({ id, summary: `Verified diagnostic step (${id})` });
+          }
+          return results;
+        },
+        draftWithModel: async (sanitizedPrompt, destination) => {
+          const providerId = destination.providerId;
+          const modelId = destination.modelId;
+          if (!providerId || !modelId) {
+            throw new ConfirmationRequiredError(
+              'Select a configured provider and model before drafting with a model.',
+            );
+          }
+          const resolved = await resolveDestination({
+            providerId,
+            modelId,
+            config: options.config,
+            auth: options.auth,
+            ...(options.modelsFactory ? { modelsFactory: ensureModelsForProvider } : {}),
+          });
+          if (destination.endpointId && resolved.endpointId !== destination.endpointId) {
+            throw new ConfirmationRequiredError(
+              `Provider "${providerId}" endpoint changed before drafting; start a fresh draft review.`,
+            );
+          }
+          const models = await ensureModelsForProvider(providerId);
+          const model = models.getModel(providerId, modelId);
+          if (!model) {
+            throw new ConfirmationRequiredError(
+              `Model ${providerId}/${modelId} is not available for skill drafting.`,
+            );
+          }
+          const msg = await models.completeSimple(model, {
+            systemPrompt:
+              'You draft concise, strictly local Markdown SKILL.md files with YAML frontmatter (name, description) and sections ## Assumptions, ## Instructions, ## Checks. Never include tools, scripts, hooks, schedules, credentials, or callback URLs.',
+            messages: [
+              {
+                role: 'user',
+                content: sanitizedPrompt,
+                timestamp: Date.now(),
+              },
+            ],
+          });
+          return contentText(msg.content).trim();
+        },
       });
       skillContext = createSkillContext({
         registry: skillRegistry,
@@ -2817,22 +2973,33 @@ export async function createTildeEngine(
         submissionId: string;
         persisted?: ReturnType<SubmissionCoordinator['getDispatchContext']>;
       } => {
+        const pending = pendingDispatchByConv.get(conversationId);
+        if (pending) {
+          return {
+            submissionId: pending.submissionId,
+            persisted: { ...pending, createdAt: nowIso() },
+          };
+        }
         const parsedId = parseConversationId(conversationId);
+        const trackedSubId =
+          activeSubmissionByConv.get(conversationId) ??
+          queuedSubmissionsByConv.get(conversationId)?.[0];
         const liveSubId =
           parsedId !== undefined
             ? observedConversations.get(parsedId)?.activeSubmissionId
             : undefined;
-        const activeSubId =
-          liveSubId ??
-          activeSubmissionByConv.get(conversationId) ??
-          queuedSubmissionsByConv.get(conversationId)?.[0];
-        const persisted =
-          (activeSubId !== undefined
+        const activeSubId = trackedSubId ?? liveSubId;
+        const persistedById =
+          activeSubId !== undefined
             ? submissions?.getDispatchContext(conversationId, activeSubId)
-            : undefined) ?? submissions?.getLatestDispatchContext(conversationId);
+            : undefined;
+        if (persistedById) {
+          return { submissionId: persistedById.submissionId, persisted: persistedById };
+        }
+        const fallbackLatest = submissions?.getLatestDispatchContext(conversationId);
         return {
-          submissionId: persisted?.submissionId ?? activeSubId ?? `conv:${conversationId}`,
-          persisted,
+          submissionId: fallbackLatest?.submissionId ?? activeSubId ?? `conv:${conversationId}`,
+          persisted: fallbackLatest,
         };
       };
 
@@ -4621,6 +4788,55 @@ export async function createTildeEngine(
       return await skillDrafts!.save(connectionId, params);
     },
 
+    discardSkillDraft(connectionId: string, reviewId: string): SkillsDiscardResult {
+      assertStarted();
+      return { ok: true, discarded: skillDrafts!.discard(connectionId, reviewId) };
+    },
+
+    async confirmSkillSuccess(params: SkillsConfirmSuccessParams): Promise<SkillOffer> {
+      const activeHarness = assertStarted();
+      const piId = parseConversationId(params.conversationId);
+      if (piId === undefined) {
+        throw new ConversationNotFoundError(params.conversationId);
+      }
+      const existingOffer = skillProposals!.getOffer(params.submissionId);
+      if (existingOffer && existingOffer.status === 'offered') {
+        return existingOffer;
+      }
+      const meta = await activeHarness
+        .snapshot(TildeMetaDoc, piId, BACKGROUND_CONTEXT)
+        .catch(() => undefined);
+      const plans = (await planStore.list(params.conversationId).catch(() => [])).filter(
+        (p) => p.status !== 'pending' && p.status !== 'running' && p.status !== 'awaiting_elevation',
+      );
+      const now = nowIso();
+      const task = deriveTask({
+        conversationId: params.conversationId,
+        submissionId: params.submissionId,
+        title: meta?.title ?? 'Completed check',
+        submissionState: 'completed',
+        plans,
+        updatedAt: now,
+        completedAt: now,
+      });
+      const cachedEvidence = submissionEvidenceCache.get(params.submissionId) ?? [];
+      const offer = await skillProposals!.offerSkill(task, true, {
+        evidenceIds: cachedEvidence.map((e) => e.id),
+        scheduled: false,
+      });
+      if (!offer) {
+        const after = skillProposals!.getOffer(params.submissionId);
+        if (after) {
+          return after;
+        }
+        throw new SkillApprovalError(
+          'SKILL_INVALID',
+          `Submission "${params.submissionId}" is not eligible to save as a skill.`,
+        );
+      }
+      return offer;
+    },
+
     disposeSkillDraftConnection(connectionId: string): void {
       skillDrafts?.disposeConnection(connectionId);
     },
@@ -4631,6 +4847,14 @@ export async function createTildeEngine(
         throw new Error('SkillRegistry is not initialized');
       }
       return skillRegistry;
+    },
+
+    getSkillContext(): SkillContext {
+      assertStarted();
+      if (!skillContext) {
+        throw new Error('SkillContext is not initialized');
+      }
+      return skillContext;
     },
 
     getSkillProposalStore(): SkillProposalStore {

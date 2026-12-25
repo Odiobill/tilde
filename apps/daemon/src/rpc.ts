@@ -1488,6 +1488,18 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
         enable,
       });
     },
+    'skills.discard': async (params, sensitiveInputs, conn) => {
+      const obj = requiredParamsObject(params, 'skills.discard');
+      const reviewId = requireNonEmptyString(obj, 'reviewId', 'skills.discard');
+      sensitiveInputs.push(reviewId);
+      return deps.engine.discardSkillDraft(conn.connectionId, reviewId);
+    },
+    'skills.confirmSuccess': async (params) => {
+      const obj = requiredParamsObject(params, 'skills.confirmSuccess');
+      const conversationId = requireNonEmptyString(obj, 'conversationId', 'skills.confirmSuccess');
+      const submissionId = requireNonEmptyString(obj, 'submissionId', 'skills.confirmSuccess');
+      return await deps.engine.confirmSkillSuccess({ conversationId, submissionId });
+    },
   };
 
   const methodHandlers = new Map<string, RpcMethodHandler>(Object.entries(handlers));

@@ -229,4 +229,20 @@ describe('skill-registry approvals, invalidation, and restore', () => {
 
     ws.close();
   });
+
+  it('surfaces root-level permission warning instead of silently hiding unsafe-permission skills root (Review #12)', async () => {
+    const { root, paths } = await makeEnv('tilde-skill-root-warn-');
+    // Make skillsDir group-writable (0775) as happens under umask 0002
+    await fs.chmod(paths.skillsDir, 0o775);
+
+    const ws = openWorkspace(paths);
+    const registry = createSkillRegistry({ workspace: ws, paths });
+    const listed = await registry.list();
+    assert.ok(Array.isArray(listed.warnings) && listed.warnings.length > 0);
+    assert.ok(listed.warnings.some((w) => w.code === 'UNSAFE_SKILL_ROOT'));
+    // Must never leak private absolute root path in warning message
+    assert.equal(listed.warnings.some((w) => w.message.includes(root)), false);
+
+    ws.close();
+  });
 });

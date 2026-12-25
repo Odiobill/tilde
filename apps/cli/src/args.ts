@@ -56,6 +56,7 @@ export type CliCommand =
       save?: boolean;
       enable?: boolean;
       consent?: boolean;
+      expectedDigest?: string;
       json?: boolean;
     }
   | { kind: 'daemon'; action: 'start' | 'stop' | 'status' | 'foreground' }
@@ -711,6 +712,7 @@ function parseSkills(args: string[]): CliCommand {
       save: { type: 'boolean' },
       enable: { type: 'boolean' },
       consent: { type: 'boolean' },
+      'expected-digest': { type: 'string' },
       json: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
@@ -771,6 +773,10 @@ function parseSkills(args: string[]): CliCommand {
     throw new UsageError(`Unexpected argument "${rest[1]}" for skills ${action}`);
   }
   if (action === 'draft') {
+    const expectedDigest =
+      typeof values['expected-digest'] === 'string' && values['expected-digest'].trim().length > 0
+        ? values['expected-digest'].trim()
+        : undefined;
     return {
       kind: 'skills',
       action: 'draft',
@@ -778,6 +784,7 @@ function parseSkills(args: string[]): CliCommand {
       save: Boolean(values.save || values.enable),
       enable: Boolean(values.enable),
       consent: Boolean(values.consent),
+      ...(expectedDigest !== undefined ? { expectedDigest } : {}),
       json: Boolean(values.json),
     };
   }

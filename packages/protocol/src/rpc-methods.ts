@@ -53,10 +53,14 @@ import type {
 } from './context.js';
 import type {
   SkillDraft,
+  SkillOffer,
   SkillRef,
   SkillView,
   SkillsAddRootParams,
   SkillsAddRootResult,
+  SkillsConfirmSuccessParams,
+  SkillsDiscardParams,
+  SkillsDiscardResult,
   SkillsDismissParams,
   SkillsDismissResult,
   SkillsDraftParams,
@@ -377,6 +381,14 @@ export interface TildeRpcMethods {
     params: SkillsSaveParams;
     result: SkillView;
   };
+  'skills.discard': {
+    params: SkillsDiscardParams;
+    result: SkillsDiscardResult;
+  };
+  'skills.confirmSuccess': {
+    params: SkillsConfirmSuccessParams;
+    result: SkillOffer;
+  };
   'events.subscribe': {
     params: { conversationId?: string; since?: Stamp } | undefined;
     result: {
@@ -453,6 +465,8 @@ export const RPC_METHOD_EXPOSURE: Readonly<Record<TildeRpcMethod, RpcExposure>> 
   'skills.draft': 'browser',
   'skills.previewSave': 'browser',
   'skills.save': 'browser',
+  'skills.discard': 'browser',
+  'skills.confirmSuccess': 'browser',
   'events.subscribe': 'browser',
 });
 

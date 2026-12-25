@@ -9,6 +9,7 @@ import type {
   SkillRef,
   SkillRootSummary,
   SkillView,
+  SkillWarning,
   SkillsAddRootResult,
   SkillsListParams,
   SkillsListResult,
@@ -19,7 +20,7 @@ import type {
 import {
   readSkill,
   readSkillForInspection,
-  scanSkills,
+  scanSkillsWithWarnings,
   SkillFileError,
   validateExternalRootPath,
 } from './skill-files.js';
@@ -66,6 +67,11 @@ export interface CreateSkillRegistryOptions {
 
 export interface SkillRegistry {
   list(params?: SkillsListParams): Promise<SkillsListResult>;
+  listAll(): Promise<{
+    items: SkillView[];
+    roots: SkillRootSummary[];
+    warnings: SkillWarning[];
+  }>;
   show(id: string): Promise<SkillsShowResult>;
   validate(id?: string): Promise<SkillsValidateResult>;
   setEnabled(params: SkillsSetEnabledParams): Promise<SkillView>;
@@ -231,10 +237,11 @@ export function createSkillRegistry(options: CreateSkillRegistryOptions): SkillR
     views: SkillView[];
     roots: SkillRootSummary[];
     externalRoots: string[];
+    warnings: SkillWarning[];
   }> => {
     const rootRows = readRootRows();
     const externalRoots = rootRows.map((r) => r.root_path);
-    const scanned = await scanSkills(paths, externalRoots);
+    const { items: scanned, warnings } = await scanSkillsWithWarnings(paths, externalRoots);
     const approvalMap = readApprovalMap();
     const seenIds = new Set<string>();
     const views: SkillView[] = [];
@@ -363,7 +370,7 @@ export function createSkillRegistry(options: CreateSkillRegistryOptions): SkillR
       })),
     ];
 
-    return { views, roots, externalRoots };
+    return { views, roots, externalRoots, warnings };
   };
 
   return {
@@ -380,8 +387,17 @@ export function createSkillRegistry(options: CreateSkillRegistryOptions): SkillR
       };
     },
 
+    async listAll(): Promise<{
+      items: SkillView[];
+      roots: SkillRootSummary[];
+      warnings: SkillWarning[];
+    }> {
+      const { views, roots, warnings } = await reconcileAll();
+      return { items: views, roots, warnings };
+    },
+
     async list(params?: SkillsListParams): Promise<SkillsListResult> {
-      const { views, roots } = await reconcileAll();
+      const { views, roots, warnings } = await reconcileAll();
       const filtered =
         params?.includeInvalid === false
           ? views.filter((v) => v.state !== 'invalid' && v.state !== 'missing')
@@ -398,6 +414,7 @@ export function createSkillRegistry(options: CreateSkillRegistryOptions): SkillR
         ...(nextOffset < filtered.length ? { nextCursor: encodeCursor(nextOffset) } : {}),
         total: filtered.length,
         roots,
+        ...(warnings.length > 0 ? { warnings } : {}),
       };
     },
 
@@ -423,7 +440,7 @@ export function createSkillRegistry(options: CreateSkillRegistryOptions): SkillR
     },
 
     async validate(id?: string): Promise<SkillsValidateResult> {
-      const { views } = await reconcileAll();
+      const { views, warnings } = await reconcileAll();
       const items = id ? views.filter((v) => v.id === id || v.name === id) : views;
       let validCount = 0;
       let invalidCount = 0;
@@ -447,6 +464,7 @@ export function createSkillRegistry(options: CreateSkillRegistryOptions): SkillR
         invalidCount,
         conflictCount,
         reviewRequiredCount,
+        ...(warnings.length > 0 ? { warnings } : {}),
       };
     },
 

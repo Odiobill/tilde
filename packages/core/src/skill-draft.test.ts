@@ -297,4 +297,167 @@ describe('skill-draft review, sanitization, and atomic save (M4A.5)', () => {
 
     workspace.close();
   });
+
+  it('fixes Review #1, #2, #3, #7, #14, #15: replacement diff on draft, concurrent save serialization, symlink rejection, foreign evidenceIds, URL/scheme secrets, and review cap', async () => {
+    const { root, paths } = await makeEnv('tilde-skill-draft-fixes-');
+    const workspace = openWorkspace(paths);
+    const contextStore = createContextStore(workspace);
+    const ctxView = contextStore.ensure('1', {
+      providerId: 'local',
+      modelId: 'qwen3:8b',
+      endpointId: 'ep-local',
+    });
+    const registry = createSkillRegistry({ workspace, paths });
+    const proposals = createSkillProposalStore({ workspace, registry });
+
+    // Seed an existing local skill to test replacement diff on draft (#1) and concurrent replacement serialization (#2)
+    const existingDir = path.join(paths.skillsDir, 'disk-headroom');
+    await fs.mkdir(existingDir, { recursive: true, mode: 0o700 });
+    await fs.writeFile(
+      path.join(existingDir, 'SKILL.md'),
+      '---\nname: disk-headroom\ndescription: Old version.\n---\n\nOld instructions.\n',
+      { mode: 0o600 },
+    );
+
+    // Seed a symlinked skill target to test #3 (inspectExistingLocalSkill must NOT follow symlinks)
+    const outsideSecret = path.join(root, 'outside-secret.txt');
+    await fs.writeFile(outsideSecret, 'TOP_SECRET_OUTSIDE_DATA', { mode: 0o600 });
+    const symSkillDir = path.join(paths.skillsDir, 'sym-skill');
+    await fs.mkdir(symSkillDir, { recursive: true, mode: 0o700 });
+    await fs.symlink(outsideSecret, path.join(symSkillDir, 'SKILL.md'));
+
+    const now = '2026-12-25T10:00:00.000Z';
+    const task = deriveTask({
+      conversationId: '1',
+      submissionId: 'sub-rev-1',
+      title: 'disk headroom',
+      submissionState: 'completed',
+      plans: [],
+      updatedAt: now,
+      completedAt: now,
+    });
+    await proposals.offerSkill(task, true, { evidenceIds: ['ev-owned'] });
+
+    const drafts = createSkillDraftCoordinator({
+      paths,
+      registry,
+      proposals,
+      contextStore,
+      resolveEvidence: async () => [{ id: 'ev-owned', summary: 'Checked free space.' }],
+    });
+
+    // Review #14: foreign evidenceId not in offer.evidenceIds must be rejected
+    await assert.rejects(
+      () =>
+        drafts.draft('conn-1', {
+          submissionId: 'sub-rev-1',
+          evidenceIds: ['ev-foreign-999'],
+          contextRevision: ctxView.revision,
+        }),
+      (err: unknown) => (err as { code?: string }).code === 'SKILL_INVALID',
+    );
+
+    // Review #1: draft targeting an existing skill must surface isReplacement, existingDigest, and diff immediately
+    const draftRep = await drafts.draft('conn-1', {
+      submissionId: 'sub-rev-1',
+      evidenceIds: ['ev-owned'],
+      contextRevision: ctxView.revision,
+    });
+    assert.equal(draftRep.isReplacement, true);
+    assert.ok(draftRep.existingDigest);
+    assert.ok(draftRep.diff && draftRep.diff.includes('Old version'));
+
+    // Review #3: previewSave targeting a symlinked SKILL.md must fail closed and never leak outside secret
+    await assert.rejects(
+      () =>
+        drafts.previewSave('conn-1', {
+          reviewId: draftRep.reviewId,
+          text: '---\nname: sym-skill\ndescription: Try symlink.\n---\n\nBody.\n',
+        }),
+      (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        assert.equal(msg.includes('TOP_SECRET_OUTSIDE_DATA'), false);
+        return true;
+      },
+    );
+
+    // Review #2: two concurrent replacement saves with the same existingDigest must serialize so at most ONE succeeds!
+    const d1 = await drafts.draft('conn-c1', {
+      submissionId: 'sub-rev-1',
+      evidenceIds: ['ev-owned'],
+      contextRevision: ctxView.revision,
+    });
+    const d2 = await drafts.draft('conn-c2', {
+      submissionId: 'sub-rev-1',
+      evidenceIds: ['ev-owned'],
+      contextRevision: ctxView.revision,
+    });
+    const t1 = '---\nname: disk-headroom\ndescription: Replacement A.\n---\n\nBody A.\n';
+    const t2 = '---\nname: disk-headroom\ndescription: Replacement B.\n---\n\nBody B.\n';
+    const p1 = await drafts.previewSave('conn-c1', { reviewId: d1.reviewId, text: t1 });
+    const p2 = await drafts.previewSave('conn-c2', { reviewId: d2.reviewId, text: t2 });
+
+    const [r1, r2] = await Promise.allSettled([
+      drafts.save('conn-c1', {
+        reviewId: d1.reviewId,
+        expectedDigest: p1.expectedDigest,
+        text: t1,
+        enable: false,
+      }),
+      drafts.save('conn-c2', {
+        reviewId: d2.reviewId,
+        expectedDigest: p2.expectedDigest,
+        text: t2,
+        enable: false,
+      }),
+    ]);
+    const fulfilled = [r1, r2].filter((r) => r.status === 'fulfilled');
+    const rejected = [r1, r2].filter((r) => r.status === 'rejected');
+    assert.equal(fulfilled.length, 1, 'Exactly one concurrent replacement save may succeed');
+    assert.equal(rejected.length, 1, 'Losing concurrent replacement save must fail');
+    assert.equal(
+      ((rejected[0] as PromiseRejectedResult).reason as { code?: string }).code,
+      'REVISION_CONFLICT',
+    );
+
+    // Review #15: embedded URL credentials, extra token params, dangerous schemes, and per-connection review cap
+    const dSec = await drafts.draft('conn-sec', {
+      submissionId: 'sub-rev-1',
+      evidenceIds: ['ev-owned'],
+      contextRevision: ctxView.revision,
+    });
+    for (const badBody of [
+      'Fetch https://alice:s3cr3tpass@example.test/api',
+      'Open https://example.test/hook?jwt=eyJhbGciOiJIUzI1NiJ9.payload.sig',
+      'Click javascript:alert(1)',
+      'Load file:///etc/shadow',
+    ]) {
+      const pBad = await drafts.previewSave('conn-sec', {
+        reviewId: dSec.reviewId,
+        text: `---\nname: sec-test\ndescription: Check.\n---\n\n${badBody}\n`,
+      });
+      assert.equal(pBad.valid, false, `Expected invalid for: ${badBody}`);
+    }
+
+    // Per-connection cap (16): creating 20 reviews on one connection evicts the oldest so review #1 is no longer valid
+    const createdReviewIds: string[] = [];
+    for (let i = 0; i < 20; i += 1) {
+      const dr = await drafts.draft('conn-cap', {
+        submissionId: 'sub-rev-1',
+        evidenceIds: ['ev-owned'],
+        contextRevision: ctxView.revision,
+      });
+      createdReviewIds.push(dr.reviewId);
+    }
+    await assert.rejects(
+      () =>
+        drafts.previewSave('conn-cap', {
+          reviewId: createdReviewIds[0]!,
+          text: t1,
+        }),
+      (err: unknown) => (err as { code?: string }).code === 'REVISION_CONFLICT',
+    );
+
+    workspace.close();
+  });
 });
