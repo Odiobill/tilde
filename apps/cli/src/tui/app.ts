@@ -687,6 +687,14 @@ export class TildeTuiApp {
       await this.toggleConversationSkills(text === '/skills on');
       return;
     }
+    if (text === '/skills suggestions on' || text === '/skills suggestions off') {
+      await this.setSkillSuggestions(text === '/skills suggestions on');
+      return;
+    }
+    if (text.startsWith('/skill dismiss ')) {
+      await this.dismissSkillOffer(text.slice('/skill dismiss '.length).trim());
+      return;
+    }
     if (text === '/skill' || text.startsWith('/skill ')) {
       await this.handleSkillSelectionSlashCommand(text.slice('/skill'.length).trim());
       return;
@@ -1012,6 +1020,13 @@ export class TildeTuiApp {
         this.footer.setNotice('Memory updated · /memory to Review · /memory undo to Undo');
         this.requestRender();
       }
+      return;
+    }
+    if (event.type === 'skill_offer') {
+      this.footer.setNotice(
+        `Save "${event.sourceTitle}" as a skill? · /skill dismiss ${event.submissionId} · tilde skills offers`,
+      );
+      this.requestRender();
       return;
     }
 
@@ -1534,6 +1549,42 @@ export class TildeTuiApp {
       this.requestRender();
     } catch (err) {
       this.footer.setNotice(`Could not load skills: ${errorMessage(err)}`);
+      this.requestRender();
+    }
+  }
+
+  private async dismissSkillOffer(submissionId: string): Promise<void> {
+    const client = this.client;
+    if (!client || !submissionId || this.exiting || this.reconnecting) {
+      this.footer.setNotice('Specify a submission id to dismiss.');
+      this.requestRender();
+      return;
+    }
+    try {
+      await client.call('skills.dismiss', { submissionId });
+      this.footer.setNotice(`Dismissed skill suggestion for ${submissionId}.`);
+      this.requestRender();
+    } catch (err) {
+      this.footer.setNotice(`Could not dismiss skill suggestion: ${errorMessage(err)}`);
+      this.requestRender();
+    }
+  }
+
+  private async setSkillSuggestions(enabled: boolean): Promise<void> {
+    const client = this.client;
+    if (!client || this.exiting || this.reconnecting) {
+      this.footer.setNotice(RECONNECT_NOTICE);
+      this.requestRender();
+      return;
+    }
+    try {
+      const res = await client.call('skills.setSuggestions', { enabled });
+      this.footer.setNotice(
+        `Skill suggestions turned ${res.suggestionsEnabled ? 'on' : 'off'}.`,
+      );
+      this.requestRender();
+    } catch (err) {
+      this.footer.setNotice(`Could not update skill suggestions: ${errorMessage(err)}`);
       this.requestRender();
     }
   }

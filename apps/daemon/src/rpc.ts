@@ -1426,6 +1426,23 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
       const rootPath = requireNonEmptyString(obj, 'path', 'skills.addRoot');
       return await deps.engine.addSkillRoot(rootPath);
     },
+    'skills.offers': async (params) => {
+      optionalParamsObject(params, 'skills.offers');
+      return await deps.engine.listSkillOffers();
+    },
+    'skills.dismiss': async (params) => {
+      const obj = requiredParamsObject(params, 'skills.dismiss');
+      const submissionId = requireNonEmptyString(obj, 'submissionId', 'skills.dismiss');
+      return await deps.engine.dismissSkillOffer(submissionId);
+    },
+    'skills.setSuggestions': async (params) => {
+      const obj = requiredParamsObject(params, 'skills.setSuggestions');
+      const enabled = obj.enabled;
+      if (typeof enabled !== 'boolean') {
+        throw new InvalidRpcParamsError('skills.setSuggestions requires boolean "enabled"');
+      }
+      return await deps.engine.setSkillSuggestionsEnabled(enabled);
+    },
   };
 
   const methodHandlers = new Map<string, RpcMethodHandler>(Object.entries(handlers));

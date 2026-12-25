@@ -40,8 +40,18 @@ export type CliCommand =
     }
   | {
       kind: 'skills';
-      action: 'list' | 'show' | 'validate' | 'enable' | 'disable' | 'add-root';
+      action:
+        | 'list'
+        | 'show'
+        | 'validate'
+        | 'enable'
+        | 'disable'
+        | 'add-root'
+        | 'offers'
+        | 'dismiss'
+        | 'suggestions';
       target?: string;
+      enabled?: boolean;
       json?: boolean;
     }
   | { kind: 'daemon'; action: 'start' | 'stop' | 'status' | 'foreground' }
@@ -68,7 +78,17 @@ export class UsageError extends Error {
 const CONVERSATION_ID_RE = /^[1-9][0-9]*$/;
 const MEMORY_ACTIONS = new Set(['print', 'edit', 'path', 'history', 'show', 'clear', 'undo']);
 const MODELS_ACTIONS = new Set(['list', 'profiles', 'save', 'favorite', 'unfavorite', 'check']);
-const SKILLS_ACTIONS = new Set(['list', 'show', 'validate', 'enable', 'disable', 'add-root']);
+const SKILLS_ACTIONS = new Set([
+  'list',
+  'show',
+  'validate',
+  'enable',
+  'disable',
+  'add-root',
+  'offers',
+  'dismiss',
+  'suggestions',
+]);
 const ALLOWED_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh']);
 const DAEMON_ACTIONS = new Set(['start', 'stop', 'status', 'foreground']);
 const WEB_ACTIONS = new Set(['start', 'enable', 'disable', 'stop', 'status', 'setup-code', 'reset-password']);
@@ -697,18 +717,32 @@ function parseSkills(args: string[]): CliCommand {
     | 'validate'
     | 'enable'
     | 'disable'
-    | 'add-root';
+    | 'add-root'
+    | 'offers'
+    | 'dismiss'
+    | 'suggestions';
   if (!SKILLS_ACTIONS.has(action)) {
     throw new UsageError(
-      `Invalid skills action "${action}": expected list, show, validate, enable, disable, or add-root`,
+      `Invalid skills action "${action}": expected list, show, validate, enable, disable, add-root, offers, dismiss, or suggestions`,
     );
   }
   const rest = positionals.slice(1);
-  if (action === 'list') {
+  if (action === 'list' || action === 'offers') {
     if (rest.length > 0) {
-      throw new UsageError(`Unexpected argument "${rest[0]}" for skills list`);
+      throw new UsageError(`Unexpected argument "${rest[0]}" for skills ${action}`);
     }
-    return { kind: 'skills', action: 'list', json: Boolean(values.json) };
+    return { kind: 'skills', action, json: Boolean(values.json) };
+  }
+  if (action === 'suggestions') {
+    if (rest.length !== 1 || (rest[0] !== 'on' && rest[0] !== 'off')) {
+      throw new UsageError('skills suggestions requires "on" or "off"');
+    }
+    return {
+      kind: 'skills',
+      action: 'suggestions',
+      enabled: rest[0] === 'on',
+      json: Boolean(values.json),
+    };
   }
   if (action === 'validate') {
     if (rest.length > 1) {

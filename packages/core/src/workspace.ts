@@ -589,6 +589,33 @@ const MIGRATIONS: readonly MigrationDefinition[] = [
       `);
     },
   },
+  {
+    version: 11,
+    name: 'skill_offers_and_preferences',
+    apply(db: DatabaseSync): void {
+      db.exec(`
+        CREATE TABLE skill_offers (
+          submission_id TEXT PRIMARY KEY,
+          conversation_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          reason TEXT NOT NULL,
+          evidence_ids_json TEXT NOT NULL,
+          matching_skill_id TEXT,
+          matching_skill_name TEXT,
+          matching_skill_state TEXT,
+          status TEXT NOT NULL DEFAULT 'offered',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        ) STRICT;
+
+        CREATE TABLE skill_preferences (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          suggestions_enabled INTEGER NOT NULL DEFAULT 1,
+          updated_at TEXT NOT NULL
+        ) STRICT;
+      `);
+    },
+  },
 ];
 
 function readDbSchemaVersion(db: DatabaseSync): number {

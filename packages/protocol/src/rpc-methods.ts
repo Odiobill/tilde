@@ -56,9 +56,14 @@ import type {
   SkillView,
   SkillsAddRootParams,
   SkillsAddRootResult,
+  SkillsDismissParams,
+  SkillsDismissResult,
   SkillsListParams,
   SkillsListResult,
+  SkillsOffersResult,
   SkillsSetEnabledParams,
+  SkillsSetSuggestionsParams,
+  SkillsSetSuggestionsResult,
   SkillsShowParams,
   SkillsShowResult,
   SkillsValidateParams,
@@ -343,6 +348,18 @@ export interface TildeRpcMethods {
     params: SkillsAddRootParams;
     result: SkillsAddRootResult;
   };
+  'skills.offers': {
+    params: undefined;
+    result: SkillsOffersResult;
+  };
+  'skills.dismiss': {
+    params: SkillsDismissParams;
+    result: SkillsDismissResult;
+  };
+  'skills.setSuggestions': {
+    params: SkillsSetSuggestionsParams;
+    result: SkillsSetSuggestionsResult;
+  };
   'events.subscribe': {
     params: { conversationId?: string; since?: Stamp } | undefined;
     result: {
@@ -413,6 +430,9 @@ export const RPC_METHOD_EXPOSURE: Readonly<Record<TildeRpcMethod, RpcExposure>> 
   'skills.validate': 'browser',
   'skills.setEnabled': 'browser',
   'skills.addRoot': 'socket_only',
+  'skills.offers': 'browser',
+  'skills.dismiss': 'browser',
+  'skills.setSuggestions': 'browser',
   'events.subscribe': 'browser',
 });
 

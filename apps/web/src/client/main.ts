@@ -8,6 +8,7 @@ import type {
   MemoryRevisionDetail,
   MemoryRevisionMeta,
   PiAuthStatus,
+  SkillOffer,
   SkillRef,
   SkillsShowResult,
   SkillView,
@@ -57,6 +58,7 @@ import {
   type MemoryConflictState,
   type MemoryUpdateNotice,
 } from './views/memory.js';
+import { renderSkillOfferBanner } from './views/skills.js';
 import { renderSettingsDrawer, type NotificationPermissionState } from './views/settings.js';
 
 export interface MountTildeWebAppDeps {
@@ -694,6 +696,8 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
   let skillsError: string | undefined;
   let skillsValidationSummary: string | undefined;
   let skillsPreview: SkillsShowResult | undefined;
+  let skillOffers: SkillOffer[] = [];
+  let skillSuggestionsEnabled = true;
   let contextReview: ContextReviewModel | undefined;
   const contextReviewSlot = el(doc, 'div', { className: 'slot-context-review' });
   mountRoot.appendChild(contextReviewSlot);
@@ -874,6 +878,30 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
           byteLength: event.byteLength,
         };
         renderWorkspaceSlot(store.getState());
+      }
+      if (event.type === 'skill_offer') {
+        if (!skillOffers.some((o) => o.submissionId === event.submissionId)) {
+          const nextOffer: SkillOffer = {
+            submissionId: event.submissionId,
+            conversationId: event.conversationId,
+            sourceTitle: event.sourceTitle,
+            reason: event.reason,
+            evidenceIds: [],
+            ...(event.matchingSkillName
+              ? {
+                  matchingSkill: {
+                    id: '',
+                    name: event.matchingSkillName,
+                    state: 'disabled' as const,
+                  },
+                }
+              : {}),
+            status: 'offered' as const,
+            createdAt: event.timestamp,
+          };
+          skillOffers = [nextOffer, ...skillOffers].slice(0, 5);
+          renderWorkspaceSlot(store.getState());
+        }
       }
       if (event.type === 'oauth_completed') void refreshProviders();
       else emitBrowserNotification(event);
@@ -1155,19 +1183,30 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
       });
     }
     if (capabilities.raw.includes('skills.local')) {
-      void transport
-        .call('skills.list', { limit: 40 })
-        .then((res) => {
-          if (destroyed) return;
-          skillsItems = res.items;
-          skillsNextCursor = res.nextCursor;
+      void Promise.allSettled([
+        transport.call('skills.list', { limit: 40 }),
+        transport.call('skills.offers', undefined),
+      ]).then(([listRes, offersRes]) => {
+        if (destroyed) return;
+        if (listRes.status === 'fulfilled') {
+          skillsItems = listRes.value.items;
+          skillsNextCursor = listRes.value.nextCursor;
           skillsError = undefined;
           persistentComposerRef?.setEnabledSkills(skillsItems);
-          if (store.getState().settingsOpen) {
-            renderSettingsSlot(store.getState());
+        }
+        if (offersRes.status === 'fulfilled' && offersRes.value) {
+          if (typeof offersRes.value.suggestionsEnabled === 'boolean') {
+            skillSuggestionsEnabled = offersRes.value.suggestionsEnabled;
           }
-        })
-        .catch(() => undefined);
+          if (Array.isArray(offersRes.value.offers)) {
+            skillOffers = offersRes.value.offers;
+          }
+        }
+        renderWorkspaceSlot(store.getState());
+        if (store.getState().settingsOpen) {
+          renderSettingsSlot(store.getState());
+        }
+      });
     }
 
     if ((managingProvider || onboardingStep === 2) && !store.getState().onboardingOpen) {
@@ -2151,6 +2190,22 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
         }),
       );
     }
+    const visibleOffer = skillOffers[0];
+    if (visibleOffer) {
+      bannerSlot.appendChild(
+        renderSkillOfferBanner(doc, visibleOffer, {
+          onReviewDraft: () => {
+            section = 'Skills';
+            store.dispatch({ type: 'settings_set', open: true });
+          },
+          onDismiss: (submissionId) => {
+            skillOffers = skillOffers.filter((o) => o.submissionId !== submissionId);
+            renderWorkspaceSlot(store.getState());
+            void transport.call('skills.dismiss', { submissionId }).catch(() => undefined);
+          },
+        }),
+      );
+    }
 
     clearElement(scrollRegion);
     scrollRegion.appendChild(
@@ -2605,6 +2660,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
           skillsError,
           skillsValidationSummary,
           skillsPreview,
+          skillSuggestionsEnabled,
           onInspectSkill: (id) => {
             skillsLoading = true;
             skillsError = undefined;
@@ -2721,6 +2777,19 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
               .then((updated) => {
                 if (destroyed) return;
                 store.dispatch({ type: 'context_loaded', context: updated });
+                renderSettingsSlot(store.getState());
+              })
+              .catch((err: unknown) => {
+                skillsError = errorMessage(err);
+                renderSettingsSlot(store.getState());
+              });
+          },
+          onToggleSkillSuggestions: (enabled) => {
+            void transport
+              .call('skills.setSuggestions', { enabled })
+              .then((res) => {
+                if (destroyed) return;
+                skillSuggestionsEnabled = res.suggestionsEnabled;
                 renderSettingsSlot(store.getState());
               })
               .catch((err: unknown) => {

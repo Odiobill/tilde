@@ -2151,3 +2151,119 @@ it('Web composer lets the owner choose an enabled skill and sends its exact dige
     digest: 'sha256:diskdigest',
   });
 });
+
+it('shows one quiet skill suggestion banner on skill_offer event and persists dismissal via skills.dismiss (M4A.4)', async (t) => {
+  const { mountTildeWebApp } = await import('../client/main.js');
+  const mountDoc = createFakeDocument();
+  const root = mountDoc.createElement('div');
+  root.setAttribute('id', 'app');
+  mountDoc.body.appendChild(root);
+  const win = {
+    matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
+    location: { hash: '', host: '127.0.0.1:8787', origin: 'http://127.0.0.1:8787' },
+    localStorage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+  } as unknown as Window;
+
+  const eventListeners = new Set<(ev: unknown) => void>();
+  const dismissed: string[] = [];
+  const transport = {
+    status: () => 'connected' as const,
+    onStatus: (fn: (s: 'connected') => void) => {
+      fn('connected');
+      return () => undefined;
+    },
+    onEvent: (fn: (ev: unknown) => void) => {
+      eventListeners.add(fn);
+      return () => eventListeners.delete(fn);
+    },
+    session: async () => ({ mode: 'local', phase: 'local', stableUrl: false }),
+    sessionAction: async () => undefined,
+    devices: async () => ({ currentId: '', devices: [] }),
+    revokeDevice: async () => undefined,
+    connect: () => undefined,
+    close: () => undefined,
+    setVisible: () => undefined,
+    call: async (method: string, params: Record<string, unknown>) => {
+      if (method === 'health') {
+        return {
+          ok: true,
+          pid: 1,
+          version: '0.3.0',
+          capabilities: ['workspace.pages', 'history.pages', 'skills.local'],
+        };
+      }
+      if (method === 'events.subscribe') return { ok: true, subscribed: true };
+      if (method === 'config.get') return { defaultProvider: 'local', defaultModel: 'qwen3:8b' };
+      if (method === 'profile.get') {
+        return {
+          hostname: 'box',
+          distro: { id: 'debian', name: 'Debian', version: '12', prettyName: 'Debian 12' },
+          kernel: '6.1',
+          arch: 'x86_64',
+          initSystem: 'systemd',
+          systemdUserActive: false,
+          packageManagers: ['apt'],
+          session: { sessionType: 'tty' },
+          shell: '/bin/bash',
+          cpuModel: 'CPU',
+          cpuCores: 4,
+          memoryGb: 8,
+          gpus: [],
+          collectedAt: '2026-12-25T09:00:00.000Z',
+        };
+      }
+      if (method === 'auth.listProviders') {
+        return [{ providerId: 'local', name: 'Local', kind: 'custom', configured: true, models: ['qwen3:8b'] }];
+      }
+      if (method === 'auth.detectPi') return { found: false, providers: [] };
+      if (method === 'memory.get') return { content: '', revision: 'mem:0' };
+      if (method === 'conversations.page') return { items: [], revision: '1' };
+      if (method === 'tasks.page') return { items: [], revision: '1' };
+      if (method === 'skills.list') return { items: [], total: 0, roots: [] };
+      if (method === 'skills.offers') return { suggestionsEnabled: true, offers: [] };
+      if (method === 'skills.dismiss') {
+        dismissed.push(String(params.submissionId));
+        return { ok: true, dismissed: true };
+      }
+      return {};
+    },
+  };
+
+  const app = mountTildeWebApp({
+    doc: mountDoc.asDocument(),
+    win,
+    transport: transport as unknown as import('../client/transport.js').TildeTransport,
+  });
+  t.after(() => app.destroy());
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  const offerEv = {
+    type: 'skill_offer',
+    conversationId: '20',
+    submissionId: 'sub-offer-1',
+    sourceTitle: 'Backup space check',
+    reason: 'Verified diagnostic check completed.',
+    timestamp: '2026-12-25T09:05:00.000Z',
+  };
+  for (const fn of eventListeners) {
+    fn(offerEv);
+    fn(offerEv); // repeat delivery must deduplicate
+  }
+  await new Promise((r) => setImmediate(r));
+
+  const banners = root.querySelectorAll('[data-skill-offer-id]');
+  assert.equal(banners.length, 1);
+  assert.match(banners[0]!.textContent, /Backup space check/);
+  assert.match(banners[0]!.textContent, /Verified diagnostic check completed/);
+
+  const dismissBtn = root.querySelector('[data-action="dismiss-skill-offer"]')!;
+  assert.ok(dismissBtn);
+  dismissBtn.dispatchEvent(new FakeEvent('click'));
+  await new Promise((r) => setImmediate(r));
+
+  assert.deepEqual(dismissed, ['sub-offer-1']);
+  assert.equal(root.querySelectorAll('[data-skill-offer-id]').length, 0);
+});

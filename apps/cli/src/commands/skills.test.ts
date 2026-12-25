@@ -140,8 +140,69 @@ describe('tilde skills CLI', () => {
       ['skills', 'enable'],
       ['skills', 'disable'],
       ['skills', 'add-root'],
+      ['skills', 'dismiss'],
+      ['skills', 'suggestions'],
+      ['skills', 'suggestions', 'maybe'],
     ]) {
       assert.throws(() => parseCli(argv), UsageError);
+    }
+  });
+
+  it('supports offers, dismiss, and suggestions on/off (M4A.4)', async () => {
+    const { root, paths, env } = await makeTempPaths();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const getStdout = captureStream(stdout);
+    const calls: Array<{ method: string; params: unknown }> = [];
+
+    const makeFake = () => {
+      const fake = new FakeDaemonClient();
+      fake.respond('skills.offers', () => ({
+        suggestionsEnabled: true,
+        offers: [
+          {
+            submissionId: 'sub-9',
+            conversationId: '4',
+            sourceTitle: 'Backup check',
+            reason: 'Verified diagnostic check completed.',
+            evidenceIds: ['act-1'],
+            status: 'offered' as const,
+            createdAt: '2026-12-25T09:00:00.000Z',
+          },
+        ],
+      }));
+      fake.respond('skills.dismiss', (params) => {
+        calls.push({ method: 'skills.dismiss', params });
+        return { ok: true as const, dismissed: true };
+      });
+      fake.respond('skills.setSuggestions', (params) => {
+        calls.push({ method: 'skills.setSuggestions', params });
+        return { suggestionsEnabled: (params as { enabled: boolean }).enabled };
+      });
+      return fake;
+    };
+
+    const ctx = createCliContext({
+      env: { ...env, NO_COLOR: '1' },
+      paths,
+      stdout,
+      stderr,
+      connect: async () => makeFake(),
+    });
+
+    try {
+      assert.equal(await runCli(['skills', 'offers'], ctx), ExitCode.Ok);
+      assert.match(getStdout(), /sub-9/);
+      assert.match(getStdout(), /Backup check/);
+
+      assert.equal(await runCli(['skills', 'dismiss', 'sub-9'], ctx), ExitCode.Ok);
+      assert.equal(await runCli(['skills', 'suggestions', 'off'], ctx), ExitCode.Ok);
+      assert.deepEqual(calls, [
+        { method: 'skills.dismiss', params: { submissionId: 'sub-9' } },
+        { method: 'skills.setSuggestions', params: { enabled: false } },
+      ]);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
     }
   });
 });

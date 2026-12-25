@@ -196,6 +196,7 @@ export function reduceEvent(
       };
     case 'draft_updated':
     case 'elevation_handoff':
+    case 'skill_offer':
       return state;
   }
 }

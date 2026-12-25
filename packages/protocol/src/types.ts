@@ -325,6 +325,15 @@ export type DaemonEventPayload =
       conversationId: string;
       context: ContextView;
       timestamp: string;
+    }
+  | {
+      type: 'skill_offer';
+      conversationId: string;
+      submissionId: string;
+      sourceTitle: string;
+      reason: string;
+      matchingSkillName?: string;
+      timestamp: string;
     };
 
 export type DaemonEvent = DaemonEventPayload & {

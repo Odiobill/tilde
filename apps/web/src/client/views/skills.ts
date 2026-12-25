@@ -1,9 +1,63 @@
 import type {
   ContextView,
+  SkillOffer,
   SkillsShowResult,
   SkillView,
 } from '@tilde/protocol';
 import { el } from '../dom.js';
+
+export interface SkillOfferBannerCallbacks {
+  onReviewDraft(offer: SkillOffer): void;
+  onDismiss(submissionId: string): void;
+}
+
+export function renderSkillOfferBanner(
+  doc: Document,
+  offer: SkillOffer,
+  callbacks: SkillOfferBannerCallbacks,
+): HTMLElement {
+  return el(
+    doc,
+    'div',
+    {
+      className: 'status-banner skill-offer-banner',
+      attrs: { role: 'status' },
+      dataset: { skillOfferId: offer.submissionId },
+    },
+    el(
+      doc,
+      'div',
+      { className: 'skill-offer-copy' },
+      el(doc, 'strong', { text: `Save "${offer.sourceTitle}" as a skill?` }),
+      el(doc, 'span', { className: 'section-hint', text: ` ${offer.reason}` }),
+      offer.matchingSkill
+        ? el(doc, 'span', {
+            className: 'section-hint',
+            text: ` Existing skill: ${offer.matchingSkill.name}.`,
+          })
+        : null,
+    ),
+    el(
+      doc,
+      'div',
+      { className: 'skill-card-actions' },
+      el(doc, 'button', {
+        className: 'btn btn-primary',
+        attrs: { type: 'button' },
+        dataset: { action: 'review-skill-draft', submissionId: offer.submissionId },
+        text: 'Review draft',
+        on: { click: () => callbacks.onReviewDraft(offer) },
+      }),
+      el(doc, 'button', {
+        className: 'btn btn-ghost',
+        attrs: { type: 'button' },
+        dataset: { action: 'dismiss-skill-offer', submissionId: offer.submissionId },
+        text: 'Dismiss',
+        on: { click: () => callbacks.onDismiss(offer.submissionId) },
+      }),
+    ),
+  );
+}
 
 export interface SkillsSectionProps {
   skills?: SkillView[];
@@ -13,6 +67,7 @@ export interface SkillsSectionProps {
   validationSummary?: string;
   preview?: SkillsShowResult;
   activeContext?: ContextView;
+  suggestionsEnabled?: boolean;
   onInspectSkill?(id: string): void;
   onToggleSkillEnabled?(
     id: string,
@@ -23,6 +78,7 @@ export interface SkillsSectionProps {
   onValidateSkills?(): void;
   onLoadMoreSkills?(): void;
   onToggleChatSkills?(enabled: boolean): void;
+  onToggleSuggestions?(enabled: boolean): void;
 }
 
 function formatSkillStateText(state: SkillView['state']): string {
@@ -208,6 +264,27 @@ export function renderSkillsSection(doc: Document, props: SkillsSectionProps): H
       )
     : null;
 
+  const suggestionsRow = props.onToggleSuggestions
+    ? el(
+        doc,
+        'div',
+        { className: 'settings-row skill-suggestions-policy' },
+        el(doc, 'span', {
+          text:
+            props.suggestionsEnabled !== false
+              ? 'Suggest skills after verified checks: On'
+              : 'Suggest skills after verified checks: Off',
+        }),
+        el(doc, 'button', {
+          className: 'btn btn-secondary',
+          attrs: { type: 'button' },
+          dataset: { action: 'toggle-skill-suggestions' },
+          text: props.suggestionsEnabled !== false ? 'Turn off suggestions' : 'Turn on suggestions',
+          on: { click: () => props.onToggleSuggestions?.(props.suggestionsEnabled === false) },
+        }),
+      )
+    : null;
+
   return el(
     doc,
     'section',
@@ -217,6 +294,7 @@ export function renderSkillsSection(doc: Document, props: SkillsSectionProps): H
       className: 'section-hint',
       text: 'Enabled skill descriptions and requested instructions may be sent to the selected model. External directories can only be registered on the host terminal.',
     }),
+    suggestionsRow,
     chatPolicyRow,
     props.activeContext
       ? el(doc, 'p', {

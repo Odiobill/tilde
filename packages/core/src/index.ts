@@ -83,6 +83,7 @@ export {
   TaskNotFoundError,
   createTaskAcknowledgementStore,
   deriveTask,
+  isEligibleForSkillOffer,
   type TaskAcknowledgementRecord,
   type TaskAcknowledgementStore,
   type TaskEvidence,
@@ -190,3 +191,9 @@ export {
   type SkillContext,
   type TurnSkillBinding,
 } from './skill-context.js';
+export {
+  createSkillProposalStore,
+  type CreateSkillProposalStoreOptions,
+  type OfferSkillOptions,
+  type SkillProposalStore,
+} from './skill-proposals.js';

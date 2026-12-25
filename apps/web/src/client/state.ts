@@ -675,7 +675,8 @@ function reduceEvent(state: WebAppState, event: TildeEvent): WebAppState {
     }
 
     case 'draft_updated':
-    case 'events_resync': {
+    case 'events_resync':
+    case 'skill_offer': {
       return state;
     }
   }

@@ -61,6 +61,7 @@ export interface SettingsCallbacks extends ProvidersCallbacks {
   skillsError?: string;
   skillsValidationSummary?: string;
   skillsPreview?: SkillsShowResult;
+  skillSuggestionsEnabled?: boolean;
   onInspectSkill?(id: string): void;
   onToggleSkillEnabled?(
     id: string,
@@ -71,6 +72,7 @@ export interface SettingsCallbacks extends ProvidersCallbacks {
   onValidateSkills?(): void;
   onLoadMoreSkills?(): void;
   onToggleChatSkills?(enabled: boolean): void;
+  onToggleSkillSuggestions?(enabled: boolean): void;
   onClose(): void;
 }
 
@@ -332,11 +334,13 @@ export function renderSettingsDrawer(
     validationSummary: callbacks.skillsValidationSummary,
     preview: callbacks.skillsPreview,
     activeContext: state.activeContext,
+    suggestionsEnabled: callbacks.skillSuggestionsEnabled,
     onInspectSkill: callbacks.onInspectSkill,
     onToggleSkillEnabled: callbacks.onToggleSkillEnabled,
     onValidateSkills: callbacks.onValidateSkills,
     onLoadMoreSkills: callbacks.onLoadMoreSkills,
     onToggleChatSkills: callbacks.onToggleChatSkills,
+    onToggleSuggestions: callbacks.onToggleSkillSuggestions,
   });
 
   const sections: Array<[string, HTMLElement]> = [

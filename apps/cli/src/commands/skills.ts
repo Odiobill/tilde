@@ -181,6 +181,54 @@ export async function runSkills(ctx: CliContext, cmd: SkillsCommand): Promise<nu
       return ExitCode.Ok;
     }
 
+    if (cmd.action === 'offers') {
+      const result = await client.call('skills.offers', undefined);
+      if (cmd.json) {
+        ctx.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+        return ExitCode.Ok;
+      }
+      ctx.stdout.write(
+        `Skill suggestions: ${result.suggestionsEnabled ? 'on' : 'off'}\n`,
+      );
+      if (result.offers.length === 0) {
+        ctx.stdout.write(`${ctx.style.muted('No pending skill suggestions.')}\n`);
+        return ExitCode.Ok;
+      }
+      for (const offer of result.offers) {
+        ctx.stdout.write(
+          `${ctx.style.bold(offer.sourceTitle)} (${offer.submissionId})\n  ${offer.reason}\n`,
+        );
+        if (offer.matchingSkill) {
+          ctx.stdout.write(
+            `  ${ctx.style.muted(`Existing skill match: ${offer.matchingSkill.name} (${offer.matchingSkill.state})`)}\n`,
+          );
+        }
+      }
+      return ExitCode.Ok;
+    }
+
+    if (cmd.action === 'dismiss') {
+      const result = await client.call('skills.dismiss', { submissionId: cmd.target! });
+      if (cmd.json) {
+        ctx.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      } else {
+        ctx.stdout.write(`Dismissed skill suggestion for submission ${cmd.target}.\n`);
+      }
+      return ExitCode.Ok;
+    }
+
+    if (cmd.action === 'suggestions') {
+      const result = await client.call('skills.setSuggestions', { enabled: Boolean(cmd.enabled) });
+      if (cmd.json) {
+        ctx.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      } else {
+        ctx.stdout.write(
+          `Skill suggestions turned ${result.suggestionsEnabled ? 'on' : 'off'}.\n`,
+        );
+      }
+      return ExitCode.Ok;
+    }
+
     return ExitCode.Usage;
   } finally {
     await client.close();

@@ -134,3 +134,40 @@ export interface SkillsAddRootResult {
   kind: 'external';
   addedAt: string;
 }
+
+export interface SkillOffer {
+  submissionId: string;
+  conversationId: string;
+  sourceTitle: string;
+  reason: string;
+  evidenceIds: string[];
+  matchingSkill?: {
+    id: string;
+    name: string;
+    state: SkillState;
+  };
+  status: 'offered' | 'dismissed' | 'saved';
+  createdAt: string;
+}
+
+export interface SkillsOffersResult {
+  suggestionsEnabled: boolean;
+  offers: SkillOffer[];
+}
+
+export interface SkillsDismissParams {
+  submissionId: string;
+}
+
+export interface SkillsDismissResult {
+  ok: true;
+  dismissed: boolean;
+}
+
+export interface SkillsSetSuggestionsParams {
+  enabled: boolean;
+}
+
+export interface SkillsSetSuggestionsResult {
+  suggestionsEnabled: boolean;
+}

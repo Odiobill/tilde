@@ -88,9 +88,12 @@ import {
   type SkillRef,
   type SkillView,
   type SkillsAddRootResult,
+  type SkillsDismissResult,
   type SkillsListParams,
   type SkillsListResult,
+  type SkillsOffersResult,
   type SkillsSetEnabledParams,
+  type SkillsSetSuggestionsResult,
   type SkillsShowResult,
   type SkillsValidateResult,
   type Stamp,
@@ -178,6 +181,10 @@ import {
   createSkillContext,
   type SkillContext,
 } from './skill-context.js';
+import {
+  createSkillProposalStore,
+  type SkillProposalStore,
+} from './skill-proposals.js';
 import {
   createSkillRegistry,
   SkillApprovalError,
@@ -362,7 +369,11 @@ export interface TildeEngine {
   setSkillEnabled(params: SkillsSetEnabledParams): Promise<SkillView>;
   addSkillRoot(rootPath: string): Promise<SkillsAddRootResult>;
   requireApprovedSkill(ref: SkillRef): Promise<SkillBundle>;
+  listSkillOffers(): Promise<SkillsOffersResult>;
+  dismissSkillOffer(submissionId: string): Promise<SkillsDismissResult>;
+  setSkillSuggestionsEnabled(enabled: boolean): Promise<SkillsSetSuggestionsResult>;
   getSkillRegistry(): SkillRegistry;
+  getSkillProposalStore(): SkillProposalStore;
   subscribe(listener: (event: DaemonEvent) => void): () => void;
 }
 
@@ -789,6 +800,7 @@ export async function createTildeEngine(
   let modelProfiles: ModelProfileStore | undefined;
   let skillRegistry: SkillRegistry | undefined;
   let skillContext: SkillContext | undefined;
+  let skillProposals: SkillProposalStore | undefined;
   const selectedSkillPromptCache = new Map<string, string>();
   let unsubConfigChange: (() => void) | undefined;
   let unsubAuthChange: (() => void) | undefined;
@@ -1625,19 +1637,18 @@ export async function createTildeEngine(
           const donePlans = filterSubmissionPlans(await planStore.list(convId).catch(() => []));
           const doneAck = taskAcks?.get(convId, submissionId);
           const completedNow = nowIso();
-          projector?.upsertTask(
-            deriveTask({
-              conversationId: convId,
-              submissionId,
-              title: doneMeta?.title ?? 'Conversation',
-              submissionState: 'completed',
-              plans: donePlans,
-              acknowledgedAt: doneAck?.acknowledgedAt,
-              updatedAt: completedNow,
-              completedAt: completedNow,
-              ...(boundedFinalMsg?.content ? { latestEvent: truncatePreview(boundedFinalMsg.content) } : {}),
-            }),
-          );
+          const completedTask = deriveTask({
+            conversationId: convId,
+            submissionId,
+            title: doneMeta?.title ?? 'Conversation',
+            submissionState: 'completed',
+            plans: donePlans,
+            acknowledgedAt: doneAck?.acknowledgedAt,
+            updatedAt: completedNow,
+            completedAt: completedNow,
+            ...(boundedFinalMsg?.content ? { latestEvent: truncatePreview(boundedFinalMsg.content) } : {}),
+          });
+          projector?.upsertTask(completedTask);
           emit({
             type: 'run_completed',
             conversationId: convId,
@@ -1645,6 +1656,33 @@ export async function createTildeEngine(
             ...(boundedFinalMsg ? { message: boundedFinalMsg } : {}),
             timestamp: completedNow,
           });
+          // Evaluate verified diagnostic evidence for a quiet reusable-skill suggestion (zero model calls).
+          if (skillProposals && completedTask.state === 'completed') {
+            const verifiedEvidenceIds: string[] = [];
+            for (const act of boundedFinalMsg?.activities ?? []) {
+              if (
+                act.status === 'completed' &&
+                act.name !== 'skill_load' &&
+                (act.kind === 'shell' || act.kind === 'codemode' || act.kind === 'file') &&
+                (act.exitCode === undefined || act.exitCode === 0)
+              ) {
+                verifiedEvidenceIds.push(act.id);
+              }
+            }
+            for (const p of donePlans) {
+              if (p.status === 'completed' && p.exitCode === 0) {
+                verifiedEvidenceIds.push(`plan:${p.planId}`);
+              }
+            }
+            if (verifiedEvidenceIds.length > 0) {
+              await skillProposals
+                .offerSkill(completedTask, false, {
+                  evidenceIds: verifiedEvidenceIds,
+                  scheduled: false,
+                })
+                .catch(() => undefined);
+            }
+          }
           await emitConversationUpdated(conversation.id);
           return;
         }
@@ -2636,6 +2674,21 @@ export async function createTildeEngine(
         paths: options.paths,
         onCatalogChanged: () => {
           contextStore?.bumpAllSkillsEnabledRevisions();
+        },
+      });
+      skillProposals = createSkillProposalStore({
+        workspace,
+        registry: skillRegistry,
+        onOfferCreated: (offer) => {
+          emit({
+            type: 'skill_offer',
+            conversationId: offer.conversationId,
+            submissionId: offer.submissionId,
+            sourceTitle: offer.sourceTitle,
+            reason: offer.reason,
+            ...(offer.matchingSkill ? { matchingSkillName: offer.matchingSkill.name } : {}),
+            timestamp: offer.createdAt,
+          });
         },
       });
       skillContext = createSkillContext({
@@ -4509,12 +4562,38 @@ export async function createTildeEngine(
       return await skillRegistry!.requireApproved(ref);
     },
 
+    async listSkillOffers(): Promise<SkillsOffersResult> {
+      assertStarted();
+      return {
+        suggestionsEnabled: skillProposals!.isSuggestionsEnabled(),
+        offers: skillProposals!.listActiveOffers(),
+      };
+    },
+
+    async dismissSkillOffer(submissionId: string): Promise<SkillsDismissResult> {
+      assertStarted();
+      return skillProposals!.dismiss(submissionId);
+    },
+
+    async setSkillSuggestionsEnabled(enabled: boolean): Promise<SkillsSetSuggestionsResult> {
+      assertStarted();
+      return skillProposals!.setSuggestionsEnabled(enabled);
+    },
+
     getSkillRegistry(): SkillRegistry {
       assertStarted();
       if (!skillRegistry) {
         throw new Error('SkillRegistry is not initialized');
       }
       return skillRegistry;
+    },
+
+    getSkillProposalStore(): SkillProposalStore {
+      assertStarted();
+      if (!skillProposals) {
+        throw new Error('SkillProposalStore is not initialized');
+      }
+      return skillProposals;
     },
 
     subscribe(listener: (event: DaemonEvent) => void): () => void {

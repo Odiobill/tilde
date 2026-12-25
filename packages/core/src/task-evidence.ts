@@ -100,6 +100,28 @@ function isUnresolvedUnknownPlan(plan: PlanCheckPayload): boolean {
   );
 }
 
+export function isEligibleForSkillOffer(
+  task: TaskRow,
+  options?: {
+    verifiedEvidenceIds?: readonly string[];
+    confirmed?: boolean;
+    scheduled?: boolean;
+  },
+): boolean {
+  if (options?.scheduled) {
+    return false;
+  }
+  if (task.state !== 'completed') {
+    return false;
+  }
+  if (task.outcomeState !== 'known') {
+    return false;
+  }
+  const hasVerifiedEvidence =
+    Array.isArray(options?.verifiedEvidenceIds) && options.verifiedEvidenceIds.length > 0;
+  return Boolean(options?.confirmed || hasVerifiedEvidence);
+}
+
 /**
  * Shared authoritative reducer implementing Design §5.2's task state table.
  * Recovery and unresolved external effects strictly outrank assistant replies or cancellations.
