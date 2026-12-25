@@ -40,15 +40,17 @@ function printHelp(): void {
       'Usage: tilde-agentd [options]',
       '',
       'Options:',
-      '  --foreground    Run in the foreground (default)',
-      '  -v, --version   Print version and exit',
-      '  -h, --help      Print help and exit',
+      '  --foreground          Run in the foreground (default)',
+      '  --verify-maintenance  Verify workspace schema and migrations without opening agentd.sock',
+      '  -v, --version         Print version and exit',
+      '  -h, --help            Print help and exit',
       '',
     ].join('\n'),
   );
 }
 
 async function main(): Promise<void> {
+  let verifyMaintenance = false;
   for (const arg of process.argv.slice(2)) {
     if (arg === '--help' || arg === '-h') {
       printHelp();
@@ -61,12 +63,37 @@ async function main(): Promise<void> {
     if (arg === '--foreground') {
       continue;
     }
+    if (arg === '--verify-maintenance') {
+      verifyMaintenance = true;
+      continue;
+    }
     process.stderr.write(`Unknown argument: ${arg}\n`);
     process.exitCode = 1;
     return;
   }
 
   const paths = resolveRuntimePaths(process.env);
+  if (verifyMaintenance) {
+    // Maintenance-only verification: never binds agentd.sock and never admits client or cron traffic.
+    await assertRestoreNotPending(paths);
+    const ws = openWorkspace(paths);
+    try {
+      const status = ws.status();
+      process.stdout.write(
+        `${JSON.stringify({
+          ok: true,
+          version: DAEMON_VERSION,
+          workspaceSchema: status.schema,
+          phase: status.phase,
+          maintenanceOnly: true,
+        })}\n`,
+      );
+    } finally {
+      ws.close();
+    }
+    return;
+  }
+
   await assertAvailable(paths);
   await assertRestoreNotPending(paths);
 

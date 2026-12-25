@@ -1,6 +1,7 @@
 #!/usr/bin/env node
+import fs from 'node:fs';
 import { validateWebPolicy, type WebPolicy } from './access-policy.js';
-import { assertWebRestoreReady } from './access-store.js';
+import { assertWebRestoreReady, openAccessStore } from './access-store.js';
 import { assertAvailable, resolveRuntimePaths } from '@tilde/protocol';
 import { createWebBridgeServer, type WebBridgeServer } from './server.js';
 
@@ -8,6 +9,7 @@ interface CliOptions {
   port?: number;
   policy?: WebPolicy;
   notifications: boolean;
+  verifyMaintenance: boolean;
   help: boolean;
 }
 
@@ -19,9 +21,10 @@ function printHelp(): void {
       'Usage: tilde-web [options]',
       '',
       'Options:',
-      '  --port <n>          Local port (defaults to saved configuration)',
-      '  --no-notifications  Disable best-effort desktop notifications',
-      '  -h, --help          Print help and exit',
+      '  --port <n>            Local port (defaults to saved configuration)',
+      '  --no-notifications    Disable best-effort desktop notifications',
+      '  --verify-maintenance  Verify web access state without binding any listener',
+      '  -h, --help            Print help and exit',
       '',
     ].join('\n'),
   );
@@ -41,6 +44,7 @@ function parsePort(raw: string): number {
 function parseArgs(argv: string[]): CliOptions {
   let port: number | undefined;
   let notifications = true;
+  let verifyMaintenance = false;
   let help = false;
 
   let policy: WebPolicy | undefined;
@@ -57,6 +61,8 @@ function parseArgs(argv: string[]): CliOptions {
       help = true;
     } else if (arg === '--no-notifications') {
       notifications = false;
+    } else if (arg === '--verify-maintenance') {
+      verifyMaintenance = true;
     } else if (arg === '--port') {
       const value = argv[i + 1];
       if (value === undefined) {
@@ -71,7 +77,7 @@ function parseArgs(argv: string[]): CliOptions {
     }
   }
 
-  return { port, policy, notifications, help };
+  return { port, policy, notifications, verifyMaintenance, help };
 }
 
 async function main(): Promise<void> {
@@ -91,6 +97,41 @@ async function main(): Promise<void> {
   }
 
   const paths = resolveRuntimePaths(process.env);
+  if (options.verifyMaintenance) {
+    // Maintenance-only verification: validates saved web access DB/policy without binding any socket.
+    assertWebRestoreReady(paths);
+    const hasDb = Boolean(fs.lstatSync(paths.webAccessPath, { throwIfNoEntry: false }));
+    const hasMarker = Boolean(fs.lstatSync(paths.webAccessMarkerPath, { throwIfNoEntry: false }));
+    if (hasDb !== hasMarker) {
+      throw new Error('Web access database and marker are unpaired');
+    }
+    let mode: WebPolicy['mode'] = 'local';
+    let origin: string | undefined;
+    if (hasDb && hasMarker) {
+      const store = await openAccessStore(paths);
+      try {
+        const saved = store.policy;
+        mode = saved.mode;
+        origin = saved.origin;
+        if (
+          options.policy &&
+          (saved.mode !== options.policy.mode ||
+            saved.bind !== options.policy.bind ||
+            saved.port !== options.policy.port ||
+            saved.origin !== options.policy.origin)
+        ) {
+          throw new Error('Saved web access policy differs from expected policy');
+        }
+      } finally {
+        store.close();
+      }
+    }
+    process.stdout.write(
+      `${JSON.stringify({ ok: true, maintenanceOnly: true, mode, ...(origin ? { origin } : {}) })}\n`,
+    );
+    return;
+  }
+
   await assertAvailable(paths);
   assertWebRestoreReady(paths);
   const server: WebBridgeServer = createWebBridgeServer({

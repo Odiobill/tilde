@@ -74,6 +74,7 @@ export {
   type SnapshotWebPolicySummary,
 } from './snapshot.js';
 export {
+  LEGACY_PREFLIGHT_VERIFIED_FILENAME,
   RESTORE_JOURNAL_FILENAME,
   SUPPORTED_WORKSPACE_SCHEMA,
   WEB_RESTORE_PENDING_FILENAME,

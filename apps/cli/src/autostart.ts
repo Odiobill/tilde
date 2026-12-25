@@ -496,3 +496,35 @@ export async function stopDaemon(options: {
     await sleep(Math.min(POLL_INTERVAL_MS, Math.max(1, deadline - Date.now())));
   }
 }
+
+/**
+ * Inspects daemon running state and manager without starting anything.
+ */
+export async function probeDaemonStatus(options: {
+  paths: RuntimePaths;
+  env: NodeJS.ProcessEnv;
+}): Promise<DaemonStatus & { unitInstalled: boolean; unitEnabled: boolean; unitActive: boolean }> {
+  const [health, systemd] = await Promise.all([
+    probeHealth(options.paths.socketPath, HEALTH_PROBE_TIMEOUT_MS),
+    probeSystemdUser(options.env),
+  ]);
+  if (!health) {
+    return {
+      running: false,
+      socketPath: options.paths.socketPath,
+      unitInstalled: systemd.unitInstalled,
+      unitEnabled: systemd.unitEnabled,
+      unitActive: systemd.unitActive,
+    };
+  }
+  return {
+    running: true,
+    pid: health.pid,
+    version: health.version,
+    manager: systemd.unitActive ? 'systemd' : 'spawned',
+    socketPath: options.paths.socketPath,
+    unitInstalled: systemd.unitInstalled,
+    unitEnabled: systemd.unitEnabled,
+    unitActive: systemd.unitActive,
+  };
+}

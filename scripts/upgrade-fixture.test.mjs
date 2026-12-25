@@ -121,4 +121,47 @@ describe('upgrade fixture seeding', () => {
       }
     }
   });
+
+  it('extracted-release scripts/recover.mjs checks and explicitly restores a verified snapshot without installed launcher (M5.3)', async () => {
+    const { spawnSync } = await import('node:child_process');
+    const { captureSnapshot, PlanStore } = await import('../packages/linux/dist/index.js');
+    const { resolveRuntimePaths } = await import('../packages/protocol/dist/index.js');
+    const { buildFixtureEnv } = await import('./upgrade-fixture.mjs');
+
+    const root = await makeTempRoot('tilde-recover-entry-');
+    await seedRelease('v0.2.1', root);
+    const fixtureEnv = buildFixtureEnv(root);
+    const paths = resolveRuntimePaths(fixtureEnv);
+
+    // Resolve legacy interrupted plan via boot checkpoint so snapshot succeeds
+    const planStore = new PlanStore(paths.runsDir);
+    const interrupted = (await planStore.list()).find((p) => p.status === 'interrupted');
+    await planStore.recordQuiescedBootCheckpoint(interrupted.planId, 'boot-1');
+
+    const backupDir = path.join(root, 'verified-backup');
+    await captureSnapshot(paths, backupDir, 'backup', { currentBootId: 'boot-2' });
+
+    const targetRoot = await makeTempRoot('tilde-recover-target-');
+    const targetEnv = { ...process.env, ...buildFixtureEnv(targetRoot), TILDE_CURRENT_BOOT_ID: 'boot-2' };
+
+    const checkRes = spawnSync(
+      process.execPath,
+      ['scripts/recover.mjs', '--check', backupDir, '--json'],
+      { encoding: 'utf8', env: targetEnv },
+    );
+    assert.equal(checkRes.status, 0, `${checkRes.stdout}\n${checkRes.stderr}`);
+    const checkJson = JSON.parse(checkRes.stdout);
+    assert.equal(checkJson.ok, true);
+    assert.equal(checkJson.mode, 'backup');
+
+    const restoreRes = spawnSync(
+      process.execPath,
+      ['scripts/recover.mjs', '--restore', backupDir, '--json'],
+      { encoding: 'utf8', env: targetEnv },
+    );
+    assert.equal(restoreRes.status, 0, `${restoreRes.stdout}\n${restoreRes.stderr}`);
+    const restoreJson = JSON.parse(restoreRes.stdout);
+    assert.equal(restoreJson.ok, true);
+    assert.equal(restoreJson.restored, true);
+  });
 });
