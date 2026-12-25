@@ -47,6 +47,11 @@ describe('qualification harness (M5.6)', () => {
       assert.equal(unintendedRequests, 0);
       assert.equal(redacted.includes(secret), false);
       assert.equal(failCount, 0);
+
+      // M5 minor 5: `token`-named keys must be redacted by key name even without value pattern or extraSecrets
+      const keyRedacted = redactEvidence({ oauthToken: 'opaque-plain-value', nested: { access_token: 'abc123' } });
+      assert.equal(keyRedacted.oauthToken, '[REDACTED]');
+      assert.equal(keyRedacted.nested.access_token, '[REDACTED]');
     });
   });
 

@@ -484,5 +484,16 @@ test('install.sh installs opt-in --desktop-entry and icon, tracks ownership, and
     assert.equal(res2.status, 0, `${res2.stdout}\n${res2.stderr}`);
     const afterText = await fs.readFile(desktopPath, 'utf8');
     assert.equal(afterText, customDesktop, 'user-edited desktop entry must be preserved on reinstall');
+
+    // Re-running install.sh WITHOUT --desktop-entry must still carry forward existing desktopResources in manifest (M5 minor 2)
+    const res3 = runInstall(['--prefix', prefixDir, '--no-systemd'], env);
+    assert.equal(res3.status, 0, `${res3.stdout}\n${res3.stderr}`);
+    const manifest3 = JSON.parse(
+      await fs.readFile(path.join(prefixDir, 'lib', 'tilde-runtime', 'installation.json'), 'utf8'),
+    );
+    assert.ok(
+      Array.isArray(manifest3.desktopResources) && manifest3.desktopResources.length === 2,
+      'existing desktopResources must be carried forward when reinstalling without --desktop-entry',
+    );
   });
 });

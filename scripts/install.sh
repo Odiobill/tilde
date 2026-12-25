@@ -695,6 +695,17 @@ TILDE_MANIFEST_DESKTOP_ICON="$INSTALLED_DESKTOP_ICON" \
     const current = hashFile(desktopIcon);
     desktopResources.push(prevRec && prevRec.sha256 !== current.sha256 ? prevRec : { path: desktopIcon, kind: "icon", ...current });
   }
+  if (!desktopEntry && !desktopIcon && priorDesktopResources.length > 0) {
+    // Carry forward previously installed desktop resources that still exist on disk so reinstall without --desktop-entry never orphans them.
+    for (const prevRec of priorDesktopResources) {
+      try {
+        const st = fs.lstatSync(prevRec.path);
+        if (st.isFile() && !st.isSymbolicLink()) {
+          desktopResources.push(prevRec);
+        }
+      } catch {}
+    }
+  }
 
   const manifest = {
     manifestVersion: 1,

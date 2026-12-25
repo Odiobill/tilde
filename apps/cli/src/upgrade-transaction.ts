@@ -658,10 +658,11 @@ export async function applyUpgrade(
     await controller.verifyDaemonMaintenance(installPaths.libDir, staged.nodeBin);
     await controller.verifyWebMaintenance(installPaths.libDir, staged.nodeBin);
 
-    // 5. Verification passed! Commit journal, clean up previous binary copy, release fence,
-    //    and reopen ONLY previously running services (never starting a stopped gateway!).
+    // 5. Verification passed! Commit journal, clean up previous binary copy and consumed staging dir,
+    //    release fence, and reopen ONLY previously running services (never starting a stopped gateway!).
     await updateJournal('committed', true);
     await fs.rm(prevInstallDir, { recursive: true, force: true }).catch(() => undefined);
+    await fs.rm(staged.stageDir, { recursive: true, force: true }).catch(() => undefined);
     await fs.unlink(installPaths.upgradeJournalPath).catch(() => undefined);
     await lease.release();
     releaseFence = false;
@@ -702,6 +703,7 @@ export async function applyUpgrade(
           });
         }
         await updateJournal('rolled_back', false);
+        await fs.rm(staged.stageDir, { recursive: true, force: true }).catch(() => undefined);
         await fs.unlink(installPaths.upgradeJournalPath).catch(() => undefined);
         await lease.release();
         releaseFence = false;

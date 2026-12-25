@@ -21,14 +21,7 @@ function hasGraphicalSession(env: NodeJS.ProcessEnv): boolean {
   const hasDisplay = typeof env.DISPLAY === 'string' && env.DISPLAY.trim().length > 0;
   const hasWayland =
     typeof env.WAYLAND_DISPLAY === 'string' && env.WAYLAND_DISPLAY.trim().length > 0;
-  if (!hasDisplay && !hasWayland) {
-    return false;
-  }
-  const ssh = env.SSH_CONNECTION;
-  if (typeof ssh === 'string' && ssh.trim().length > 0 && !hasDisplay && !hasWayland) {
-    return false;
-  }
-  return true;
+  return hasDisplay || hasWayland;
 }
 
 function defaultSpawnOpener(

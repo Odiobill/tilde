@@ -2,7 +2,6 @@ import { spawn, type SpawnOptions } from 'node:child_process';
 import type { TildeEvent } from '@tilde/protocol';
 
 const MAX_DEDUPE_ENTRIES = 256;
-const MAX_BODY_CHARS = 200;
 
 export interface NotificationChildProcess {
   on(event: 'error', listener: (err: NodeJS.ErrnoException) => void): unknown;
@@ -37,15 +36,6 @@ function hasDesktopSession(env: NodeJS.ProcessEnv): boolean {
   const hasWayland =
     typeof env.WAYLAND_DISPLAY === 'string' && env.WAYLAND_DISPLAY.trim().length > 0;
   return hasDisplay || hasWayland;
-}
-
-function sanitizeText(raw: string, redactFn?: (text: string) => string): string {
-  const redacted = redactFn ? redactFn(raw) : raw;
-  const singleLine = redacted.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
-  if (singleLine.length <= MAX_BODY_CHARS) {
-    return singleLine;
-  }
-  return `${singleLine.slice(0, MAX_BODY_CHARS - 1)}…`;
 }
 
 function extractNotification(

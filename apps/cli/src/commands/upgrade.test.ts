@@ -534,6 +534,43 @@ describe('tilde upgrade (M5.2)', () => {
       assert.equal(partialRes.outcome, 'rolled_back');
       // Prior lib/tilde MUST still exist on disk after rollback!
       await fs.access(path.join(prefix, 'lib', 'tilde', 'package.json'));
+
+      // M5 minor 3: staging directory is pruned after commit AND after preflight cancellation
+      await assert.rejects(fs.access(staged.stageDir), { code: 'ENOENT' });
+
+      const cancelCtx = createCliContext({
+        env: { ...env, TILDE_INSTALL_PREFIX: prefix, NO_COLOR: '1' },
+        paths,
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+      });
+      const cancelCode = await runUpgradeCommand(
+        cancelCtx,
+        {
+          kind: 'upgrade',
+          from: archivePath,
+          sha256: sha,
+          stageOnly: false,
+          systemNode: true,
+          offline: true,
+          yes: false,
+          json: true,
+        },
+        {
+          stageOptions: { runNpmCi: async () => {}, runBuildStep: async () => {} },
+          applyOptions: { services: controller },
+          confirm: async () => false,
+        },
+      );
+      assert.equal(cancelCode, ExitCode.AwaitingUser);
+      const stagingEntries = await fs
+        .readdir(path.join(prefix, 'lib', 'tilde-runtime', 'staging'))
+        .catch(() => []);
+      assert.deepEqual(
+        stagingEntries,
+        [],
+        'non-stage-only staging directories must be cleaned up after commit or cancellation',
+      );
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }

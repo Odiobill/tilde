@@ -169,6 +169,7 @@ export async function runUpgradeCommand(
   });
 
   if (preflight.readinessBlockers.length > 0) {
+    await fs.rm(staged.stageDir, { recursive: true, force: true }).catch(() => undefined);
     const msg = `Cannot upgrade while unresolved plan/writer blockers exist: ${preflight.readinessBlockers.join('; ')}`;
     if (cmd.json) {
       ctx.stdout.write(`${JSON.stringify({ ok: false, error: msg, preflight }, null, 2)}\n`);
@@ -196,6 +197,7 @@ export async function runUpgradeCommand(
       : await defaultConfirmPrompt(ctx, summaryLines);
 
   if (!confirmed) {
+    await fs.rm(staged.stageDir, { recursive: true, force: true }).catch(() => undefined);
     const msg = 'Upgrade cancelled before switching. Pass --yes in non-interactive scripts after reviewing.';
     if (cmd.json) {
       ctx.stdout.write(`${JSON.stringify({ ok: false, cancelled: true, preflight, error: msg }, null, 2)}\n`);

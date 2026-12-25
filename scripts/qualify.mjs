@@ -109,7 +109,7 @@ export function redactEvidence(value, extraSecrets = []) {
   if (value && typeof value === 'object') {
     const out = {};
     for (const [k, v] of Object.entries(value)) {
-      if (/secret|password|apikey|cookie|verifier|authorization/i.test(k)) {
+      if (/secret|password|apikey|cookie|verifier|authorization|token/i.test(k)) {
         out[k] = '[REDACTED]';
       } else {
         out[k] = redactEvidence(v, extraSecrets);

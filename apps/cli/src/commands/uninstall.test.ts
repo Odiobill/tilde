@@ -427,4 +427,75 @@ describe('tilde uninstall (M5.4)', () => {
       await fs.rm(root, { recursive: true, force: true });
     }
   });
+
+  it('does not treat a sibling launcher prefix (e.g. bin/tilde-dev) cron entry as owned during uninstall (M5 minor 1)', async () => {
+    const { root, paths, env } = await makeTempPaths();
+    const prefix = path.join(root, 'prefix');
+    const uid = process.getuid!();
+    await fs.mkdir(path.join(prefix, 'bin'), { recursive: true });
+    await fs.mkdir(path.join(prefix, 'lib', 'tilde'), { recursive: true });
+    await fs.mkdir(paths.dataDir, { recursive: true, mode: 0o700 });
+    await fs.mkdir(paths.configDir, { recursive: true, mode: 0o700 });
+
+    const tildeBin = path.join(prefix, 'bin', 'tilde');
+    await fs.writeFile(tildeBin, '#!/bin/sh\necho orig\n', { mode: 0o755 });
+    const tildeHash = await computeFileSha256(tildeBin);
+
+    await writeInstallationManifest(
+      {
+        manifestVersion: 1,
+        installationId: 'inst-sibling-check',
+        prefix,
+        uid,
+        version: '0.3.0',
+        installedAt: '2026-12-25T00:00:00.000Z',
+        updatedAt: '2026-12-25T00:00:00.000Z',
+        ownerKind: 'managed',
+        runtimeOwned: false,
+        nodePath: process.execPath,
+        managedFiles: [{ path: tildeBin, kind: 'launcher', ...tildeHash }],
+        ownedDirectories: [path.join(prefix, 'lib', 'tilde')],
+        ownedUnits: [],
+      },
+      uid,
+    );
+
+    const siblingBinding = '33333333333333333333333333333333';
+    const siblingCrontab = [
+      `# tilde schedule ${siblingBinding}`,
+      `0 8 * * 1 '${tildeBin}-dev' schedule run ${siblingBinding}`,
+      '',
+    ].join('\n');
+
+    let editCalled = false;
+    const cronRunner: CrontabRunner = {
+      list: async () => ({ stdout: siblingCrontab, stderr: '', exitCode: 0 }),
+      edit: async () => {
+        editCalled = true;
+        return { exitCode: 0, stderr: '' };
+      },
+    };
+
+    const ctx = createCliContext({
+      env: { ...env, TILDE_INSTALL_PREFIX: prefix, PATH: '/nonexistent', NO_COLOR: '1' },
+      paths,
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      connect: async () => {
+        throw new Error('daemon offline');
+      },
+    });
+
+    try {
+      const code = await runUninstallCommand(
+        ctx,
+        { kind: 'uninstall', dryRun: false, yes: true, json: true },
+        { cronRunner, stopServices: async () => {} },
+      );
+      assert.equal(code, ExitCode.Ok);
+      assert.equal(editCalled, false, 'must not open crontab -e for a sibling prefix launcher like bin/tilde-dev');
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
 });

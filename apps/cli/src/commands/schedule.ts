@@ -11,6 +11,7 @@ import {
   crontabReferencesBinding,
   guideCrontabInstall,
   parseTildeCronMarkers,
+  quoteCronLauncher,
   readUserCrontab,
   renderCron,
   validateLauncherExecutable,
@@ -571,15 +572,25 @@ export async function disarmSchedulesForUninstall(
     };
   }
 
-  // Also include any marker whose command line specifically invokes this prefix's launcher
+  // Also include any marker whose command line specifically invokes this exact launcher token
+  let quotedLauncher: string | undefined;
+  try {
+    quotedLauncher = quoteCronLauncher(options.launcherPath);
+  } catch {
+    quotedLauncher = undefined;
+  }
+  const escapedBare = options.launcherPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const bareTokenRe = new RegExp(`(?:^|\\s)${escapedBare}\\s+schedule\\s+run\\s+`);
   const parsed = parseTildeCronMarkers(before);
   for (const m of parsed.markers) {
-    if (
-      !ownedBindings.has(m.bindingId) &&
-      m.commandLine &&
-      m.commandLine.includes(options.launcherPath)
-    ) {
-      ownedBindings.set(m.bindingId, { id: m.bindingId, cronLine: m.commandLine });
+    if (!ownedBindings.has(m.bindingId) && m.commandLine) {
+      const matchesQuoted =
+        quotedLauncher !== undefined &&
+        m.commandLine.includes(`${quotedLauncher} schedule run `);
+      const matchesBare = bareTokenRe.test(m.commandLine);
+      if (matchesQuoted || matchesBare) {
+        ownedBindings.set(m.bindingId, { id: m.bindingId, cronLine: m.commandLine });
+      }
     }
   }
 
