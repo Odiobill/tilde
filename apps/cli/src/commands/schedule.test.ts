@@ -225,4 +225,74 @@ describe('CLI schedule command (M4B.3)', () => {
       await fs.rm(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it('lists, shows, pauses, and guides safe removal of only the reviewed cron entry (M4B.6)', async () => {
+    const uid = typeof process.getuid === 'function' ? process.getuid() : 1000;
+    const schedule: Schedule = {
+      id: 'sched-rm',
+      revision: 'sched:sched-rm:2:abcd',
+      zone: 'Europe/Rome',
+      hour: 8,
+      minute: 0,
+      weekdays: [1],
+      mountId: '/mnt/backup',
+      backupBytes: '10000000000',
+      status: 'armed',
+    };
+    const binding: Binding = {
+      id: '7b62e901d4ab42669dd6d6212e3b92ce',
+      scheduleId: 'sched-rm',
+      revision: schedule.revision,
+      installationId: 'inst-1',
+      launcherPath: '/home/example/.local/bin/tilde',
+      cronLine: "0 8 * * 1 '/home/example/.local/bin/tilde' schedule run 7b62e901d4ab42669dd6d6212e3b92ce",
+      state: 'armed',
+    };
+    const unrelated = '# keep me\n15 3 * * * /bin/true\n';
+    const block = `# tilde schedule ${binding.id}\n${binding.cronLine}`;
+    let table = `${unrelated}${block}\n`;
+
+    const { ctx, getStdout, calls } = makeTestContext({
+      isTTY: true,
+      stdinLines: ['y'],
+      handler: async (method) => {
+        if (method === 'schedules.show') {
+          return {
+            view: {
+              schedule,
+              status: { state: 'scheduled', label: 'Scheduled' },
+              nextExpected: '2026-12-28 08:00 (Europe/Rome)',
+              activeBinding: binding,
+            },
+            occurrences: [],
+            attempts: [],
+            bindings: [binding],
+          };
+        }
+        if (method === 'schedules.remove') {
+          return { ok: true, schedule: { ...schedule, status: 'removed' }, disarmedBinding: binding };
+        }
+        return { ok: true };
+      },
+    });
+
+    const rmCmd = parseCli(['schedule', 'remove', 'sched-rm']);
+    assert.equal(rmCmd.kind, 'schedule');
+    const code = await runScheduleCommand(ctx, rmCmd, {
+      uid,
+      cronRunner: {
+        async list() {
+          return { exitCode: 0, stdout: table, stderr: '' };
+        },
+        async edit() {
+          table = unrelated;
+          return { exitCode: 0 };
+        },
+      },
+    });
+    assert.equal(code, ExitCode.Ok);
+    assert.equal(table, unrelated);
+    assert.ok(calls.some((c) => c.method === 'schedules.remove'));
+    assert.match(getStdout(), /removed/i);
+  });
 });

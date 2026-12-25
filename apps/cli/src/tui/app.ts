@@ -27,6 +27,7 @@ import type { CliCommand } from '../args.js';
 import { DaemonRpcError, type DaemonClient } from '../client.js';
 import { ExitCode, type CliContext } from '../context.js';
 import { ContextReviewOverlay } from '../context-review.js';
+import { formatScheduleDetail, formatSchedulesSummary } from './schedules.js';
 import { detectThemeName, shouldUseColor } from '../format.js';
 import { runSetup } from '../commands/setup.js';
 import {
@@ -718,6 +719,12 @@ export class TildeTuiApp {
     }
     if (text === '/skill' || text.startsWith('/skill ')) {
       await this.handleSkillSelectionSlashCommand(text.slice('/skill'.length).trim());
+      return;
+    }
+    if (text === '/schedules' || text === '/schedule' || text.startsWith('/schedule ')) {
+      await this.handleScheduleSlashCommand(
+        text.startsWith('/schedule ') ? text.slice('/schedule '.length).trim() : '',
+      );
       return;
     }
     if (text === '/earlier') {
@@ -1537,6 +1544,42 @@ export class TildeTuiApp {
       this.footer.setNotice(`Could not update skills setting: ${errorMessage(err)}`);
       this.requestRender();
     }
+  }
+
+  private async handleScheduleSlashCommand(arg: string): Promise<void> {
+    const client = this.client;
+    if (!client || this.reconnecting) {
+      this.footer.setNotice('Not connected to daemon.');
+      this.requestRender();
+      return;
+    }
+    try {
+      if (!arg || arg === 'list') {
+        const list = await client.call('schedules.list', undefined);
+        this.footer.setNotice(formatSchedulesSummary(list));
+      } else if (arg.startsWith('show ')) {
+        const id = arg.slice('show '.length).trim();
+        const detail = await client.call('schedules.show', { id });
+        this.footer.setNotice(formatScheduleDetail(detail));
+      } else if (arg.startsWith('pause ')) {
+        const id = arg.slice('pause '.length).trim();
+        const detail = await client.call('schedules.show', { id });
+        const paused = await client.call('schedules.pause', {
+          id: detail.view.schedule.id,
+          expectedRevision: detail.view.schedule.revision,
+        });
+        this.footer.setNotice(
+          `Paused schedule ${paused.id}. Re-arming requires 'tilde schedule install ${paused.id}' in a host terminal.`,
+        );
+      } else {
+        this.footer.setNotice(
+          "Usage: /schedules | /schedule show <id> | /schedule pause <id> (use 'tilde schedule install|remove <id>' in host TTY).",
+        );
+      }
+    } catch (err) {
+      this.footer.setNotice(`Schedule error: ${errorMessage(err)}`);
+    }
+    this.requestRender();
   }
 
   private async handleSkillSelectionSlashCommand(arg: string): Promise<void> {

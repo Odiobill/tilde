@@ -2866,3 +2866,71 @@ it('clears selectedComposerSkill when switching threads or creating a new conver
   assert.equal(sentPayloads.length, 2);
   assert.equal(sentPayloads[1]!.skill, undefined);
 });
+
+it('renders Tasks -> Schedules with host zone, limits, pause, and zero host cron controls (M4B.6)', async () => {
+  const { renderSchedulesView } = await import('../client/views/schedules.js');
+  const doc = createFakeDocument();
+  let pausedId = '';
+  let pausedRev = '';
+
+  const elNode = renderSchedulesView(
+    doc as unknown as Document,
+    {
+      hostZone: 'Europe/Rome',
+      items: [
+        {
+          schedule: {
+            id: 'sched-mon',
+            revision: 'sched:sched-mon:2:bbbb',
+            zone: 'Europe/Rome',
+            hour: 8,
+            minute: 0,
+            weekdays: [1],
+            mountId: '/mnt/backup',
+            backupBytes: '10000000000',
+            status: 'armed',
+          },
+          status: {
+            state: 'completed',
+            label: 'Completed',
+            intendedDate: '2026-12-21',
+            runId: 'rep-1',
+          },
+          nextExpected: '2026-12-28 08:00 (Europe/Rome)',
+          hasReport: true,
+        },
+      ],
+    },
+    {
+      onPause: (id, revision) => {
+        pausedId = id;
+        pausedRev = revision;
+      },
+      onViewReport: () => {},
+      onCancelRun: () => {},
+    },
+  );
+
+  const text = elNode.textContent ?? '';
+  assert.match(text, /Europe\/Rome/);
+  assert.match(text, /2026-12-28 08:00/);
+  assert.match(text, /\/mnt\/backup/);
+  assert.match(text, /0 model calls|local report/i);
+  assert.match(text, /tilde schedule install/i);
+
+  // Must NEVER expose arm/install/trigger/remove buttons in browser UI.
+  const buttons = Array.from(elNode.querySelectorAll('button'));
+  for (const btn of buttons) {
+    const action = btn.dataset?.action ?? '';
+    assert.notEqual(action, 'arm');
+    assert.notEqual(action, 'install');
+    assert.notEqual(action, 'trigger');
+    assert.notEqual(action, 'remove');
+  }
+
+  const pauseBtn = buttons.find((b) => b.dataset?.action === 'pause');
+  assert.ok(pauseBtn, 'Expected Pause button');
+  pauseBtn.dispatchEvent(new FakeEvent('click') as unknown as Event);
+  assert.equal(pausedId, 'sched-mon');
+  assert.equal(pausedRev, 'sched:sched-mon:2:bbbb');
+});

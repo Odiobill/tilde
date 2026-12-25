@@ -1,7 +1,14 @@
 import { probeWebService, SERVICE_HINT, webServiceOwns } from '../web-service.js';
 import { inspectExistingBridge } from './web.js';
 import os from 'node:os';
-import type { MachineProfile } from '@tilde/protocol';
+import {
+  checkCrontabPolicy,
+  createSystemCrontabRunner,
+  parseTildeCronMarkers,
+  readUserCrontab,
+  UserCronError,
+} from '@tilde/linux';
+import type { MachineProfile, SchedulesListResult } from '@tilde/protocol';
 import type { CliCommand } from '../args.js';
 import type { DaemonStatus } from '../autostart.js';
 import { DaemonRpcError } from '../client.js';
@@ -38,6 +45,19 @@ export interface DoctorReport {
     revision?: string;
     byteLength?: number;
     profileConflicts?: number;
+  };
+  schedules?: {
+    cronAvailable: boolean;
+    cronError?: string;
+    hostZone?: string;
+    armedCount: number;
+    issues: Array<{
+      kind: 'orphaned' | 'missing' | 'edited' | 'duplicate' | 'unverified';
+      bindingId?: string;
+      scheduleId?: string;
+      detail: string;
+    }>;
+    note: string;
   };
   profile?: MachineProfile;
 }
@@ -163,6 +183,7 @@ export async function collectDoctorReport(ctx: CliContext): Promise<DoctorReport
   };
   let profile: MachineProfile | undefined;
   let memory: DoctorReport['memory'];
+  let schedules: DoctorReport['schedules'];
 
   let client;
   try {
@@ -177,7 +198,7 @@ export async function collectDoctorReport(ctx: CliContext): Promise<DoctorReport
   }
 
   try {
-    const [healthRes, piAuthRes, providersRes, configRes, profileRes, memoryRes] =
+    const [healthRes, piAuthRes, providersRes, configRes, profileRes, memoryRes, schedulesRes] =
       await Promise.allSettled([
         client.call('health', undefined),
         client.call('auth.detectPi', undefined),
@@ -185,6 +206,7 @@ export async function collectDoctorReport(ctx: CliContext): Promise<DoctorReport
         client.call('config.get', undefined),
         client.call('profile.refresh', undefined),
         client.call('memory.get', undefined),
+        client.call('schedules.list', undefined),
       ]);
 
     const manager: DaemonStatus['manager'] = systemd.unitActive ? 'systemd' : 'spawned';
@@ -250,6 +272,9 @@ export async function collectDoctorReport(ctx: CliContext): Promise<DoctorReport
           : {}),
       };
     }
+    const schedulesData: SchedulesListResult | undefined =
+      schedulesRes.status === 'fulfilled' ? schedulesRes.value : undefined;
+    schedules = await inspectUserCronSchedules(ctx.env, schedulesData);
   } finally {
     client.close();
   }
@@ -262,7 +287,127 @@ export async function collectDoctorReport(ctx: CliContext): Promise<DoctorReport
     auth,
     privilege,
     ...(memory !== undefined ? { memory } : {}),
+    ...(schedules !== undefined ? { schedules } : {}),
     ...(profile !== undefined ? { profile } : {}),
+  };
+}
+
+async function inspectUserCronSchedules(
+  env: NodeJS.ProcessEnv,
+  schedulesData: SchedulesListResult | undefined,
+): Promise<NonNullable<DoctorReport['schedules']>> {
+  const issues: NonNullable<DoctorReport['schedules']>['issues'] = [];
+  const armedItems = (schedulesData?.items ?? []).filter(
+    (item) => item.schedule.status === 'armed' && item.activeBinding,
+  );
+  const note =
+    'User cron is optional; missing cron disables scheduled reports only and does not affect interactive use. An installed crontab entry is distinct from proof that the cron daemon is running.';
+
+  let crontabText: string;
+  try {
+    crontabText = await readUserCrontab(createSystemCrontabRunner(env));
+  } catch (err) {
+    if (err instanceof UserCronError && (err.code === 'CRON_MISSING' || err.code === 'CRON_DENIED')) {
+      for (const item of armedItems) {
+        issues.push({
+          kind: 'unverified',
+          scheduleId: item.schedule.id,
+          bindingId: item.activeBinding!.id,
+          detail: `Armed schedule ${item.schedule.id} cannot be verified because user crontab is unavailable`,
+        });
+      }
+      return {
+        cronAvailable: false,
+        cronError: err.message,
+        ...(schedulesData?.hostZone ? { hostZone: schedulesData.hostZone } : {}),
+        armedCount: armedItems.length,
+        issues,
+        note,
+      };
+    }
+    return {
+      cronAvailable: false,
+      cronError: errorMessage(err),
+      ...(schedulesData?.hostZone ? { hostZone: schedulesData.hostZone } : {}),
+      armedCount: armedItems.length,
+      issues,
+      note,
+    };
+  }
+
+  try {
+    checkCrontabPolicy(crontabText);
+  } catch (err) {
+    issues.push({
+      kind: 'unverified',
+      detail: errorMessage(err),
+    });
+  }
+
+  const parsed = parseTildeCronMarkers(crontabText);
+  const armedByBindingId = new Map(
+    armedItems.map((item) => [item.activeBinding!.id, item]),
+  );
+
+  const markerCounts = new Map<string, number>();
+  for (const m of parsed.markers) {
+    markerCounts.set(m.bindingId, (markerCounts.get(m.bindingId) ?? 0) + 1);
+  }
+  for (const [bindingId, count] of markerCounts.entries()) {
+    if (count > 1) {
+      issues.push({
+        kind: 'duplicate',
+        bindingId,
+        detail: `Duplicate crontab marker for binding ${bindingId} (${count} occurrences)`,
+      });
+    }
+  }
+  for (const unmarked of parsed.unmarkedScheduleRuns) {
+    issues.push({
+      kind: 'duplicate',
+      bindingId: unmarked.bindingId,
+      detail: `Unmarked crontab command references binding ${unmarked.bindingId} on line ${unmarked.lineNumber}`,
+    });
+  }
+
+  for (const m of parsed.markers) {
+    const matched = armedByBindingId.get(m.bindingId);
+    if (!matched) {
+      issues.push({
+        kind: 'orphaned',
+        bindingId: m.bindingId,
+        detail: `Crontab marker for binding ${m.bindingId} has no matching armed schedule`,
+      });
+      continue;
+    }
+    const expectedLine = matched.activeBinding?.cronLine;
+    if (expectedLine && m.commandLine !== expectedLine) {
+      issues.push({
+        kind: 'edited',
+        scheduleId: matched.schedule.id,
+        bindingId: m.bindingId,
+        detail: `Crontab command for schedule ${matched.schedule.id} differs from the reviewed binding`,
+      });
+    }
+  }
+
+  for (const [bindingId, item] of armedByBindingId.entries()) {
+    if (!markerCounts.has(bindingId)) {
+      issues.push({
+        kind: 'missing',
+        scheduleId: item.schedule.id,
+        bindingId,
+        detail: `Armed schedule ${item.schedule.id} is missing its crontab entry for binding ${bindingId}`,
+      });
+    }
+  }
+
+  return {
+    cronAvailable: true,
+    ...(schedulesData?.hostZone ? { hostZone: schedulesData.hostZone } : {}),
+    armedCount: armedItems.length,
+    issues,
+    note,
   };
 }
 
@@ -394,6 +539,24 @@ function formatDoctorReport(ctx: CliContext, report: DoctorReport): string {
     lines.push(
       `  ${ctx.style.muted('Context note: disabling shared memory in a chat omits memory.md and memory tools for future turns without sandboxing user tools or retracting earlier messages; backups may retain old notes.')}`,
     );
+  }
+
+  if (report.schedules) {
+    lines.push('');
+    lines.push(ctx.style.bold('Scheduled reports (optional user cron)'));
+    if (report.schedules.cronAvailable) {
+      lines.push(
+        `  ${ok} User crontab accessible · armed schedules: ${report.schedules.armedCount}${report.schedules.hostZone ? ` · host zone: ${report.schedules.hostZone}` : ''}`,
+      );
+    } else {
+      lines.push(
+        `  ${warn} User crontab unavailable (${report.schedules.cronError ?? 'missing'}) — interactive features remain unaffected`,
+      );
+    }
+    for (const issue of report.schedules.issues) {
+      lines.push(`  ${warn} [${issue.kind}] ${issue.detail}`);
+    }
+    lines.push(`  ${ctx.style.muted(report.schedules.note)}`);
   }
 
   return lines.join('\n');

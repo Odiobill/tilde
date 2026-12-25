@@ -468,4 +468,96 @@ describe('checkSnapshot and restoreSnapshot', () => {
     assert.equal(c2.rev_seq, 3);
     assert.equal(c2.context_revision, 'ctx:2:3:bbbb');
   });
+
+  it('backs up schedule definitions and history without cron bindings and restores schedules paused (M4B.6)', async () => {
+    const { root: srcRoot, paths: srcPaths } = await makeEnv('tilde-sched-bak-src-');
+    await fs.mkdir(srcPaths.dataDir, { recursive: true, mode: 0o700 });
+    await fs.mkdir(srcPaths.configDir, { recursive: true, mode: 0o700 });
+
+    const wsDb = new DatabaseSync(srcPaths.workspaceDbPath);
+    wsDb.exec(`
+      CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+      INSERT INTO schema_meta VALUES ('schema_version', '12');
+      CREATE TABLE schedules (
+        id TEXT PRIMARY KEY, status TEXT NOT NULL, zone TEXT NOT NULL,
+        hour INTEGER NOT NULL, minute INTEGER NOT NULL, weekdays_json TEXT NOT NULL,
+        report_kind TEXT NOT NULL, mount_id TEXT NOT NULL, backup_bytes TEXT NOT NULL,
+        interpretation_json TEXT, rev_seq INTEGER NOT NULL, revision TEXT NOT NULL,
+        pause_reason TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      ) STRICT;
+      INSERT INTO schedules VALUES (
+        'sched-1', 'armed', 'Europe/Rome', 8, 0, '[1]', 'disk_headroom', '/mnt/backup',
+        '1000000', NULL, 2, 'sched:sched-1:2:aaaa', NULL,
+        '2026-12-20T08:00:00.000Z', '2026-12-21T08:00:00.000Z'
+      );
+      CREATE TABLE schedule_bindings (
+        id TEXT PRIMARY KEY, schedule_id TEXT NOT NULL, revision TEXT NOT NULL,
+        installation_id TEXT NOT NULL, launcher_path TEXT, cron_line TEXT,
+        state TEXT NOT NULL, created_at TEXT NOT NULL, armed_at TEXT, disarmed_at TEXT
+      ) STRICT;
+      INSERT INTO schedule_bindings VALUES (
+        '7b62e901d4ab42669dd6d6212e3b92ce', 'sched-1', 'sched:sched-1:2:aaaa', 'inst-1',
+        '/home/example/.local/bin/tilde', '0 8 * * 1 ...', 'armed',
+        '2026-12-20T08:00:00.000Z', '2026-12-20T08:05:00.000Z', NULL
+      );
+      CREATE TABLE schedule_occurrences (
+        schedule_id TEXT NOT NULL, intended_date TEXT NOT NULL, occurrence_key TEXT NOT NULL UNIQUE,
+        run_id TEXT NOT NULL UNIQUE, request_id TEXT NOT NULL UNIQUE, binding_id TEXT,
+        schedule_revision TEXT NOT NULL, zone TEXT NOT NULL, status TEXT NOT NULL,
+        refusal_code TEXT, refusal_reason TEXT, dispatch_intent_at TEXT,
+        model_dispatched INTEGER NOT NULL DEFAULT 0, report_json TEXT,
+        started_at TEXT, updated_at TEXT NOT NULL, completed_at TEXT,
+        PRIMARY KEY (schedule_id, intended_date)
+      ) STRICT;
+      INSERT INTO schedule_occurrences VALUES (
+        'sched-1', '2026-12-21', 'sched-1:2026-12-21', 'rep-1', 'schedreq:sched-1:2026-12-21',
+        '7b62e901d4ab42669dd6d6212e3b92ce', 'sched:sched-1:2:aaaa', 'Europe/Rome', 'completed',
+        NULL, NULL, NULL, 0, '{"status":"ok"}',
+        '2026-12-21T07:00:00.000Z', '2026-12-21T07:00:01.000Z', '2026-12-21T07:00:01.000Z'
+      );
+    `);
+    wsDb.close();
+    await fs.chmod(srcPaths.workspaceDbPath, 0o600);
+    await fs.writeFile(
+      srcPaths.workspaceManifestPath,
+      JSON.stringify({
+        version: 1,
+        expectedSchema: 12,
+        phase: 'ready',
+        operationId: 'op-sched-1',
+        createdAt: '2026-12-21T08:00:00.000Z',
+        updatedAt: '2026-12-21T08:00:00.000Z',
+      }),
+      { mode: 0o600 },
+    );
+
+    const snap = path.join(srcRoot, 'sched-backup');
+    await captureSnapshot(srcPaths, snap, 'backup');
+
+    // Verify backup archive itself has zero schedule_bindings while preserving schedule & history
+    const snapDb = new DatabaseSync(path.join(snap, 'data', 'workspace.sqlite'), { readOnly: true });
+    const snapBindings = snapDb.prepare('SELECT COUNT(*) as c FROM schedule_bindings').get() as { c: number };
+    const snapOccs = snapDb.prepare('SELECT COUNT(*) as c FROM schedule_occurrences').get() as { c: number };
+    snapDb.close();
+    assert.equal(snapBindings.c, 0);
+    assert.equal(snapOccs.c, 1);
+
+    // Restore and confirm schedule is paused and disarmed with history retained
+    const { paths: dstPaths } = await makeEnv('tilde-sched-bak-dst-');
+    await restoreSnapshot(snap, dstPaths);
+
+    const restoredDb = new DatabaseSync(dstPaths.workspaceDbPath, { readOnly: true });
+    const sRow = restoredDb
+      .prepare('SELECT status, pause_reason, revision FROM schedules WHERE id = ?')
+      .get('sched-1') as { status: string; pause_reason: string; revision: string };
+    const bCount = restoredDb.prepare('SELECT COUNT(*) as c FROM schedule_bindings').get() as { c: number };
+    const oCount = restoredDb.prepare('SELECT COUNT(*) as c FROM schedule_occurrences').get() as { c: number };
+    restoredDb.close();
+
+    assert.equal(sRow.status, 'paused');
+    assert.equal(sRow.pause_reason, 'restored');
+    assert.notEqual(sRow.revision, 'sched:sched-1:2:aaaa');
+    assert.equal(bCount.c, 0);
+    assert.equal(oCount.c, 1);
+  });
 });

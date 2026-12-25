@@ -1578,6 +1578,27 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
       const bindingId = requireNonEmptyString(obj, 'bindingId', 'schedules.trigger');
       return await deps.engine.triggerSchedule(bindingId);
     },
+    'schedules.list': async (params) => {
+      optionalParamsObject(params, 'schedules.list');
+      return deps.engine.listSchedules();
+    },
+    'schedules.show': async (params) => {
+      const obj = requiredParamsObject(params, 'schedules.show');
+      const id = requireNonEmptyString(obj, 'id', 'schedules.show');
+      return deps.engine.showSchedule(id);
+    },
+    'schedules.pause': async (params) => {
+      const obj = requiredParamsObject(params, 'schedules.pause');
+      const id = requireNonEmptyString(obj, 'id', 'schedules.pause');
+      const expectedRevision = requireNonEmptyString(obj, 'expectedRevision', 'schedules.pause');
+      return deps.engine.pauseSchedule({ id, expectedRevision });
+    },
+    'schedules.remove': async (params) => {
+      const obj = requiredParamsObject(params, 'schedules.remove');
+      const id = requireNonEmptyString(obj, 'id', 'schedules.remove');
+      const expectedRevision = requireNonEmptyString(obj, 'expectedRevision', 'schedules.remove');
+      return deps.engine.removeSchedule({ id, expectedRevision });
+    },
   };
 
   const methodHandlers = new Map<string, RpcMethodHandler>(Object.entries(handlers));

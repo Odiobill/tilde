@@ -8,8 +8,10 @@ import {
 import {
   createSystemCrontabRunner,
   guideCrontabInstall,
+  readUserCrontab,
   renderCron,
   validateLauncherExecutable,
+  verifyCronEntryRemoved,
   type CrontabRunner,
 } from '@tilde/linux';
 import {
@@ -294,8 +296,167 @@ export async function runScheduleCommand(
     }
   }
 
+  if (cmd.action === 'list') {
+    const client = await ctx.connect();
+    try {
+      const result = await client.call('schedules.list', undefined);
+      if (cmd.json) {
+        ctx.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+        return ExitCode.Ok;
+      }
+      ctx.stdout.write(`Host time zone: ${result.hostZone}\n`);
+      if (result.items.length === 0) {
+        ctx.stdout.write('No schedules configured.\n');
+        return ExitCode.Ok;
+      }
+      for (const item of result.items) {
+        const s = item.schedule;
+        const nextStr = item.nextExpected ? ` | next: ${item.nextExpected}` : '';
+        const modeStr = s.interpretation
+          ? ` | model: ${s.interpretation.destination.providerId}/${s.interpretation.destination.modelId}`
+          : ' | local (0 model calls)';
+        ctx.stdout.write(
+          `- ${s.id} [${s.status ?? 'disabled'} / ${item.status.label}] ${describeCadence(s)} | ${s.mountId} (${formatDecimalBytes(s.backupBytes)})${nextStr}${modeStr}\n`,
+        );
+      }
+      return ExitCode.Ok;
+    } finally {
+      client.close();
+    }
+  }
+
+  if (cmd.action === 'show') {
+    const client = await ctx.connect();
+    try {
+      const detail = await client.call('schedules.show', { id: cmd.target! });
+      if (cmd.json) {
+        ctx.stdout.write(`${JSON.stringify(detail, null, 2)}\n`);
+        return ExitCode.Ok;
+      }
+      writeSchedulePreview(ctx, detail.view.schedule, {
+        nextExpectedText: detail.view.nextExpected,
+      });
+      ctx.stdout.write(`Observed state: ${detail.view.status.label}\n`);
+      if (detail.occurrences.length > 0) {
+        ctx.stdout.write('\nRecent occurrences:\n');
+        for (const occ of detail.occurrences.slice(0, 10)) {
+          ctx.stdout.write(
+            `  - ${occ.intendedDate} [${occ.status}] (${occ.runId})${occ.report ? ` — ${occ.report.summary}` : occ.refusalReason ? ` — ${occ.refusalReason}` : ''}\n`,
+          );
+        }
+      }
+      if (detail.attempts.length > 0) {
+        ctx.stdout.write('\nRecent attempts:\n');
+        for (const att of detail.attempts.slice(0, 10)) {
+          ctx.stdout.write(
+            `  - ${att.observedAt} [${att.outcome}${att.code ? `:${att.code}` : ''}] ${att.summary}\n`,
+          );
+        }
+      }
+      return ExitCode.Ok;
+    } finally {
+      client.close();
+    }
+  }
+
+  if (cmd.action === 'pause') {
+    const client = await ctx.connect();
+    try {
+      const shown = await client.call('schedules.show', { id: cmd.target! });
+      const paused = await client.call('schedules.pause', {
+        id: shown.view.schedule.id,
+        expectedRevision: shown.view.schedule.revision,
+      });
+      if (cmd.json) {
+        ctx.stdout.write(`${JSON.stringify(paused)}\n`);
+      } else {
+        ctx.stdout.write(
+          `Schedule ${paused.id} paused (revision ${paused.revision}). New cron triggers will be refused while history remains visible.\n`,
+        );
+      }
+      return ExitCode.Ok;
+    } finally {
+      client.close();
+    }
+  }
+
+  if (cmd.action === 'remove') {
+    if (!hasInteractiveTty(ctx.stdin, ctx.stdout)) {
+      ctx.stderr.write(
+        `${ctx.errStyle.accent('tilde:')} schedule remove requires an interactive host terminal (TTY).\n`,
+      );
+      return ExitCode.Error;
+    }
+    const uid =
+      options?.uid ?? (typeof process.getuid === 'function' ? process.getuid() : -1);
+    if (uid === 0) {
+      ctx.stderr.write(
+        `${ctx.errStyle.accent('tilde:')} Refusing to manage root crontab; run as your normal non-root Linux user.\n`,
+      );
+      return ExitCode.Error;
+    }
+
+    const client = await ctx.connect();
+    try {
+      const shown = await client.call('schedules.show', { id: cmd.target! });
+      const sched = shown.view.schedule;
+      const binding = shown.view.activeBinding ?? shown.bindings[0];
+      const io = { input: ctx.stdin, output: ctx.stdout, style: ctx.style };
+      const confirmed = await confirmInteractiveTty(
+        io,
+        `Disarm and remove schedule ${sched.id} (history will be retained)?`,
+      );
+      if (!confirmed) {
+        ctx.stdout.write('Cancelled.\n');
+        return ExitCode.Ok;
+      }
+
+      // Disarm first on the daemon before touching user crontab.
+      const removed = await client.call('schedules.remove', {
+        id: sched.id,
+        expectedRevision: sched.revision,
+      });
+
+      const targetBinding = removed.disarmedBinding ?? binding;
+      if (targetBinding && targetBinding.cronLine) {
+        const runner = options?.cronRunner ?? createSystemCrontabRunner(ctx.env);
+        const before = await readUserCrontab(runner);
+        const block = `# tilde schedule ${targetBinding.id}\n${targetBinding.cronLine}`;
+        if (before.includes(block)) {
+          ctx.stdout.write(
+            `\nOpening crontab -e. Remove ONLY these exact two lines:\n${block}\n`,
+          );
+          const editRes = await runner.edit();
+          if (editRes.exitCode !== 0) {
+            ctx.stderr.write(
+              `${ctx.errStyle.accent('tilde:')} Schedule ${sched.id} is already disarmed, but crontab -e exited with code ${editRes.exitCode}; remove the entry manually.\n`,
+            );
+            return ExitCode.Error;
+          }
+          const after = await readUserCrontab(runner);
+          verifyCronEntryRemoved(before, after, block);
+        }
+      }
+
+      if (cmd.json) {
+        ctx.stdout.write(`${JSON.stringify(removed)}\n`);
+      } else {
+        ctx.stdout.write(
+          `Schedule ${sched.id} disarmed and removed (report history retained).\n`,
+        );
+      }
+      return ExitCode.Ok;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      ctx.stderr.write(`${ctx.errStyle.accent('tilde:')} ${message}\n`);
+      return ExitCode.Error;
+    } finally {
+      client.close();
+    }
+  }
+
   ctx.stderr.write(
-    `${ctx.errStyle.accent('tilde:')} schedule ${cmd.action} is not yet implemented in this milestone slice.\n`,
+    `${ctx.errStyle.accent('tilde:')} Unknown schedule action "${String(cmd.action)}".\n`,
   );
-  return ExitCode.Error;
+  return ExitCode.Usage;
 }

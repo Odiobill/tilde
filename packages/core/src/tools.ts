@@ -25,6 +25,8 @@ import type {
   PlanCheckPayload,
   PlanStatus,
   PlanStep,
+  Schedule,
+  ScheduleDefinitionInput,
   SkillRef,
 } from '@tilde/protocol';
 import { Type } from 'typebox';
@@ -70,6 +72,7 @@ export interface TildeToolsDeps {
     ref: SkillRef,
     reference?: string,
   ) => Promise<{ text: string; name: string; digest: string; reference?: string }>;
+  proposeSchedule?: (definition: ScheduleDefinitionInput) => Promise<Schedule>;
   assertDispatchContext?: (conversationId: string) => Promise<void>;
   planStore: PlanStore;
   getProfile: () => Promise<MachineProfile>;
@@ -576,6 +579,63 @@ export function createTildeToolsExtension(deps: TildeToolsDeps): Extension {
     },
   });
 
+  const proposeScheduleParameters = Type.Object({
+    hour: Type.Integer({ minimum: 0, maximum: 23, description: 'Host-local hour (0–23).' }),
+    minute: Type.Integer({ minimum: 0, maximum: 59, description: 'Host-local minute (0–59).' }),
+    weekdays: Type.Array(Type.Integer({ minimum: 0, maximum: 6 }), {
+      minItems: 1,
+      maxItems: 7,
+      description: 'Unique weekdays (0=Sun through 6=Sat; all 7 for daily).',
+    }),
+    mountId: Type.String({ description: 'Validated host mount point (e.g. /mnt/backup).' }),
+    backupBytes: Type.String({ description: 'Positive base-10 integer string for expected backup bytes.' }),
+  });
+
+  const proposeSchedule = defineTool({
+    name: 'propose_schedule',
+    description:
+      'Draft a disabled scheduled disk headroom report definition for user review. Never edits crontab, never arms or enables cron, and never runs commands.',
+    parameters: proposeScheduleParameters,
+    async execute(args) {
+      if (!deps.proposeSchedule) {
+        return toolError('Schedule proposals are unavailable.', 'SCHEDULES_UNAVAILABLE');
+      }
+      try {
+        const proposed = await deps.proposeSchedule({
+          hour: args.hour,
+          minute: args.minute,
+          weekdays: args.weekdays,
+          mountId: args.mountId,
+          backupBytes: args.backupBytes,
+        });
+        return {
+          output: [
+            {
+              type: 'text',
+              text: [
+                `Created disabled schedule proposal ${proposed.id} (revision ${proposed.revision}).`,
+                `Host time zone: ${proposed.zone}. Mount: ${proposed.mountId}. Expected backup bytes: ${proposed.backupBytes}.`,
+                `Default mode: deterministic local disk report (0 model calls).`,
+                `To review and arm via user cron, the owner must run in an interactive host terminal: tilde schedule install ${proposed.id}`,
+              ].join('\n'),
+            },
+          ],
+          details: {
+            scheduleId: proposed.id,
+            revision: proposed.revision,
+            status: proposed.status ?? 'disabled',
+          },
+        };
+      } catch (err) {
+        const code =
+          typeof err === 'object' && err !== null && typeof (err as { code?: unknown }).code === 'string'
+            ? (err as { code: string }).code
+            : 'SCHEDULE_PROPOSE_FAILED';
+        return toolError(errorMessage(err), code);
+      }
+    },
+  });
+
   const tools: ToolRegistration[] = [
     shellRun,
     fileRead,
@@ -585,6 +645,7 @@ export function createTildeToolsExtension(deps: TildeToolsDeps): Extension {
     memoryRead,
     memoryAppend,
     skillLoad,
+    proposeSchedule,
     proposePlan as unknown as ToolRegistration,
   ];
 

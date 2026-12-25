@@ -17,9 +17,12 @@ import type {
   SchedulePauseReason,
   ScheduleStatus,
   SchedulesArmParams,
+  SchedulesPauseParams,
   SchedulesPrepareParams,
   SchedulesPrepareResult,
   SchedulesProposeParams,
+  SchedulesRemoveParams,
+  SchedulesRemoveResult,
   SchedulesTriggerResult,
 } from '@tilde/protocol';
 import {
@@ -80,6 +83,8 @@ export interface ScheduleStore {
   propose(params: SchedulesProposeParams): Promise<Schedule>;
   prepare(params: SchedulesPrepareParams): Promise<SchedulesPrepareResult>;
   arm(params: SchedulesArmParams): Promise<Schedule>;
+  pause(params: SchedulesPauseParams): Schedule;
+  remove(params: SchedulesRemoveParams): SchedulesRemoveResult;
   trigger(bindingId: string): Promise<SchedulesTriggerResult>;
   get(id: string): Schedule | undefined;
   list(): Schedule[];
@@ -624,6 +629,96 @@ export function createScheduleStore(options: CreateScheduleStoreOptions): Schedu
           .prepare(`SELECT * FROM schedules WHERE id = ?`)
           .get(schedule.id) as unknown as RawScheduleRow;
         return rowToSchedule(armedRow);
+      });
+    },
+
+    pause(params: SchedulesPauseParams): Schedule {
+      const nowIso = nowFn().toISOString();
+      return workspace.transaction((db) => {
+        const existing = db
+          .prepare(`SELECT * FROM schedules WHERE id = ?`)
+          .get(params.id) as RawScheduleRow | undefined;
+        if (!existing || existing.status === 'removed') {
+          throw new ScheduleError('SCHEDULE_NOT_FOUND', `Schedule "${params.id}" does not exist`);
+        }
+        if (existing.revision !== params.expectedRevision) {
+          throw new ScheduleError(
+            'REVISION_CONFLICT',
+            `Schedule "${params.id}" changed concurrently before pause`,
+            { currentRevision: existing.revision },
+          );
+        }
+        const nextSeq = existing.rev_seq + 1;
+        const nextRev = nextScheduleRevision(existing.id, nextSeq);
+        db.prepare(
+          `UPDATE schedules
+           SET status = 'paused',
+               pause_reason = 'user_paused',
+               rev_seq = ?,
+               revision = ?,
+               updated_at = ?
+           WHERE id = ?`,
+        ).run(nextSeq, nextRev, nowIso, existing.id);
+        db.prepare(
+          `UPDATE schedule_bindings
+           SET state = 'disarmed', disarmed_at = ?
+           WHERE schedule_id = ? AND state IN ('prepared', 'armed')`,
+        ).run(nowIso, existing.id);
+        const updated = db
+          .prepare(`SELECT * FROM schedules WHERE id = ?`)
+          .get(existing.id) as unknown as RawScheduleRow;
+        return rowToSchedule(updated);
+      });
+    },
+
+    remove(params: SchedulesRemoveParams): SchedulesRemoveResult {
+      const nowIso = nowFn().toISOString();
+      return workspace.transaction((db) => {
+        const existing = db
+          .prepare(`SELECT * FROM schedules WHERE id = ?`)
+          .get(params.id) as RawScheduleRow | undefined;
+        if (!existing || existing.status === 'removed') {
+          throw new ScheduleError('SCHEDULE_NOT_FOUND', `Schedule "${params.id}" does not exist`);
+        }
+        if (existing.revision !== params.expectedRevision) {
+          throw new ScheduleError(
+            'REVISION_CONFLICT',
+            `Schedule "${params.id}" changed concurrently before removal`,
+            { currentRevision: existing.revision },
+          );
+        }
+        const activeBindingRow = db
+          .prepare(
+            `SELECT * FROM schedule_bindings
+             WHERE schedule_id = ? AND state = 'armed'
+             ORDER BY armed_at DESC LIMIT 1`,
+          )
+          .get(existing.id) as RawBindingRow | undefined;
+
+        const nextSeq = existing.rev_seq + 1;
+        const nextRev = nextScheduleRevision(existing.id, nextSeq);
+        db.prepare(
+          `UPDATE schedules
+           SET status = 'removed',
+               pause_reason = 'removed',
+               rev_seq = ?,
+               revision = ?,
+               updated_at = ?
+           WHERE id = ?`,
+        ).run(nextSeq, nextRev, nowIso, existing.id);
+        db.prepare(
+          `UPDATE schedule_bindings
+           SET state = 'removed', disarmed_at = COALESCE(disarmed_at, ?)
+           WHERE schedule_id = ? AND state != 'removed'`,
+        ).run(nowIso, existing.id);
+        const updated = db
+          .prepare(`SELECT * FROM schedules WHERE id = ?`)
+          .get(existing.id) as unknown as RawScheduleRow;
+        return {
+          ok: true,
+          schedule: rowToSchedule(updated),
+          ...(activeBindingRow ? { disarmedBinding: rowToBinding(activeBindingRow) } : {}),
+        };
       });
     },
 

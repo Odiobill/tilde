@@ -129,6 +129,12 @@ if [ "$PRINT_UNIT" -eq 1 ]; then
   exit 0
 fi
 
+# Refuse installing as root so user services and user crontab operate only on a non-root account.
+if [ "$(id -u)" -eq 0 ] && [ "${TILDE_ALLOW_ROOT_INSTALL:-0}" != "1" ]; then
+  printf 'install.sh: refusing to install Tilde as root; run as your normal non-root Linux user.\n' >&2
+  exit 1
+fi
+
 # Refuse bypassing offline backup on populated legacy 0.2.x installations.
 TILDE_DATA_DIR=""
 TILDE_CONFIG_DIR=""

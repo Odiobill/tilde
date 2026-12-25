@@ -520,9 +520,28 @@ export async function captureSnapshot(
     const manifestFiles: SnapshotFileEntry[] = [];
     for (const item of allowlist) {
       const destPath = path.join(stagingDir, item.root, item.relativePath);
-      const { size, sha256 } = await copyFileNoFollow(item.srcPath, destPath, expectedUid);
+      let { size, sha256 } = await copyFileNoFollow(item.srcPath, destPath, expectedUid);
       if (item.isSqlite) {
-        checkpointAndVerifySqlite(destPath, `staged ${item.relativePath}`);
+        if (item.root === 'data' && item.relativePath === 'workspace.sqlite') {
+          // Strip host-local cron bindings from backups while preserving definitions and history.
+          const stagedDb = new DatabaseSync(destPath);
+          try {
+            const bindingsTable = stagedDb
+              .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schedule_bindings'`)
+              .get();
+            if (bindingsTable) {
+              stagedDb.exec('BEGIN IMMEDIATE; DELETE FROM schedule_bindings; COMMIT;');
+            }
+          } finally {
+            stagedDb.close();
+          }
+          checkpointAndVerifySqlite(destPath, `staged ${item.relativePath}`);
+          const strippedBuf = await fs.readFile(destPath);
+          size = strippedBuf.length;
+          sha256 = crypto.createHash('sha256').update(strippedBuf).digest('hex');
+        } else {
+          checkpointAndVerifySqlite(destPath, `staged ${item.relativePath}`);
+        }
       }
       manifestFiles.push({
         root: item.root,

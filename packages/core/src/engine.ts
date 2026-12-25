@@ -85,10 +85,16 @@ import {
   type PlansPageParams,
   type RuntimePaths,
   type Schedule,
+  type ScheduleView,
   type SchedulesArmParams,
+  type SchedulesListResult,
+  type SchedulesPauseParams,
   type SchedulesPrepareParams,
   type SchedulesPrepareResult,
   type SchedulesProposeParams,
+  type SchedulesRemoveParams,
+  type SchedulesRemoveResult,
+  type SchedulesShowResult,
   type SchedulesTriggerResult,
   type SkillBundle,
   type SkillDraft,
@@ -191,6 +197,11 @@ import {
   TaskNotFoundError,
   type TaskAcknowledgementStore,
 } from './task-evidence.js';
+import {
+  formatLocalDateTime,
+  nextExpected,
+  resolveHostTimeZone,
+} from './occurrences.js';
 import {
   createReportRunner,
   type ReportRunner,
@@ -418,6 +429,10 @@ export interface TildeEngine {
   proposeSchedule(params: SchedulesProposeParams): Promise<Schedule>;
   prepareSchedule(params: SchedulesPrepareParams): Promise<SchedulesPrepareResult>;
   armSchedule(params: SchedulesArmParams): Promise<Schedule>;
+  listSchedules(): SchedulesListResult;
+  showSchedule(id: string): SchedulesShowResult;
+  pauseSchedule(params: SchedulesPauseParams): Schedule;
+  removeSchedule(params: SchedulesRemoveParams): SchedulesRemoveResult;
   triggerSchedule(bindingId: string): Promise<SchedulesTriggerResult>;
   getScheduleStore(): ScheduleStore;
   getReportRunner(): ReportRunner;
@@ -3127,6 +3142,9 @@ export async function createTildeEngine(
             ...(selectedSkillText !== undefined ? { selectedSkillText } : {}),
           };
         },
+        proposeSchedule: async (definition) => {
+          return await scheduleStore!.propose({ definition });
+        },
         loadSkillForConversation: async (conversationId, ref, reference) => {
           const { submissionId, persisted } = resolveActiveSubmission(conversationId);
           const liveEnabled = contextStore?.isSkillsEnabled(conversationId) ?? true;
@@ -4359,6 +4377,19 @@ export async function createTildeEngine(
 
     async cancelRun(conversationId: string): Promise<ConversationCancelResult> {
       const activeHarness = assertStarted();
+      if (conversationId.startsWith('schedule:')) {
+        const scheduleId = conversationId.slice('schedule:'.length);
+        const occs = reportRunner!.listOccurrences(scheduleId, 5);
+        let cancelledAny = false;
+        for (const occ of occs) {
+          if (occ.status === 'admitted' || occ.status === 'running') {
+            if (reportRunner!.cancelRun(occ.runId)) {
+              cancelledAny = true;
+            }
+          }
+        }
+        return { ok: true, cancelling: cancelledAny };
+      }
       const piId = parseConversationId(conversationId);
       if (piId === undefined) {
         throw new ConversationNotFoundError(conversationId);
@@ -4961,6 +4992,78 @@ export async function createTildeEngine(
     async armSchedule(params: SchedulesArmParams): Promise<Schedule> {
       assertStarted();
       return await scheduleStore!.arm(params);
+    },
+
+    listSchedules(): SchedulesListResult {
+      assertStarted();
+      const hostZone = options.scheduleHostZone ? options.scheduleHostZone() : resolveHostTimeZone();
+      const now = options.scheduleNow ? options.scheduleNow() : new Date();
+      scheduleStore!.pauseSchedulesForZoneChange(hostZone);
+      const schedules = scheduleStore!.list();
+      const items: ScheduleView[] = schedules.map((schedule) => {
+        const occs = reportRunner!.listOccurrences(schedule.id, 1);
+        const atts = reportRunner!.listAttempts(schedule.id, 1);
+        const activeBinding = scheduleStore!.getActiveBinding(schedule.id);
+        const status = reportRunner!.deriveObservedStatus(schedule.id, now);
+        const nextDate =
+          schedule.status === 'armed'
+            ? nextExpected(schedule, now, { hostZone })
+            : undefined;
+        return {
+          schedule,
+          status,
+          ...(nextDate ? { nextExpected: formatLocalDateTime(nextDate, schedule.zone) } : {}),
+          ...(activeBinding ? { activeBinding } : {}),
+          ...(occs[0] ? { latestOccurrence: occs[0] } : {}),
+          ...(atts[0] ? { latestAttempt: atts[0] } : {}),
+          hasReport: Boolean(occs[0]?.report),
+        };
+      });
+      return { hostZone, items };
+    },
+
+    showSchedule(id: string): SchedulesShowResult {
+      assertStarted();
+      const hostZone = options.scheduleHostZone ? options.scheduleHostZone() : resolveHostTimeZone();
+      const now = options.scheduleNow ? options.scheduleNow() : new Date();
+      scheduleStore!.pauseSchedulesForZoneChange(hostZone);
+      const schedule = scheduleStore!.get(id);
+      if (!schedule) {
+        throw new Error(`SCHEDULE_NOT_FOUND: Schedule "${id}" does not exist`);
+      }
+      const occurrences = reportRunner!.listOccurrences(id, 50);
+      const attempts = reportRunner!.listAttempts(id, 50);
+      const bindings = scheduleStore!.listBindings(id);
+      const activeBinding = scheduleStore!.getActiveBinding(id);
+      const status = reportRunner!.deriveObservedStatus(id, now);
+      const nextDate =
+        schedule.status === 'armed'
+          ? nextExpected(schedule, now, { hostZone })
+          : undefined;
+      return {
+        view: {
+          schedule,
+          status,
+          ...(nextDate ? { nextExpected: formatLocalDateTime(nextDate, schedule.zone) } : {}),
+          ...(activeBinding ? { activeBinding } : {}),
+          ...(occurrences[0] ? { latestOccurrence: occurrences[0] } : {}),
+          ...(attempts[0] ? { latestAttempt: attempts[0] } : {}),
+          hasReport: Boolean(occurrences[0]?.report),
+        },
+        occurrences,
+        attempts,
+        bindings,
+      };
+    },
+
+    pauseSchedule(params: SchedulesPauseParams): Schedule {
+      assertStarted();
+      return scheduleStore!.pause(params);
+    },
+
+    removeSchedule(params: SchedulesRemoveParams): SchedulesRemoveResult {
+      assertStarted();
+      return scheduleStore!.remove(params);
     },
 
     async triggerSchedule(bindingId: string): Promise<SchedulesTriggerResult> {

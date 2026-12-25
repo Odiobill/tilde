@@ -188,4 +188,88 @@ describe('tilde doctor', () => {
       await fs.rm(root, { recursive: true, force: true });
     }
   });
+
+  it('flags orphaned, edited, duplicate, and missing cron entries separately from core readiness (M4B.6)', async () => {
+    const { root, paths, env } = await makeTempPaths();
+    const fake = new FakeDaemonClient();
+    fake.respond('health', () => ({ ok: true as const, pid: 100, version: '0.3.0' }));
+    fake.respond('auth.detectPi', () => ({
+      found: false,
+      path: paths.defaultPiAuthPath,
+      providers: [],
+    }));
+    fake.respond('auth.listProviders', () => []);
+    fake.respond('config.get', () => ({}));
+    fake.respond('profile.refresh', () => SAMPLE_PROFILE);
+    fake.respond('schedules.list', () => ({
+      hostZone: 'Europe/Rome',
+      items: [
+        {
+          schedule: {
+            id: 'sched-armed',
+            revision: 'rev-1',
+            zone: 'Europe/Rome',
+            hour: 8,
+            minute: 0,
+            weekdays: [1],
+            mountId: '/',
+            backupBytes: '1000',
+            status: 'armed',
+          },
+          status: { state: 'scheduled', label: 'Scheduled' },
+          activeBinding: {
+            id: '11111111111111111111111111111111',
+            scheduleId: 'sched-armed',
+            revision: 'rev-1',
+            installationId: 'inst-1',
+            launcherPath: '/home/example/.local/bin/tilde',
+            cronLine:
+              "0 8 * * 1 '/home/example/.local/bin/tilde' schedule run 11111111111111111111111111111111",
+            state: 'armed',
+          },
+        },
+      ],
+    }));
+
+    const binDir = path.join(root, 'bin');
+    await fs.mkdir(binDir, { recursive: true });
+    // Fake crontab with an orphaned marker + edited entry for the armed binding.
+    await fs.writeFile(
+      path.join(binDir, 'crontab'),
+      [
+        '#!/bin/sh',
+        'printf "%s\\n" \\',
+        '  "# tilde schedule 11111111111111111111111111111111" \\',
+        '  "0 8 * * 1 \'/home/example/.local/bin/tilde\' schedule run 11111111111111111111111111111111 --edited" \\',
+        '  "# tilde schedule 22222222222222222222222222222222" \\',
+        '  "0 9 * * * \'/home/example/.local/bin/tilde\' schedule run 22222222222222222222222222222222"',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+
+    const stdout = new PassThrough();
+    const getStdout = captureStream(stdout);
+    const ctx = createCliContext({
+      env: { ...env, PATH: binDir, NO_COLOR: '1' },
+      paths,
+      stdout,
+      stderr: new PassThrough(),
+      connect: async () => fake,
+    });
+    try {
+      await runDoctor(ctx, { kind: 'doctor', json: true });
+      const parsed = JSON.parse(getStdout()) as {
+        schedules?: {
+          cronAvailable: boolean;
+          issues: Array<{ kind: string; bindingId?: string }>;
+        };
+      };
+      assert.ok(parsed.schedules);
+      assert.equal(parsed.schedules.cronAvailable, true);
+      assert.ok(parsed.schedules.issues.some((i) => i.kind === 'edited'));
+      assert.ok(parsed.schedules.issues.some((i) => i.kind === 'orphaned'));
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
 });

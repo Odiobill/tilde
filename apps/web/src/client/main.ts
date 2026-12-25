@@ -8,6 +8,7 @@ import type {
   MemoryRevisionDetail,
   MemoryRevisionMeta,
   PiAuthStatus,
+  SchedulesListResult,
   SkillOffer,
   SkillRef,
   SkillsShowResult,
@@ -633,6 +634,8 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
   const reviewedPlanRevisions = new Map<string, string>();
   const planReviewBlocked = new Map<string, string>();
   let taskCenterRows: TaskRow[] = [];
+  let schedulesData: SchedulesListResult | undefined;
+  let scheduleReportBanner: string | undefined;
   let taskCenterFilter: TaskCenterFilter = 'all';
   let taskCenterRefreshTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -1799,11 +1802,17 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
   const refreshTaskCenter = async (): Promise<void> => {
     if (destroyed || !capabilities.workspacePages) return;
     try {
-      const page = await transport.call('tasks.page', {
-        filter: taskCenterFilter === 'attention' ? 'attention' : 'all',
-      });
+      const [page, schedList] = await Promise.all([
+        transport.call('tasks.page', {
+          filter: taskCenterFilter === 'attention' ? 'attention' : 'all',
+        }),
+        transport.call('schedules.list', undefined).catch(() => undefined),
+      ]);
       if (destroyed) return;
       taskCenterRows = page.items;
+      if (schedList && Array.isArray(schedList.items) && typeof schedList.hostZone === 'string') {
+        schedulesData = schedList;
+      }
       renderWorkspaceSlot(store.getState());
     } catch {
       // Keep existing task center rows on transient refresh error.
@@ -2331,8 +2340,49 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
           onStopConversation: (convId) => {
             handleCancelConversation(convId);
           },
+          ...(schedulesData
+            ? {
+                schedules: schedulesData,
+                scheduleCallbacks: {
+                  onPause: (scheduleId, expectedRevision) => {
+                    void transport
+                      .call('schedules.pause', { id: scheduleId, expectedRevision })
+                      .then(() => refreshTaskCenter())
+                      .catch((err) => {
+                        if (!destroyed) {
+                          store.dispatch({ type: 'run_error_set', error: errorMessage(err) });
+                        }
+                      });
+                  },
+                  onViewReport: (scheduleId) => {
+                    void transport
+                      .call('schedules.show', { id: scheduleId })
+                      .then((detail) => {
+                        if (destroyed) return;
+                        const latest = detail.occurrences[0];
+                        scheduleReportBanner = latest?.report
+                          ? latest.report.summary
+                          : latest?.refusalReason ?? detail.view.status.label;
+                        renderWorkspaceSlot(store.getState());
+                      })
+                      .catch(() => undefined);
+                  },
+                  onCancelRun: (scheduleId) => {
+                    handleCancelConversation(`schedule:${scheduleId}`);
+                  },
+                },
+              }
+            : {}),
         }),
       );
+      if (scheduleReportBanner) {
+        railEl.appendChild(
+          el(doc, 'p', {
+            className: 'schedule-report-banner',
+            text: scheduleReportBanner,
+          }),
+        );
+      }
     }
     railSlot.appendChild(railEl);
     restoreFocusState(railSlot, railFocus);

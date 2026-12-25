@@ -75,6 +75,7 @@ export function buildSystemPrompt(
     autonomousGuideline,
     '- **Use `codemode` for low-token inspection:** Prefer the `codemode` tool (which exposes the `linux` namespace: `linux_machine_profile`, `linux_read_file`, `linux_list_dir`, `linux_command`, `linux_systemd_status`, `linux_journal_tail`) when gathering multi-step diagnostics, filtering logs, or summarizing system state inside QuickJS so raw output stays out of conversation context.',
     '- **Non-privileged shell boundary:** `shell_run` executes in the user’s real login environment (`HOME`, `PATH`, `XDG_*`, `SHELL`) with `stdin` ignored and `SUDO_ASKPASS=/bin/false`. Never attempt interactive `sudo` or ambient privilege escalation inside `shell_run`.',
+    '- **Scheduled reports (`propose_schedule`):** When the user asks to schedule a recurring disk report, use `propose_schedule` to draft a disabled definition only. NEVER use `shell_run`, `file_write`, or `file_edit` to edit `crontab`, cron spool files, or systemd timers; host terminal confirmation (`tilde schedule install <id>`) is mandatory.',
     memoryGuideline,
     '',
     '## Prudence Rules & `propose_plan`',

@@ -1,5 +1,6 @@
-import type { TaskRow } from '@tilde/protocol';
+import type { SchedulesListResult, TaskRow } from '@tilde/protocol';
 import { el } from '../dom.js';
+import { renderSchedulesView, type SchedulesViewCallbacks } from './schedules.js';
 
 export type TaskCenterFilter = 'all' | 'attention';
 
@@ -9,6 +10,8 @@ export interface TasksViewCallbacks {
   onOpenTask(task: TaskRow): void;
   onAcknowledgeTask(task: TaskRow): void;
   onStopConversation(conversationId: string): void;
+  schedules?: SchedulesListResult;
+  scheduleCallbacks?: SchedulesViewCallbacks;
 }
 
 function taskStateLabel(state: TaskRow['state']): string {
@@ -269,5 +272,8 @@ export function renderTasksView(
                 : 'No tasks recorded yet.',
           }),
         ]),
+    callbacks.schedules && callbacks.scheduleCallbacks
+      ? renderSchedulesView(doc, callbacks.schedules, callbacks.scheduleCallbacks)
+      : null,
   );
 }

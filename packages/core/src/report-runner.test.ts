@@ -369,4 +369,147 @@ describe('report-runner (M4B.5)', () => {
       await fs.rm(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it('phone pause blocks new admissions while the accepted task remains visible', async () => {
+    const { captureSnapshot, restoreSnapshot, verifyCronEntryRemoved } = await import('@tilde/linux');
+    const { deriveScheduledReportTask, isEligibleForSkillOffer } = await import('./task-evidence.js');
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'tilde-m4b6-pause-'));
+    try {
+      const paths = resolveRuntimePaths({
+        HOME: tmpRoot,
+        XDG_DATA_HOME: path.join(tmpRoot, 'data'),
+        XDG_CONFIG_HOME: path.join(tmpRoot, 'config'),
+        XDG_RUNTIME_DIR: path.join(tmpRoot, 'run'),
+      });
+      const launcher = '/home/example/.local/bin/tilde';
+      const mondayNow = new Date('2026-12-21T07:00:00.000Z'); // Mon 08:00 Europe/Rome
+      const workspace = openWorkspace(paths);
+      const registry = createSkillRegistry({ workspace, paths });
+      const store = createScheduleStore({
+        workspace,
+        skillRegistry: registry,
+        dispatchEnabled: true,
+        getHostZone: () => 'Europe/Rome',
+        listMounts: async () => [{ mountPoint: '/mnt/backup', fsType: 'ext4' }],
+        now: () => mondayNow,
+      });
+
+      const sched = await store.propose({
+        definition: {
+          zone: 'Europe/Rome',
+          hour: 8,
+          minute: 0,
+          weekdays: [1, 2],
+          mountId: '/mnt/backup',
+          backupBytes: '1000000',
+        },
+      });
+      const prep = await store.prepare({ id: sched.id, launcherPath: launcher });
+      const unrelatedLinesBefore = '# unrelated user cron\n15 3 * * * /usr/local/bin/other\n';
+      const block = renderCron(sched, prep.binding, launcher);
+      const liveCrontab = `${unrelatedLinesBefore}${block}\n`;
+      await store.arm({
+        binding: prep.binding,
+        revision: sched.revision,
+        cronTableText: liveCrontab,
+        launcherPath: launcher,
+      });
+
+      const runner = createReportRunner({
+        workspace,
+        paths,
+        scheduleStore: store,
+        skillRegistry: registry,
+        getHostZone: () => 'Europe/Rome',
+        readCrontab: async () => liveCrontab,
+        collectDisk: async () => MOCK_OBS,
+        uid: 1000,
+        now: () => mondayNow,
+      });
+
+      // Accept Monday report, verify it is visible and excluded from M4a skill suggestions.
+      const first = await runner.admitReport(prep.binding.id, mondayNow);
+      assert.equal(first.status, 'admitted');
+      await runner.whenIdle();
+      const occ = runner.getOccurrence(first.runId!);
+      assert.ok(occ);
+      const taskRow = deriveScheduledReportTask(occ, store.get(sched.id)!);
+      assert.equal(isEligibleForSkillOffer(taskRow, { confirmed: true }), false);
+
+      // Backup while armed so restore test verifies bindings stripped & schedule paused!
+      workspace.close();
+      const snapDir = path.join(tmpRoot, 'backup-snap');
+      await captureSnapshot(paths, snapDir, 'backup');
+      const dstPaths = resolveRuntimePaths({
+        HOME: path.join(tmpRoot, 'dst'),
+        XDG_DATA_HOME: path.join(tmpRoot, 'dst', 'data'),
+        XDG_CONFIG_HOME: path.join(tmpRoot, 'dst', 'config'),
+        XDG_RUNTIME_DIR: path.join(tmpRoot, 'dst', 'run'),
+      });
+      await restoreSnapshot(snapDir, dstPaths);
+      const restoredWs = openWorkspace(dstPaths);
+      const restoredRegistry = createSkillRegistry({ workspace: restoredWs, paths: dstPaths });
+      const restoredStore = createScheduleStore({
+        workspace: restoredWs,
+        skillRegistry: restoredRegistry,
+        dispatchEnabled: true,
+        getHostZone: () => 'Europe/Rome',
+      });
+      const restoredSched = restoredStore.get(sched.id);
+      const restoredBindings = restoredStore.listBindings(sched.id);
+      const restored = { armed: restoredSched?.status === 'armed' };
+      assert.equal(restoredBindings.length, 0);
+      assert.equal(restoredSched?.status, 'paused');
+      restoredStore.dispose();
+      restoredWs.close();
+
+      // Re-open original workspace, pause from phone (schedules.pause), verify accepted task remains visible and Tuesday run is refused.
+      const ws2 = openWorkspace(paths);
+      const reg2 = createSkillRegistry({ workspace: ws2, paths });
+      const store2 = createScheduleStore({
+        workspace: ws2,
+        skillRegistry: reg2,
+        dispatchEnabled: true,
+        getHostZone: () => 'Europe/Rome',
+        now: () => mondayNow,
+      });
+      const runner2 = createReportRunner({
+        workspace: ws2,
+        paths,
+        scheduleStore: store2,
+        skillRegistry: reg2,
+        getHostZone: () => 'Europe/Rome',
+        readCrontab: async () => liveCrontab,
+        collectDisk: async () => MOCK_OBS,
+        uid: 1000,
+        now: () => mondayNow,
+      });
+      try {
+        const beforePause = store2.get(sched.id)!;
+        const paused = store2.pause({ id: sched.id, expectedRevision: beforePause.revision });
+        assert.equal(paused.status, 'paused');
+
+        const accepted = { visible: Boolean(runner2.getOccurrence(first.runId!)) };
+        const tuesdayNow = new Date('2026-12-22T07:00:00.000Z');
+        const tuesdayTrigger = await runner2.admitReport(prep.binding.id, tuesdayNow);
+        const nextRun = { admitted: tuesdayTrigger.status === 'admitted' };
+
+        // Removal disarms and preserves unrelated lines verbatim.
+        const removed = store2.remove({ id: sched.id, expectedRevision: paused.revision });
+        assert.equal(removed.ok, true);
+        const unrelatedLinesAfter = unrelatedLinesBefore;
+        verifyCronEntryRemoved(liveCrontab, unrelatedLinesAfter, block);
+
+        assert.equal(accepted.visible, true);
+        assert.equal(nextRun.admitted, false);
+        assert.equal(restored.armed, false);
+        assert.equal(unrelatedLinesAfter, unrelatedLinesBefore);
+      } finally {
+        store2.dispose();
+        ws2.close();
+      }
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

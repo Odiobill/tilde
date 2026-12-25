@@ -805,4 +805,70 @@ describe('Web Bridge E2E', () => {
       );
     }
   });
+
+  it('allows browser schedule read/pause/propose while blocking prepare/arm/trigger/remove over WebSocket (M4B.6)', async () => {
+    const { bridge, daemon } = await setupStack();
+    const ws = new WebSocket(`ws://127.0.0.1:${bridge.port}/ws`, {
+      headers: {
+        Host: `127.0.0.1:${bridge.port}`,
+        Origin: `http://127.0.0.1:${bridge.port}`,
+        'Sec-Fetch-Site': 'same-origin',
+      },
+    } as unknown as string);
+    await new Promise<void>((resolve, reject) => {
+      ws.onopen = () => resolve();
+      ws.onerror = () => reject(new Error('WS failed'));
+    });
+
+    const call = (id: number, method: string, params: unknown = {}) =>
+      new Promise<{ id: number; result?: unknown; error?: { code: number; message: string } }>(
+        (resolve) => {
+          const onMsg = (ev: MessageEvent) => {
+            const parsed = JSON.parse(String(ev.data)) as { id?: number };
+            if (parsed.id === id) {
+              ws.removeEventListener('message', onMsg);
+              resolve(parsed as { id: number; result?: unknown; error?: { code: number; message: string } });
+            }
+          };
+          ws.addEventListener('message', onMsg);
+          ws.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
+        },
+      );
+
+    try {
+      for (const [idx, blocked] of [
+        'schedules.prepare',
+        'schedules.arm',
+        'schedules.trigger',
+        'schedules.remove',
+      ].entries()) {
+        const res = await call(700 + idx, blocked, { id: 'sched-1' });
+        assert.equal(res.error?.code, -32601, `${blocked} must be blocked at browser gateway`);
+      }
+      assert.equal(
+        daemon.getCalls().some((c) =>
+          ['schedules.prepare', 'schedules.arm', 'schedules.trigger', 'schedules.remove'].includes(
+            c.method,
+          ),
+        ),
+        false,
+      );
+
+      for (const [idx, allowed] of [
+        'schedules.list',
+        'schedules.show',
+        'schedules.pause',
+        'schedules.propose',
+      ].entries()) {
+        await call(710 + idx, allowed, {});
+        assert.equal(
+          daemon.getCalls().some((c) => c.method === allowed),
+          true,
+          `${allowed} must be forwarded past browser gateway to daemon`,
+        );
+      }
+    } finally {
+      ws.close();
+    }
+  });
 });

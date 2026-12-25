@@ -82,9 +82,15 @@ import type {
   Binding,
   Schedule,
   SchedulesArmParams,
+  SchedulesListResult,
+  SchedulesPauseParams,
   SchedulesPrepareParams,
   SchedulesPrepareResult,
   SchedulesProposeParams,
+  SchedulesRemoveParams,
+  SchedulesRemoveResult,
+  SchedulesShowParams,
+  SchedulesShowResult,
   SchedulesTriggerParams,
   SchedulesTriggerResult,
 } from './schedules.js';
@@ -416,6 +422,22 @@ export interface TildeRpcMethods {
     params: SchedulesTriggerParams;
     result: SchedulesTriggerResult;
   };
+  'schedules.list': {
+    params: undefined;
+    result: SchedulesListResult;
+  };
+  'schedules.show': {
+    params: SchedulesShowParams;
+    result: SchedulesShowResult;
+  };
+  'schedules.pause': {
+    params: SchedulesPauseParams;
+    result: Schedule;
+  };
+  'schedules.remove': {
+    params: SchedulesRemoveParams;
+    result: SchedulesRemoveResult;
+  };
   'events.subscribe': {
     params: { conversationId?: string; since?: Stamp } | undefined;
     result: {
@@ -498,6 +520,10 @@ export const RPC_METHOD_EXPOSURE: Readonly<Record<TildeRpcMethod, RpcExposure>> 
   'schedules.prepare': 'socket_only',
   'schedules.arm': 'socket_only',
   'schedules.trigger': 'socket_only',
+  'schedules.list': 'browser',
+  'schedules.show': 'browser',
+  'schedules.pause': 'browser',
+  'schedules.remove': 'socket_only',
   'events.subscribe': 'browser',
 });
 

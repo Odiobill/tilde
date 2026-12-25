@@ -202,3 +202,45 @@ export interface ScheduleObservedStatus {
   runId?: string;
   detail?: string;
 }
+
+export interface ScheduleView {
+  schedule: Schedule;
+  status: ScheduleObservedStatus;
+  nextExpected?: string;
+  activeBinding?: Binding;
+  latestOccurrence?: ScheduleOccurrence;
+  latestAttempt?: ScheduleAttemptRecord;
+  hasReport?: boolean;
+}
+
+export interface SchedulesListResult {
+  hostZone: string;
+  items: ScheduleView[];
+}
+
+export interface SchedulesShowParams {
+  id: string;
+}
+
+export interface SchedulesShowResult {
+  view: ScheduleView;
+  occurrences: ScheduleOccurrence[];
+  attempts: ScheduleAttemptRecord[];
+  bindings: Binding[];
+}
+
+export interface SchedulesPauseParams {
+  id: string;
+  expectedRevision: Revision;
+}
+
+export interface SchedulesRemoveParams {
+  id: string;
+  expectedRevision: Revision;
+}
+
+export interface SchedulesRemoveResult {
+  ok: true;
+  schedule: Schedule;
+  disarmedBinding?: Binding;
+}

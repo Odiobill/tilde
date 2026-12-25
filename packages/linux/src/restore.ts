@@ -786,7 +786,14 @@ function disableRestoredSkillApprovals(workspaceDbPath: string): void {
         colNames.has('rev_seq') &&
         colNames.has('context_revision');
     }
-    if (approvalsTable || rootsTable || hasSkillsContext) {
+    const schedulesTable = db
+      .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schedules'`)
+      .get();
+    const scheduleBindingsTable = db
+      .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schedule_bindings'`)
+      .get();
+
+    if (approvalsTable || rootsTable || hasSkillsContext || schedulesTable || scheduleBindingsTable) {
       db.exec('BEGIN IMMEDIATE');
       try {
         if (approvalsTable) {
@@ -804,6 +811,29 @@ function disableRestoredSkillApprovals(workspaceDbPath: string): void {
         }
         if (rootsTable) {
           db.exec('DELETE FROM skill_roots');
+        }
+        if (scheduleBindingsTable) {
+          db.exec('DELETE FROM schedule_bindings');
+        }
+        if (schedulesTable) {
+          const now = new Date().toISOString();
+          const armedRows = db
+            .prepare(`SELECT id, rev_seq FROM schedules WHERE status = 'armed'`)
+            .all() as Array<{ id: string; rev_seq: number }>;
+          const pauseStmt = db.prepare(
+            `UPDATE schedules
+             SET status = 'paused',
+                 pause_reason = 'restored',
+                 rev_seq = ?,
+                 revision = ?,
+                 updated_at = ?
+             WHERE id = ?`,
+          );
+          for (const row of armedRows) {
+            const nextSeq = row.rev_seq + 1;
+            const nextRev = `sched:${row.id}:${nextSeq}:${crypto.randomBytes(4).toString('hex')}`;
+            pauseStmt.run(nextSeq, nextRev, now, row.id);
+          }
         }
         if (hasSkillsContext) {
           const now = new Date().toISOString();
