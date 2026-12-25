@@ -488,6 +488,19 @@ const MIGRATIONS: readonly MigrationDefinition[] = [
       `);
     },
   },
+  {
+    version: 6,
+    name: 'conversation_context_policy',
+    apply(db: DatabaseSync): void {
+      db.exec(`
+        ALTER TABLE conversation_context ADD COLUMN endpoint_id TEXT;
+        ALTER TABLE conversation_context ADD COLUMN memory_enabled INTEGER NOT NULL DEFAULT 1;
+        ALTER TABLE conversation_context ADD COLUMN skills_enabled INTEGER NOT NULL DEFAULT 1;
+        ALTER TABLE conversation_context ADD COLUMN rev_seq INTEGER NOT NULL DEFAULT 1;
+        ALTER TABLE conversation_context ADD COLUMN destination_verified INTEGER NOT NULL DEFAULT 0;
+      `);
+    },
+  },
 ];
 
 function readDbSchemaVersion(db: DatabaseSync): number {

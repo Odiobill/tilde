@@ -31,6 +31,64 @@ export interface MemoryRevisionDetail {
   content: string;
 }
 
+export interface MemoryProfileConflict {
+  field: 'distro' | 'session' | 'audio' | 'shell' | 'packageManager';
+  noteExcerpt: string;
+  noteObservedAt?: string;
+  profileValue: string;
+  profileCollectedAt: string;
+}
+
+export interface MemoryGetResult {
+  content: string;
+  revision: Revision;
+  observedAt?: string;
+  origin?: NoteOrigin;
+  byteLength?: number;
+  profileConflicts?: MemoryProfileConflict[];
+}
+
+export interface MemorySetParams {
+  content: string;
+  expectedRevision: Revision;
+}
+
+export interface MemorySetResult {
+  ok: true;
+  revision: Revision;
+}
+
+export interface MemoryHistoryParams {
+  limit?: number;
+}
+
+export interface MemoryHistoryResult {
+  revisions: MemoryRevisionMeta[];
+  currentRevision: Revision;
+  maxRevisions: number;
+  maxBytes: number;
+}
+
+export interface MemoryRevisionParams {
+  revision: Revision;
+}
+
+export interface MemoryUndoParams {
+  targetRevision: Revision;
+  expectedRevision: Revision;
+}
+
+export interface MemoryUndoResult {
+  ok: true;
+  revision: Revision;
+  content: string;
+}
+
+export interface MemoryClearHistoryResult {
+  ok: true;
+  removed: number;
+}
+
 export interface Destination {
   providerId: string;
   modelId: string;
@@ -43,4 +101,15 @@ export interface ContextView {
   destination: Destination;
   memory: boolean;
   skills: boolean;
+}
+
+export interface ContextGetParams {
+  conversationId: string;
+}
+
+export interface ContextUpdateParams {
+  conversationId: string;
+  expectedRevision: Revision;
+  memory?: boolean;
+  skills?: boolean;
 }

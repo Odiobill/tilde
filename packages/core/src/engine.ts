@@ -53,6 +53,8 @@ import {
   type ActivityItem,
   type ContentReadParams,
   type ContentReadResult,
+  type ContextUpdateParams,
+  type ContextView,
   type ConversationCancelResult,
   type ConversationMessage,
   type ConversationRow,
@@ -106,6 +108,10 @@ import {
   readSingleEntry,
   type HistoryHelpers,
 } from './history.js';
+import {
+  createContextStore,
+  type ContextStore,
+} from './context.js';
 import {
   createMemoryJournal,
   type MemoryJournal,
@@ -204,6 +210,8 @@ export interface TildeEngine {
   close(): Promise<void>;
   getWorkspaceStatus(): WorkspaceStatusInfo;
   getMemoryJournal(): MemoryJournal;
+  getContext(conversationId: string): Promise<ContextView>;
+  updateContext(params: ContextUpdateParams): Promise<ContextView>;
   getProfile(refresh?: boolean): Promise<MachineProfile>;
   listConversations(): Promise<ConversationSummary[]>;
   createConversation(options?: {
@@ -688,6 +696,7 @@ export async function createTildeEngine(
   let taskAcks: TaskAcknowledgementStore | undefined;
   let submissions: SubmissionCoordinator | undefined;
   let memoryJournal: MemoryJournal | undefined;
+  let contextStore: ContextStore | undefined;
   let ownsWorkspace = false;
   let harness: Harness | undefined;
   let sandbox: CodemodeSandbox | undefined;
@@ -1831,6 +1840,63 @@ export async function createTildeEngine(
       return memoryJournal;
     },
 
+    async getContext(conversationId: string): Promise<ContextView> {
+      const activeHarness = assertStarted();
+      const piId = parseConversationId(conversationId);
+      if (piId === undefined) {
+        throw new ConversationNotFoundError(conversationId);
+      }
+      const conversation = await activeHarness.conversation(piId, BACKGROUND_CONTEXT);
+      if (!conversation) {
+        throw new ConversationNotFoundError(conversationId);
+      }
+      const agent = await activeHarness.snapshot(AgentDoc, piId, BACKGROUND_CONTEXT);
+      const providerId = agent?.model?.provider ?? '';
+      const modelId = agent?.model?.modelId ?? '';
+      const existing = contextStore!.get(conversationId, { providerId, modelId, endpointId: '' });
+      return contextStore!.ensure(conversationId, {
+        providerId: existing.destination.providerId || providerId,
+        modelId: existing.destination.modelId || modelId,
+        endpointId: existing.destination.endpointId,
+      });
+    },
+
+    async updateContext(params: ContextUpdateParams): Promise<ContextView> {
+      const activeHarness = assertStarted();
+      const piId = parseConversationId(params.conversationId);
+      if (piId === undefined) {
+        throw new ConversationNotFoundError(params.conversationId);
+      }
+      return await submissions!.serialize(params.conversationId, async () => {
+        const conversation = await activeHarness.conversation(piId, BACKGROUND_CONTEXT);
+        if (!conversation) {
+          throw new ConversationNotFoundError(params.conversationId);
+        }
+        const agent = await activeHarness.snapshot(AgentDoc, piId, BACKGROUND_CONTEXT);
+        const providerId = agent?.model?.provider ?? '';
+        const modelId = agent?.model?.modelId ?? '';
+        contextStore!.ensure(params.conversationId, {
+          providerId,
+          modelId,
+          endpointId: '',
+        });
+        const updated = contextStore!.update({
+          conversationId: params.conversationId,
+          expectedRevision: params.expectedRevision,
+          ...(params.memory !== undefined ? { memory: params.memory } : {}),
+          ...(params.skills !== undefined ? { skills: params.skills } : {}),
+        });
+        emit({
+          type: 'context_updated',
+          conversationId: params.conversationId,
+          context: updated,
+          timestamp: nowIso(),
+        });
+        await emitConversationUpdated(piId);
+        return updated;
+      });
+    },
+
     async start(): Promise<void> {
       if (started) {
         return;
@@ -1854,6 +1920,7 @@ export async function createTildeEngine(
       drafts = createDraftStore(workspace);
       taskAcks = createTaskAcknowledgementStore(workspace);
       submissions = createSubmissionCoordinator(workspace);
+      contextStore = createContextStore(workspace);
       memoryJournal =
         options.memoryJournal ??
         createMemoryJournal({
@@ -1920,6 +1987,7 @@ export async function createTildeEngine(
       const toolsExtension = createTildeToolsExtension({
         memory: options.memory,
         memoryJournal,
+        isMemoryEnabled: (conversationId) => contextStore?.isMemoryEnabled(conversationId) ?? true,
         planStore,
         getProfile: () => resolveProfile(false),
         onActivityOutput: (conversationId, callId, stream, chunk) => {

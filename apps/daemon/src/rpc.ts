@@ -1,6 +1,9 @@
 import crypto from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import {
+  ClientUpgradeRequiredError,
+  detectMemoryProfileConflicts,
+  MemoryRevisionNotFoundError,
   probeLocalEndpoints,
   redactSecrets,
   type AuthManager,
@@ -14,6 +17,8 @@ import {
   DEFAULT_MAX_LINE_BYTES,
   FrameTooLargeError,
   MAX_DRAFT_BYTES,
+  MAX_MEMORY_HISTORY_BYTES,
+  MAX_MEMORY_HISTORY_COUNT,
   MAX_PAGE_ENVELOPE_BYTES,
   type ConnectionEvent,
   type ConversationPageFilter,
@@ -127,6 +132,8 @@ export const DAEMON_CAPABILITIES: readonly string[] = Object.freeze([
   'workspace.tasks',
   'workspace.exports',
   'submissions.idempotent',
+  'memory.journal',
+  'context.policy',
 ]);
 
 export interface DaemonRpcDeps {
@@ -702,23 +709,125 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
       const journal = getMemoryJournal();
       if (journal) {
         const snap = await journal.readNotes();
-        return { content: snap.content };
+        let profileConflicts;
+        try {
+          const profile = await deps.engine.getProfile(false);
+          const detected = detectMemoryProfileConflicts(snap.content, profile, snap.observedAt);
+          if (detected.length > 0) {
+            profileConflicts = detected;
+          }
+        } catch {
+          // Best-effort profile conflict comparison.
+        }
+        return {
+          content: snap.content,
+          revision: snap.revision,
+          observedAt: snap.observedAt,
+          origin: snap.origin,
+          byteLength: snap.byteLength,
+          ...(profileConflicts !== undefined ? { profileConflicts } : {}),
+        };
       }
       const content = await deps.memory.read();
-      return { content };
+      return { content, revision: 'mem:legacy:0' };
     },
     'memory.set': async (params) => {
       const obj = requiredParamsObject(params, 'memory.set');
       const content = requireString(obj, 'content', 'memory.set');
       const expectedRevision = optionalNonEmptyString(obj, 'expectedRevision', 'memory.set');
+      if (expectedRevision === undefined) {
+        throw new ClientUpgradeRequiredError(
+          'memory.set requires "expectedRevision" to prevent overwriting concurrent edits; upgrade your client',
+        );
+      }
       const journal = getMemoryJournal();
       if (journal) {
-        const expected = expectedRevision ?? (await journal.readNotes()).revision;
-        await journal.writeNotes(content, expected, 'user');
-        return { ok: true };
+        const revision = await journal.writeNotes(content, expectedRevision, 'user');
+        return { ok: true, revision };
       }
       await deps.memory.write(content);
-      return { ok: true };
+      return { ok: true, revision: expectedRevision };
+    },
+    'memory.history': async (params) => {
+      const obj = optionalParamsObject(params, 'memory.history');
+      const limit = optionalPositiveInteger(obj, 'limit', 'memory.history');
+      const journal = getMemoryJournal();
+      if (!journal) {
+        return {
+          revisions: [],
+          currentRevision: 'mem:legacy:0',
+          maxRevisions: MAX_MEMORY_HISTORY_COUNT,
+          maxBytes: MAX_MEMORY_HISTORY_BYTES,
+        };
+      }
+      const [snap, allRevisions] = await Promise.all([
+        journal.readNotes(),
+        journal.listHistory(),
+      ]);
+      const revisions = limit !== undefined ? allRevisions.slice(0, limit) : allRevisions;
+      return {
+        revisions,
+        currentRevision: snap.revision,
+        maxRevisions: MAX_MEMORY_HISTORY_COUNT,
+        maxBytes: MAX_MEMORY_HISTORY_BYTES,
+      };
+    },
+    'memory.revision': async (params) => {
+      const obj = requiredParamsObject(params, 'memory.revision');
+      const revision = requireNonEmptyString(obj, 'revision', 'memory.revision');
+      const journal = getMemoryJournal();
+      if (!journal) {
+        throw new MemoryRevisionNotFoundError(revision);
+      }
+      const detail = await journal.getRevision(revision);
+      if (!detail) {
+        throw new MemoryRevisionNotFoundError(revision);
+      }
+      return detail;
+    },
+    'memory.undo': async (params) => {
+      const obj = requiredParamsObject(params, 'memory.undo');
+      const targetRevision = requireNonEmptyString(obj, 'targetRevision', 'memory.undo');
+      const expectedRevision = requireNonEmptyString(obj, 'expectedRevision', 'memory.undo');
+      const journal = getMemoryJournal();
+      if (!journal) {
+        throw new MemoryRevisionNotFoundError(targetRevision);
+      }
+      const revision = await journal.undoNotes(targetRevision, expectedRevision);
+      const snap = await journal.readNotes();
+      return { ok: true, revision, content: snap.content };
+    },
+    'memory.clearHistory': async (params) => {
+      optionalParamsObject(params, 'memory.clearHistory');
+      const journal = getMemoryJournal();
+      if (!journal) {
+        return { ok: true, removed: 0 };
+      }
+      const { removed } = await journal.clearHistory();
+      return { ok: true, removed };
+    },
+    'context.get': async (params) => {
+      const obj = requiredParamsObject(params, 'context.get');
+      const conversationId = requireNonEmptyString(obj, 'conversationId', 'context.get');
+      return await deps.engine.getContext(conversationId);
+    },
+    'context.update': async (params) => {
+      const obj = requiredParamsObject(params, 'context.update');
+      const conversationId = requireNonEmptyString(obj, 'conversationId', 'context.update');
+      const expectedRevision = requireNonEmptyString(obj, 'expectedRevision', 'context.update');
+      const memory = optionalBoolean(obj, 'memory', 'context.update');
+      const skills = optionalBoolean(obj, 'skills', 'context.update');
+      if (memory === undefined && skills === undefined) {
+        throw new InvalidRpcParamsError(
+          'context.update requires at least one of boolean "memory" or "skills"',
+        );
+      }
+      return await deps.engine.updateContext({
+        conversationId,
+        expectedRevision,
+        ...(memory !== undefined ? { memory } : {}),
+        ...(skills !== undefined ? { skills } : {}),
+      });
     },
     'conversations.list': async (params) => {
       optionalParamsObject(params, 'conversations.list');

@@ -54,6 +54,7 @@ import {
 } from './state.js';
 import { buildSwitcherItems, createSwitcher } from './switcher.js';
 import { TaskBar } from './task-bar.js';
+import { MemoryOverlay } from './memory.js';
 import { TasksOverlay } from './tasks.js';
 import {
   clampToWidth,
@@ -75,7 +76,7 @@ const CANCEL_CONFIRM_NOTICE = 'Press ctrl+c again to cancel this task';
 const BACKGROUND_TASKS_EXIT_NOTICE =
   'Tasks keep running in the background · tilde tasks';
 const HELP_NOTICE =
-  'Commands: /new · /switch · /earlier · /rename <title> · /pin · /unpin · /archive · /unarchive · /cancel · /help · /quit  |  Keys: ctrl+t switch · ctrl+n new · ctrl+o details · ctrl+c cancel · ctrl+d leave';
+  'Commands: /new · /switch · /tasks · /memory [on|off|undo|clear] · /earlier · /rename <title> · /pin · /unpin · /archive · /unarchive · /cancel · /help · /quit  |  Keys: ctrl+t switch · ctrl+n new · ctrl+o details · ctrl+c cancel · ctrl+d leave';
 
 const MAX_EVENT_BUFFER = 256;
 const DEFAULT_RECONNECT_INTERVAL_MS = 1000;
@@ -87,6 +88,7 @@ const SLASH_COMMANDS: SlashCommand[] = [
   { name: 'new', description: 'Start a new conversation' },
   { name: 'switch', description: 'Switch or search conversations' },
   { name: 'tasks', description: 'Open the Task Center' },
+  { name: 'memory', description: 'Review living memory, history, undo, or toggle chat memory' },
   { name: 'earlier', description: 'Load earlier messages in this conversation' },
   { name: 'rename', description: 'Rename the current conversation' },
   { name: 'pin', description: 'Pin the current conversation' },
@@ -348,6 +350,9 @@ export class TildeTuiApp {
   private tuiStarted = false;
 
   private switcherOverlay: OverlayHandle | undefined;
+  private lastMemoryUpdate:
+    | { revision: string; previousRevision?: string }
+    | undefined;
   private switcherOpenSeq = 0;
   private taskRefreshTimer: NodeJS.Timeout | undefined;
   private reconnectTimer: NodeJS.Timeout | undefined;
@@ -651,6 +656,22 @@ export class TildeTuiApp {
       await this.openTasksCenter();
       return;
     }
+    if (text === '/memory') {
+      await this.openMemoryOverlay();
+      return;
+    }
+    if (text === '/memory off' || text === '/memory on') {
+      await this.toggleConversationMemory(text === '/memory on');
+      return;
+    }
+    if (text === '/memory undo') {
+      await this.undoLastMemoryUpdate();
+      return;
+    }
+    if (text === '/memory clear') {
+      await this.clearCurrentMemory();
+      return;
+    }
     if (text === '/earlier') {
       await this.loadEarlier();
       return;
@@ -849,6 +870,20 @@ export class TildeTuiApp {
   }
 
   private applyEvent(event: TildeEvent): void {
+    if (event.type === 'memory_updated') {
+      this.lastMemoryUpdate = {
+        revision: event.revision,
+        ...(event.previousRevision !== undefined
+          ? { previousRevision: event.previousRevision }
+          : {}),
+      };
+      if (event.origin === 'assistant') {
+        this.footer.setNotice('Memory updated · /memory to Review · /memory undo to Undo');
+        this.requestRender();
+      }
+      return;
+    }
+
     if (!this.state) {
       return;
     }
@@ -1261,6 +1296,182 @@ export class TildeTuiApp {
         this.footer.setNotice(`Could not load conversation #${conversationId}: ${errorMessage(err)}`);
         this.requestRender();
       }
+    }
+  }
+
+  private async toggleConversationMemory(enabled: boolean): Promise<void> {
+    const client = this.client;
+    const convId = this.state?.summary.id;
+    if (!client || !convId || this.exiting || this.reconnecting) {
+      this.footer.setNotice('Open a conversation first to change its shared memory setting.');
+      this.requestRender();
+      return;
+    }
+    try {
+      const ctx = await client.call('context.get', { conversationId: convId });
+      const updated = await client.call('context.update', {
+        conversationId: convId,
+        expectedRevision: ctx.revision,
+        memory: enabled,
+      });
+      if (this.state?.summary.id === convId) {
+        this.state = {
+          ...this.state,
+          summary: { ...this.state.summary, contextRevision: updated.revision },
+        };
+      }
+      this.footer.setNotice(
+        updated.memory
+          ? 'Shared memory turned on for this conversation.'
+          : 'Shared memory turned off for future turns (earlier messages remain in history; start a new chat for separate context).',
+      );
+      this.requestRender();
+    } catch (err) {
+      this.footer.setNotice(`Could not update memory setting: ${errorMessage(err)}`);
+      this.requestRender();
+    }
+  }
+
+  private async undoLastMemoryUpdate(): Promise<void> {
+    const client = this.client;
+    if (!client || this.exiting || this.reconnecting) {
+      return;
+    }
+    try {
+      const current = await client.call('memory.get', undefined);
+      const target = this.lastMemoryUpdate?.previousRevision;
+      if (!target) {
+        this.footer.setNotice('No recent memory revision to undo — use /memory to inspect history.');
+        this.requestRender();
+        return;
+      }
+      const res = await client.call('memory.undo', {
+        targetRevision: target,
+        expectedRevision: current.revision,
+      });
+      this.lastMemoryUpdate = { revision: res.revision, previousRevision: current.revision };
+      this.footer.setNotice(`Memory restored (${res.revision}).`);
+      this.requestRender();
+    } catch (err) {
+      this.footer.setNotice(`Could not undo memory update: ${errorMessage(err)}`);
+      this.requestRender();
+    }
+  }
+
+  private async clearCurrentMemory(): Promise<void> {
+    const client = this.client;
+    if (!client || this.exiting || this.reconnecting) {
+      return;
+    }
+    try {
+      const current = await client.call('memory.get', undefined);
+      const res = await client.call('memory.set', {
+        content: '',
+        expectedRevision: current.revision,
+      });
+      this.lastMemoryUpdate = { revision: res.revision, previousRevision: current.revision };
+      this.footer.setNotice(
+        'Cleared current memory.md. History stays available for undo; backups may still retain older notes.',
+      );
+      this.requestRender();
+    } catch (err) {
+      this.footer.setNotice(`Could not clear memory: ${errorMessage(err)}`);
+      this.requestRender();
+    }
+  }
+
+  private async openMemoryOverlay(): Promise<void> {
+    const client = this.client;
+    if (!client || this.exiting || this.reconnecting) {
+      return;
+    }
+    try {
+      const convId = this.state?.summary.id;
+      const [memory, history, profile, context] = await Promise.all([
+        client.call('memory.get', undefined),
+        client.call('memory.history', undefined),
+        client.call('profile.get', undefined).catch(() => undefined),
+        convId
+          ? client.call('context.get', { conversationId: convId }).catch(() => undefined)
+          : Promise.resolve(undefined),
+      ]);
+      if (this.exiting || this.client !== client) {
+        return;
+      }
+      this.closeSwitcher();
+      const overlay = new MemoryOverlay(
+        {
+          memory,
+          revisions: history.revisions,
+          ...(context !== undefined ? { context } : {}),
+          ...(profile !== undefined ? { profile } : {}),
+        },
+        this.theme,
+        {
+          onToggleMemory: convId
+            ? (enabled) => {
+                this.closeSwitcher();
+                void this.toggleConversationMemory(enabled).then(() => this.openMemoryOverlay());
+              }
+            : undefined,
+          onUndo: (targetRevision, expectedRevision) => {
+            this.closeSwitcher();
+            void client
+              .call('memory.undo', { targetRevision, expectedRevision })
+              .then((res) => {
+                this.lastMemoryUpdate = {
+                  revision: res.revision,
+                  previousRevision: expectedRevision,
+                };
+                this.footer.setNotice(`Memory restored to ${targetRevision} (${res.revision}).`);
+                return this.openMemoryOverlay();
+              })
+              .catch((err) => {
+                this.footer.setNotice(`Could not undo memory: ${errorMessage(err)}`);
+                this.requestRender();
+              });
+          },
+          onClearCurrent: (expectedRevision) => {
+            this.closeSwitcher();
+            void client
+              .call('memory.set', { content: '', expectedRevision })
+              .then((res) => {
+                this.lastMemoryUpdate = {
+                  revision: res.revision,
+                  previousRevision: expectedRevision,
+                };
+                this.footer.setNotice('Cleared current memory.md (retained history stays available for undo).');
+                return this.openMemoryOverlay();
+              })
+              .catch((err) => {
+                this.footer.setNotice(`Could not clear memory: ${errorMessage(err)}`);
+                this.requestRender();
+              });
+          },
+          onRefreshProfile: () => {
+            this.closeSwitcher();
+            void client
+              .call('profile.refresh', undefined)
+              .then(() => this.openMemoryOverlay())
+              .catch((err) => {
+                this.footer.setNotice(`Could not refresh profile: ${errorMessage(err)}`);
+                this.requestRender();
+              });
+          },
+          onClose: () => {
+            this.closeSwitcher();
+            this.requestRender();
+          },
+        },
+      );
+      this.switcherOverlay = this.tui.showOverlay(overlay, {
+        width: '85%',
+        maxHeight: '75%',
+      });
+      this.requestRender();
+    } catch (err) {
+      this.footer.setNotice(`Could not open memory review: ${errorMessage(err)}`);
+      this.requestRender();
     }
   }
 

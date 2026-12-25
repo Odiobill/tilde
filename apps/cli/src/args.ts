@@ -11,7 +11,12 @@ export type CliCommand =
   | { kind: 'cancel'; conversationId: string }
   | { kind: 'setup'; providerId?: string; modelId?: string; apiKeyFromStdin: boolean }
   | { kind: 'doctor'; json: boolean }
-  | { kind: 'memory'; action: 'print' | 'edit' | 'path' }
+  | {
+      kind: 'memory';
+      action: 'print' | 'edit' | 'path' | 'history' | 'show' | 'clear' | 'undo';
+      revision?: string;
+      json?: boolean;
+    }
   | { kind: 'daemon'; action: 'start' | 'stop' | 'status' | 'foreground' }
   | (WebOptions & {
       kind: 'web';
@@ -34,7 +39,7 @@ export class UsageError extends Error {
 }
 
 const CONVERSATION_ID_RE = /^[1-9][0-9]*$/;
-const MEMORY_ACTIONS = new Set(['print', 'edit', 'path']);
+const MEMORY_ACTIONS = new Set(['print', 'edit', 'path', 'history', 'show', 'clear', 'undo']);
 const DAEMON_ACTIONS = new Set(['start', 'stop', 'status', 'foreground']);
 const WEB_ACTIONS = new Set(['start', 'enable', 'disable', 'stop', 'status', 'setup-code', 'reset-password']);
 
@@ -284,6 +289,7 @@ function parseMemory(args: string[]): CliCommand {
   const { values, positionals } = runParseArgs(
     args,
     {
+      json: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
     true,
@@ -291,16 +297,33 @@ function parseMemory(args: string[]): CliCommand {
   if (values.help) {
     return { kind: 'help', topic: 'memory' };
   }
+  const action = positionals[0] ?? 'print';
+  if (!MEMORY_ACTIONS.has(action)) {
+    throw new UsageError(
+      `Unknown memory action "${action}": expected print, edit, path, history, show, clear, or undo`,
+    );
+  }
+  if (action === 'show' || action === 'undo') {
+    if (positionals.length < 2 || positionals[1].trim().length === 0) {
+      throw new UsageError(`memory ${action} requires a revision id`);
+    }
+    if (positionals.length > 2) {
+      throw new UsageError(`Unexpected argument "${positionals[2]}" for memory ${action}`);
+    }
+    return {
+      kind: 'memory',
+      action,
+      revision: positionals[1].trim(),
+      ...(values.json ? { json: true } : {}),
+    };
+  }
   if (positionals.length > 1) {
     throw new UsageError(`Unexpected argument "${positionals[1]}" for memory`);
   }
-  const action = positionals[0] ?? 'print';
-  if (!MEMORY_ACTIONS.has(action)) {
-    throw new UsageError(`Unknown memory action "${action}": expected print, edit, or path`);
-  }
   return {
     kind: 'memory',
-    action: action as 'print' | 'edit' | 'path',
+    action: action as 'print' | 'edit' | 'path' | 'history' | 'clear',
+    ...(values.json ? { json: true } : {}),
   };
 }
 
@@ -648,9 +671,9 @@ const TOPIC_HELP: Record<string, string> = {
     '  -h, --help               Show this help',
   ].join('\n'),
   memory: [
-    'Usage: tilde memory [print|edit|path]',
+    'Usage: tilde memory [print|edit|path|history|show <rev>|clear|undo <rev>]',
     '',
-    'View or edit persistent Tilde machine memory (defaults to print).',
+    'View, edit, inspect revision history, clear, or undo persistent Tilde machine memory (defaults to print).',
   ].join('\n'),
   daemon: [
     'Usage: tilde daemon [start|stop|status|foreground]',

@@ -94,11 +94,11 @@ async function startTestDaemonServer(paths: RuntimePaths): Promise<TestDaemonSer
             result = profile;
             break;
           case 'memory.get':
-            result = { content: memoryContent };
+            result = { content: memoryContent, revision: 'mem:e2e:1' };
             break;
           case 'memory.set':
             memoryContent = typeof p.content === 'string' ? p.content : '';
-            result = { ok: true };
+            result = { ok: true, revision: 'mem:e2e:2' };
             break;
           case 'conversations.create': {
             const id = `conv-${conversations.size + 1}`;
@@ -571,8 +571,12 @@ describe('Web Bridge E2E', () => {
       assert.equal(profile.distro.id, 'arch');
       assert.equal(profile.session.sessionType, 'wayland');
 
-      await rpc('memory.set', { content: '# Saved via E2E\n' });
-      const memory = await rpc<{ content: string }>('memory.get');
+      const memBefore = await rpc<{ content: string; revision: string }>('memory.get');
+      await rpc('memory.set', {
+        content: '# Saved via E2E\n',
+        expectedRevision: memBefore.revision,
+      });
+      const memory = await rpc<{ content: string; revision: string }>('memory.get');
       assert.equal(memory.content, '# Saved via E2E\n');
 
       const plan: PlanCheckPayload = {

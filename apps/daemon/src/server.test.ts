@@ -591,11 +591,17 @@ describe('DaemonServer & tilde-agentd IPC', () => {
     assert.equal(clearedCfg.defaultProvider, 'openai');
 
     // memory.get & memory.set
-    assert.deepEqual(await client.call<{ content: string }>('memory.get'), { content: '' });
-    await client.call('memory.set', { content: '- Preferred editor: nvim\n' });
-    assert.deepEqual(await client.call<{ content: string }>('memory.get'), {
+    const initialMem = await client.call<{ content: string; revision: string }>('memory.get');
+    assert.equal(initialMem.content, '');
+    assert.equal(typeof initialMem.revision, 'string');
+    const savedMem = await client.call<{ ok: true; revision: string }>('memory.set', {
       content: '- Preferred editor: nvim\n',
+      expectedRevision: initialMem.revision,
     });
+    assert.equal(savedMem.ok, true);
+    const reloadedMem = await client.call<{ content: string; revision: string }>('memory.get');
+    assert.equal(reloadedMem.content, '- Preferred editor: nvim\n');
+    assert.equal(reloadedMem.revision, savedMem.revision);
 
     // auth.detectPi, auth.setApiKey, auth.listProviders, auth.removeCredential, auth.startOAuth
     const detectedBefore = await client.call<{ found: boolean; providers: string[] }>('auth.detectPi');
@@ -2422,5 +2428,98 @@ describe('DaemonServer & tilde-agentd IPC', () => {
 
     await client1.close();
     await client2.close();
+  });
+
+  it('rejects unversioned memory.set with CLIENT_UPGRADE_REQUIRED and serves context + memory history RPCs (M3.2)', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    const auth = createAuthManager({ paths, config, env: {} });
+    const memory = createMemoryStore(paths.memoryPath);
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    const server = createDaemonServer({ paths, engine, config, auth, memory });
+    serversToStop.push(server);
+    await server.start();
+
+    const client = await connectRpcClient(paths.socketPath);
+    try {
+      // Legacy unversioned memory.set fails with CLIENT_UPGRADE_REQUIRED.
+      let legacyEdit: { code?: string } = {};
+      try {
+        await client.call('memory.set', { content: 'legacy overwrite\n' });
+      } catch (err) {
+        legacyEdit = { code: (err as { data?: { code?: string } }).data?.code };
+      }
+      assert.equal(legacyEdit.code, 'CLIENT_UPGRADE_REQUIRED');
+
+      const mem0 = await client.call<{ content: string; revision: string }>('memory.get');
+      assert.equal(typeof mem0.revision, 'string');
+
+      const set1 = await client.call<{ ok: true; revision: string }>('memory.set', {
+        content: '# Notes\n- Host runs Ubuntu\n',
+        expectedRevision: mem0.revision,
+      });
+      assert.equal(set1.ok, true);
+      assert.notEqual(set1.revision, mem0.revision);
+
+      // memory.get detects dated profile conflict (Ubuntu note vs CachyOS profile).
+      const mem1 = await client.call<{
+        content: string;
+        revision: string;
+        profileConflicts?: Array<{ field: string; profileValue: string; profileCollectedAt: string }>;
+      }>('memory.get');
+      assert.ok((mem1.profileConflicts?.length ?? 0) >= 1);
+      assert.equal(mem1.profileConflicts?.[0]?.field, 'distro');
+
+      // memory.history returns metadata only (no note body).
+      const hist = await client.call<{ revisions: Array<{ revision: string; origin: string }> }>('memory.history');
+      assert.ok(hist.revisions.length >= 1);
+      assert.equal(JSON.stringify(hist).includes('Host runs Ubuntu'), false);
+
+      // memory.revision fetches one revision text.
+      const revDetail = await client.call<{ content: string; meta: { revision: string } }>('memory.revision', {
+        revision: set1.revision,
+      });
+      assert.equal(revDetail.content, '# Notes\n- Host runs Ubuntu\n');
+
+      // memory.undo creates a new revision.
+      const set2 = await client.call<{ ok: true; revision: string }>('memory.set', {
+        content: '# Notes\n- Second edit\n',
+        expectedRevision: set1.revision,
+      });
+      const undone = await client.call<{ ok: true; revision: string; content: string }>('memory.undo', {
+        targetRevision: set1.revision,
+        expectedRevision: set2.revision,
+      });
+      assert.equal(undone.ok, true);
+      assert.equal(undone.content, '# Notes\n- Host runs Ubuntu\n');
+      assert.notEqual(undone.revision, set1.revision);
+
+      // context.get / context.update
+      const conv = await client.call<{ id: string }>('conversations.create', { title: 'Ctx test' });
+      const ctx0 = await client.call<{ conversationId: string; revision: string; memory: boolean; skills: boolean }>(
+        'context.get',
+        { conversationId: conv.id },
+      );
+      assert.equal(ctx0.memory, true);
+      assert.equal(ctx0.skills, true);
+
+      const ctx1 = await client.call<{ conversationId: string; revision: string; memory: boolean; skills: boolean }>(
+        'context.update',
+        { conversationId: conv.id, expectedRevision: ctx0.revision, memory: false },
+      );
+      assert.equal(ctx1.memory, false);
+      assert.notEqual(ctx1.revision, ctx0.revision);
+    } finally {
+      await client.close();
+    }
   });
 });

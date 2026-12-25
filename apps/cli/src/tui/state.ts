@@ -82,6 +82,21 @@ export function reduceEvent(
     return state;
   }
 
+  if (event.type === 'context_updated') {
+    if (event.conversationId !== state.summary.id) {
+      return state;
+    }
+    return {
+      ...state,
+      summary: {
+        ...state.summary,
+        contextRevision: event.context.revision,
+        providerId: event.context.destination.providerId || state.summary.providerId,
+        modelId: event.context.destination.modelId || state.summary.modelId,
+      },
+    };
+  }
+
   if (event.type === 'conversation_updated') {
     if (event.conversation.id !== state.summary.id) {
       return state;

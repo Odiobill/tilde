@@ -78,6 +78,16 @@ function extractNotification(
         body,
       };
     }
+    case 'memory_updated': {
+      if (event.origin !== 'assistant') {
+        return undefined;
+      }
+      return {
+        key: `memory_updated:${event.revision}`,
+        title: 'Tilde: Memory updated',
+        body: 'Machine notes were updated. Open Tilde to review or undo.',
+      };
+    }
     default:
       return undefined;
   }

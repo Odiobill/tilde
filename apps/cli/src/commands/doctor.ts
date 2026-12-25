@@ -33,6 +33,12 @@ export interface DoctorReport {
     pkexec?: string;
     tty: boolean;
   };
+  memory?: {
+    path: string;
+    revision?: string;
+    byteLength?: number;
+    profileConflicts?: number;
+  };
   profile?: MachineProfile;
 }
 
@@ -156,6 +162,7 @@ export async function collectDoctorReport(ctx: CliContext): Promise<DoctorReport
     configuredProviders: [],
   };
   let profile: MachineProfile | undefined;
+  let memory: DoctorReport['memory'];
 
   let client;
   try {
@@ -170,13 +177,14 @@ export async function collectDoctorReport(ctx: CliContext): Promise<DoctorReport
   }
 
   try {
-    const [healthRes, piAuthRes, providersRes, configRes, profileRes] =
+    const [healthRes, piAuthRes, providersRes, configRes, profileRes, memoryRes] =
       await Promise.allSettled([
         client.call('health', undefined),
         client.call('auth.detectPi', undefined),
         client.call('auth.listProviders', undefined),
         client.call('config.get', undefined),
         client.call('profile.refresh', undefined),
+        client.call('memory.get', undefined),
       ]);
 
     const manager: DaemonStatus['manager'] = systemd.unitActive ? 'systemd' : 'spawned';
@@ -231,6 +239,17 @@ export async function collectDoctorReport(ctx: CliContext): Promise<DoctorReport
     if (profileRes.status === 'fulfilled') {
       profile = profileRes.value;
     }
+    if (memoryRes.status === 'fulfilled') {
+      const m = memoryRes.value;
+      memory = {
+        path: ctx.paths.memoryPath,
+        ...(m.revision !== undefined ? { revision: m.revision } : {}),
+        byteLength: m.byteLength ?? Buffer.byteLength(m.content, 'utf8'),
+        ...(m.profileConflicts !== undefined
+          ? { profileConflicts: m.profileConflicts.length }
+          : {}),
+      };
+    }
   } finally {
     client.close();
   }
@@ -242,6 +261,7 @@ export async function collectDoctorReport(ctx: CliContext): Promise<DoctorReport
     web,
     auth,
     privilege,
+    ...(memory !== undefined ? { memory } : {}),
     ...(profile !== undefined ? { profile } : {}),
   };
 }
@@ -346,7 +366,7 @@ function formatDoctorReport(ctx: CliContext, report: DoctorReport): string {
   }
 
   lines.push('');
-  lines.push(ctx.style.bold('Machine'));
+  lines.push(ctx.style.bold('Machine & context'));
   if (report.profile) {
     const p = report.profile;
     lines.push(`  ${ctx.style.ink(p.distro.prettyName)} · kernel ${p.kernel} · ${p.arch}`);
@@ -354,12 +374,26 @@ function formatDoctorReport(ctx: CliContext, report: DoctorReport): string {
       ? `${p.session.sessionType} (${p.session.desktop})`
       : p.session.sessionType;
     lines.push(`  Host: ${p.hostname} · init: ${p.initSystem} · session: ${sessionLabel}`);
-    lines.push(`  CPU: ${p.cpuModel} · RAM: ${p.memoryGb} GB`);
+    lines.push(`  CPU: ${p.cpuModel} · RAM: ${p.memoryGb} GB · collected ${p.collectedAt}`);
     if (p.packageManagers.length > 0) {
       lines.push(`  Packages: ${p.packageManagers.join(', ')}`);
     }
   } else {
     lines.push(`  ${warn} Machine profile unavailable`);
+  }
+  if (report.memory) {
+    const revLabel = report.memory.revision ? ` (${report.memory.revision})` : '';
+    lines.push(
+      `  ${ok} Living memory: ${report.memory.path}${revLabel} · ${report.memory.byteLength ?? 0} B`,
+    );
+    if ((report.memory.profileConflicts ?? 0) > 0) {
+      lines.push(
+        `  ${warn} ${report.memory.profileConflicts} possible note conflict(s) with refreshed profile — run: tilde memory print`,
+      );
+    }
+    lines.push(
+      `  ${ctx.style.muted('Context note: disabling shared memory in a chat omits memory.md and memory tools for future turns without sandboxing user tools or retracting earlier messages; backups may retain old notes.')}`,
+    );
   }
 
   return lines.join('\n');

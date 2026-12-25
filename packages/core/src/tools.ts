@@ -57,6 +57,7 @@ export const PLAN_DECISION_SIGNAL = defineSignal({
 export interface TildeToolsDeps {
   memory: MemoryStore;
   memoryJournal?: MemoryJournal;
+  isMemoryEnabled?: (conversationId: string) => boolean | Promise<boolean>;
   planStore: PlanStore;
   getProfile: () => Promise<MachineProfile>;
   onActivityOutput?: (
@@ -365,8 +366,17 @@ export function createTildeToolsExtension(deps: TildeToolsDeps): Extension {
     replay: 'safe',
     callers: ['model', 'tools'],
     parameters: memoryReadParameters,
-    async execute() {
+    async execute(_args, api) {
       try {
+        const enabled = deps.isMemoryEnabled
+          ? await deps.isMemoryEnabled(String(api.conversationId))
+          : true;
+        if (!enabled) {
+          return toolError(
+            'Shared machine memory is disabled for this conversation.',
+            'MEMORY_DISABLED',
+          );
+        }
         const content = deps.memoryJournal
           ? (await deps.memoryJournal.readNotes()).content
           : await deps.memory.read();
@@ -387,6 +397,15 @@ export function createTildeToolsExtension(deps: TildeToolsDeps): Extension {
     parameters: memoryAppendParameters,
     async execute(args, api) {
       try {
+        const enabled = deps.isMemoryEnabled
+          ? await deps.isMemoryEnabled(String(api.conversationId))
+          : true;
+        if (!enabled) {
+          return toolError(
+            'Shared machine memory is disabled for this conversation.',
+            'MEMORY_DISABLED',
+          );
+        }
         const next = deps.memoryJournal
           ? (
               await deps.memoryJournal.appendNotes(args.note, 'assistant', {
@@ -499,14 +518,18 @@ export function createTildeToolsExtension(deps: TildeToolsDeps): Extension {
     proposePlan as unknown as ToolRegistration,
   ];
 
-  const tildePromptSection = section('tilde_context', async () => {
+  const tildePromptSection = section('tilde_context', async (input) => {
+    const convId = String(input.conversationId);
+    const memoryEnabled = deps.isMemoryEnabled ? await deps.isMemoryEnabled(convId) : true;
     const [profile, memory] = await Promise.all([
       deps.getProfile(),
-      deps.memoryJournal
-        ? deps.memoryJournal.readNotes().then((snap) => snap.content)
-        : deps.memory.read(),
+      memoryEnabled
+        ? deps.memoryJournal
+          ? deps.memoryJournal.readNotes().then((snap) => snap.content)
+          : deps.memory.read()
+        : Promise.resolve(''),
     ]);
-    return buildSystemPrompt(profile, memory);
+    return buildSystemPrompt(profile, memory, { memoryEnabled });
   });
 
   return defineExtension({

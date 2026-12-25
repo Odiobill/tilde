@@ -1,11 +1,14 @@
 import type {
   ActivityItem,
   ContentRef,
+  ContextView,
   ConversationMessage,
   ConversationPageFilter,
   ConversationStatus,
   ConversationSummary,
   MachineProfile,
+  MemoryProfileConflict,
+  NoteOrigin,
   PlanCheckPayload,
   PlanStatus,
   ProviderAuthStatus,
@@ -32,6 +35,10 @@ export interface AppSnapshot {
   profile?: MachineProfile;
   providers?: ProviderAuthStatus[];
   memory?: string;
+  memoryRevision?: string;
+  memoryObservedAt?: string;
+  memoryOrigin?: NoteOrigin;
+  memoryProfileConflicts?: MemoryProfileConflict[];
   conversations?: ConversationSummary[];
   tasks?: TaskSummary[];
   activeConversationId?: string;
@@ -52,6 +59,11 @@ export interface WebAppState {
   profile?: MachineProfile;
   providers: ProviderAuthStatus[];
   memory: string;
+  memoryRevision?: string;
+  memoryObservedAt?: string;
+  memoryOrigin?: NoteOrigin;
+  memoryProfileConflicts?: MemoryProfileConflict[];
+  activeContext?: ContextView;
   conversations: ConversationSummary[];
   conversationsFilter: ConversationPageFilter;
   conversationsQuery: string;
@@ -118,7 +130,15 @@ export type WebAction =
   | { type: 'config_updated'; config: TildeConfig }
   | { type: 'profile_updated'; profile: MachineProfile }
   | { type: 'providers_updated'; providers: ProviderAuthStatus[] }
-  | { type: 'memory_updated'; content: string }
+  | {
+      type: 'memory_updated';
+      content: string;
+      revision?: string;
+      observedAt?: string;
+      origin?: NoteOrigin;
+      profileConflicts?: MemoryProfileConflict[];
+    }
+  | { type: 'context_loaded'; context: ContextView | undefined }
   | { type: 'model_selected'; providerId?: string; modelId?: string }
   | { type: 'rail_set'; open: boolean }
   | { type: 'rail_toggle' }
@@ -152,6 +172,11 @@ function createDefaultState(initial?: Partial<WebAppState>): WebAppState {
     profile: initial?.profile,
     providers: initial?.providers ? [...initial.providers] : [],
     memory: initial?.memory ?? '',
+    memoryRevision: initial?.memoryRevision,
+    memoryObservedAt: initial?.memoryObservedAt,
+    memoryOrigin: initial?.memoryOrigin,
+    memoryProfileConflicts: initial?.memoryProfileConflicts,
+    activeContext: initial?.activeContext,
     conversations: initial?.conversations ? [...initial.conversations] : [],
     conversationsFilter: initial?.conversationsFilter ?? 'all',
     conversationsQuery: initial?.conversationsQuery ?? '',
@@ -626,7 +651,22 @@ function reduceEvent(state: WebAppState, event: TildeEvent): WebAppState {
     }
 
     case 'memory_updated': {
-      return state;
+      return {
+        ...state,
+        memoryRevision: event.revision,
+        memoryObservedAt: event.observedAt,
+        memoryOrigin: event.origin,
+      };
+    }
+
+    case 'context_updated': {
+      if (event.conversationId !== state.activeConversationId) {
+        return state;
+      }
+      return {
+        ...state,
+        activeContext: event.context,
+      };
     }
 
     case 'draft_updated':
@@ -666,6 +706,13 @@ export function reduceState(state: WebAppState, action: WebAction): WebAppState 
         profile: snap.profile ?? state.profile,
         providers: snap.providers ? [...snap.providers] : state.providers,
         memory: snap.memory ?? state.memory,
+        memoryRevision: snap.memoryRevision ?? state.memoryRevision,
+        memoryObservedAt: snap.memoryObservedAt ?? state.memoryObservedAt,
+        memoryOrigin: snap.memoryOrigin ?? state.memoryOrigin,
+        memoryProfileConflicts:
+          snap.memoryProfileConflicts !== undefined
+            ? snap.memoryProfileConflicts
+            : state.memoryProfileConflicts,
         conversations: snap.conversations
           ? sortConversations(snap.conversations)
           : state.conversations,
@@ -800,6 +847,7 @@ export function reduceState(state: WebAppState, action: WebAction): WebAppState 
       return {
         ...state,
         activeConversationId: action.conversationId,
+        activeContext: undefined,
         selectedProviderId: undefined,
         selectedModelId: undefined,
         modelOverride: false,
@@ -856,7 +904,26 @@ export function reduceState(state: WebAppState, action: WebAction): WebAppState 
     }
 
     case 'memory_updated': {
-      return { ...state, memory: action.content };
+      return {
+        ...state,
+        memory: action.content,
+        ...(action.revision !== undefined ? { memoryRevision: action.revision } : {}),
+        ...(action.observedAt !== undefined ? { memoryObservedAt: action.observedAt } : {}),
+        ...(action.origin !== undefined ? { memoryOrigin: action.origin } : {}),
+        ...(action.profileConflicts !== undefined
+          ? { memoryProfileConflicts: action.profileConflicts }
+          : {}),
+      };
+    }
+
+    case 'context_loaded': {
+      if (action.context && action.context.conversationId !== state.activeConversationId) {
+        return state;
+      }
+      return {
+        ...state,
+        activeContext: action.context,
+      };
     }
 
     case 'model_selected': {

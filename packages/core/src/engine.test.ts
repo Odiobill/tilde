@@ -2104,4 +2104,164 @@ describe('TildeEngine', () => {
     assert.ok(boundedScans.length >= 1, 'Expected bounded inclusive range scan on submission completion');
     assert.ok(boundedScans[0]!.minEntryId! > 1, 'Expected completion scan to skip earlier turns');
   });
+
+  it('notes stay out of concurrent and recovered requests when disabled', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({ defaultProvider: 'test-prov', defaultModel: 'test-prov-model' });
+    const auth = createAuthManager({ paths, config, env: {} });
+    const memory = createMemoryStore(paths.memoryPath);
+
+    const note = 'SECRET_MACHINE_NOTE_M32_4291';
+    await memory.write(`# Machine Notes\n- ${note}\n`);
+
+    const capturedPayloads = new Map<string, string[]>();
+    const toolResultsSeen: string[] = [];
+    let toolTurn = 0;
+
+    const makeStepModels = () =>
+      buildFauxModels('test-prov', (ctx) => {
+        const promptText = systemText(ctx);
+        const lastUser = [...ctx.messages]
+          .reverse()
+          .find((m) => m.role === 'user');
+        const userText =
+          lastUser && typeof lastUser.content === 'string'
+            ? lastUser.content
+            : Array.isArray(lastUser?.content)
+              ? lastUser.content
+                  .map((part) => ('text' in part ? part.text : ''))
+                  .join(' ')
+              : '';
+
+        if (userText.includes('CONV_OFF')) {
+          const list = capturedPayloads.get('off') ?? [];
+          list.push(promptText);
+          capturedPayloads.set('off', list);
+
+          // First call on CONV_OFF attempts memory_read + memory_append tools!
+          if (toolTurn === 0) {
+            toolTurn = 1;
+            return fauxAssistantMessage(
+              [
+                fauxToolCall('memory_read', {}),
+                fauxToolCall('memory_append', { note: 'SHOULD_NEVER_BE_WRITTEN' }),
+              ],
+              { stopReason: 'toolUse' },
+            );
+          }
+          for (const msg of ctx.messages) {
+            if (msg.role === 'toolResult') {
+              for (const part of msg.content) {
+                if ('text' in part) toolResultsSeen.push(part.text);
+              }
+            }
+          }
+          return fauxAssistantMessage('off-done');
+        }
+
+        if (userText.includes('CONV_ON')) {
+          const list = capturedPayloads.get('on') ?? [];
+          list.push(promptText);
+          capturedPayloads.set('on', list);
+          return fauxAssistantMessage('on-done');
+        }
+
+        return fauxAssistantMessage('other-done');
+      });
+
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => makeStepModels(),
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    const events: DaemonEvent[] = [];
+    engine.subscribe((e) => events.push(e));
+
+    const convOff = await engine.createConversation({ title: 'Off Chat' });
+    const convOn = await engine.createConversation({ title: 'On Chat' });
+
+    const ctxOff0 = await engine.getContext(convOff.id);
+    assert.equal(ctxOff0.memory, true);
+    const ctxOff1 = await engine.updateContext({
+      conversationId: convOff.id,
+      expectedRevision: ctxOff0.revision,
+      memory: false,
+    });
+    assert.equal(ctxOff1.memory, false);
+
+    // Run both conversations concurrently!
+    const doneOff = waitForEvent(
+      events,
+      engine,
+      (e) => e.conversationId === convOff.id && e.message?.content === 'off-done',
+      'run_completed',
+    );
+    const doneOn = waitForEvent(
+      events,
+      engine,
+      (e) => e.conversationId === convOn.id && e.message?.content === 'on-done',
+      'run_completed',
+    );
+
+    await Promise.all([
+      engine.sendMessage(convOff.id, 'CONV_OFF check memory'),
+      engine.sendMessage(convOn.id, 'CONV_ON check memory'),
+    ]);
+
+    await Promise.all([doneOff, doneOn]);
+
+    const offPayload = (capturedPayloads.get('off') ?? []).join('\n');
+    const onPayload = (capturedPayloads.get('on') ?? []).join('\n');
+    assert.ok(!offPayload.includes(note));
+    assert.ok(onPayload.includes(note));
+    assert.ok(toolResultsSeen.some((t) => t.includes('MEMORY_DISABLED')));
+    assert.ok(!toolResultsSeen.some((t) => t.includes(note)));
+
+    const afterDisk = await memory.read();
+    const disabledToolWrites = afterDisk.includes('SHOULD_NEVER_BE_WRITTEN') ? 1 : 0;
+    assert.equal(disabledToolWrites, 0);
+
+    // Restart engine (simulating recovered turn) and prove memory stays OFF for convOff!
+    await engine.close();
+    enginesToClose.pop();
+
+    toolTurn = 0;
+    capturedPayloads.clear();
+    const engine2 = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => makeStepModels(),
+    });
+    enginesToClose.push(engine2);
+    await engine2.start();
+    const events2: DaemonEvent[] = [];
+    engine2.subscribe((e) => events2.push(e));
+
+    const ctxAfterRestart = await engine2.getContext(convOff.id);
+    assert.equal(ctxAfterRestart.memory, false);
+
+    const doneOff2 = waitForEvent(
+      events2,
+      engine2,
+      (e) => e.conversationId === convOff.id && e.message?.content === 'off-done',
+      'run_completed',
+    );
+    await engine2.sendMessage(convOff.id, 'CONV_OFF resumed turn');
+    await doneOff2;
+
+    const resumedOffPayload = (capturedPayloads.get('off') ?? []).join('\n');
+    assert.ok(!resumedOffPayload.includes(note));
+    const afterRestartDisk = await memory.read();
+    assert.equal(afterRestartDisk.includes('SHOULD_NEVER_BE_WRITTEN'), false);
+  });
 });

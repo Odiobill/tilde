@@ -5,6 +5,8 @@ import type {
   CustomProviderConfig,
   Draft,
   LocalModelCandidate,
+  MemoryRevisionDetail,
+  MemoryRevisionMeta,
   PiAuthStatus,
   TaskRow,
   TaskSummary,
@@ -43,6 +45,11 @@ import {
 import { resolveWebElevationMode } from './views/plan-card.js';
 import { renderRail } from './views/rail.js';
 import { renderTasksView, type TaskCenterFilter } from './views/tasks.js';
+import {
+  renderMemoryUpdateNotice,
+  type MemoryConflictState,
+  type MemoryUpdateNotice,
+} from './views/memory.js';
 import { renderSettingsDrawer, type NotificationPermissionState } from './views/settings.js';
 
 export interface MountTildeWebAppDeps {
@@ -322,6 +329,14 @@ function shouldNotifyEvent(event: TildeEvent): { title: string; body: string } |
       return {
         title: 'Tilde: Task failed',
         body: event.error,
+      };
+    case 'memory_updated':
+      if (event.origin !== 'assistant') {
+        return undefined;
+      }
+      return {
+        title: 'Tilde: Memory updated',
+        body: 'Machine notes were updated. Open Tilde to review or undo.',
       };
     default:
       return undefined;
@@ -660,6 +675,11 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
   let memoryDraft: string | undefined;
   let memorySaving = false;
   let memoryError: string | undefined;
+  let memoryConflict: MemoryConflictState | undefined;
+  let memoryHistory: MemoryRevisionMeta[] = [];
+  let memoryHistoryLoading = false;
+  let memoryPreview: MemoryRevisionDetail | undefined;
+  let memoryNotice: MemoryUpdateNotice | undefined;
   let profileRefreshing = false;
 
   let onboardingStep: OnboardingStep = 1;
@@ -826,6 +846,18 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
             : { ...oauthView, status: 'failed', error: event.error };
       }
       store.dispatch({ type: 'event', event });
+      if (event.type === 'memory_updated' && event.origin === 'assistant') {
+        memoryNotice = {
+          revision: event.revision,
+          ...(event.previousRevision !== undefined
+            ? { previousRevision: event.previousRevision }
+            : {}),
+          origin: event.origin,
+          observedAt: event.observedAt,
+          byteLength: event.byteLength,
+        };
+        renderWorkspaceSlot(store.getState());
+      }
       if (event.type === 'oauth_completed') void refreshProviders();
       else emitBrowserNotification(event);
       if (
@@ -898,6 +930,16 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
     const summary = store.getState().conversations.find((c) => c.id === conversationId);
     await draftController.loadConversation(conversationId, summary?.contextRevision);
     if (destroyed || store.getState().activeConversationId !== conversationId) return;
+    if (capabilities.raw.includes('context.policy')) {
+      void transport
+        .call('context.get', { conversationId })
+        .then((ctx) => {
+          if (!destroyed && store.getState().activeConversationId === conversationId) {
+            store.dispatch({ type: 'context_loaded', context: ctx });
+          }
+        })
+        .catch(() => undefined);
+    }
     syncActiveDraftToComposer();
   };
 
@@ -1000,8 +1042,8 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
       onboardingPiAuth = piAuthRes.value;
     }
 
-    const memoryContent =
-      memoryRes.status === 'fulfilled' ? memoryRes.value.content : undefined;
+    const memoryVal = memoryRes.status === 'fulfilled' ? memoryRes.value : undefined;
+    const memoryContent = memoryVal?.content;
     if (memoryContent !== undefined && memoryDraft === undefined) {
       memoryDraft = memoryContent;
     }
@@ -1064,6 +1106,10 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
         profile: profileRes.status === 'fulfilled' ? profileRes.value : undefined,
         providers: providersRes.status === 'fulfilled' ? providersRes.value : undefined,
         memory: memoryContent,
+        memoryRevision: memoryVal?.revision,
+        memoryObservedAt: memoryVal?.observedAt,
+        memoryOrigin: memoryVal?.origin,
+        memoryProfileConflicts: memoryVal?.profileConflicts,
         conversations,
         tasks,
       },
@@ -1760,6 +1806,61 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
     if (connectionBanner) {
       bannerSlot.appendChild(connectionBanner);
     }
+    if (memoryNotice) {
+      const currentNotice = memoryNotice;
+      bannerSlot.appendChild(
+        renderMemoryUpdateNotice(doc, currentNotice, {
+          onReview: () => {
+            section = 'Machine & memory';
+            store.dispatch({ type: 'settings_set', open: true });
+            void transport
+              .call('memory.get', undefined)
+              .then((res) => {
+                if (destroyed) return;
+                memoryDraft = res.content;
+                store.dispatch({
+                  type: 'memory_updated',
+                  content: res.content,
+                  revision: res.revision,
+                  observedAt: res.observedAt,
+                  origin: res.origin,
+                  profileConflicts: res.profileConflicts ?? [],
+                });
+                renderSettingsSlot(store.getState());
+              })
+              .catch(() => undefined);
+          },
+          onUndo: (targetRevision) => {
+            const expectedRevision = store.getState().memoryRevision ?? currentNotice.revision;
+            void transport
+              .call('memory.undo', { targetRevision, expectedRevision })
+              .then((res) => {
+                if (destroyed) return;
+                memoryDraft = res.content;
+                memoryNotice = undefined;
+                store.dispatch({
+                  type: 'memory_updated',
+                  content: res.content,
+                  revision: res.revision,
+                  origin: 'user',
+                });
+                renderWorkspaceSlot(store.getState());
+                renderSettingsSlot(store.getState());
+              })
+              .catch((err: unknown) => {
+                memoryError = errorMessage(err);
+                section = 'Machine & memory';
+                store.dispatch({ type: 'settings_set', open: true });
+                renderSettingsSlot(store.getState());
+              });
+          },
+          onDismiss: () => {
+            memoryNotice = undefined;
+            renderWorkspaceSlot(store.getState());
+          },
+        }),
+      );
+    }
 
     clearElement(scrollRegion);
     scrollRegion.appendChild(
@@ -1861,6 +1962,10 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
           memoryDraft,
           memorySaving,
           memoryError,
+          memoryConflict,
+          memoryHistory,
+          memoryHistoryLoading,
+          memoryPreview,
           profileRefreshing,
           notificationPermission: getNotificationPermission(win),
           onMemoryDraftChange: (content) => {
@@ -1869,15 +1974,97 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
           onSaveMemory: (content) => {
             memorySaving = true;
             memoryError = undefined;
+            memoryConflict = undefined;
             renderSettingsSlot(store.getState());
+            const expectedRevision = store.getState().memoryRevision ?? 'mem:legacy:0';
             void transport
-              .call('memory.set', { content })
-              .then(() => {
+              .call('memory.set', { content, expectedRevision })
+              .then((res) => {
                 if (destroyed) {
                   return;
                 }
                 memoryDraft = content;
-                store.dispatch({ type: 'memory_updated', content });
+                store.dispatch({
+                  type: 'memory_updated',
+                  content,
+                  ...(res && typeof res.revision === 'string' ? { revision: res.revision } : {}),
+                  origin: 'user',
+                });
+              })
+              .catch((err: unknown) => {
+                const errObj = err as { code?: string; data?: Record<string, unknown> } | undefined;
+                const code = errObj?.code ?? (typeof errObj?.data?.code === 'string' ? errObj.data.code : undefined);
+                if (code === 'REVISION_CONFLICT') {
+                  const data = errObj?.data ?? {};
+                  memoryConflict = {
+                    currentRevision:
+                      typeof data.currentRevision === 'string' ? data.currentRevision : '',
+                    currentContent:
+                      typeof data.currentContent === 'string' ? data.currentContent : '',
+                    proposedContent: content,
+                  };
+                  if (typeof data.currentRevision === 'string') {
+                    store.dispatch({
+                      type: 'memory_updated',
+                      content:
+                        typeof data.currentContent === 'string'
+                          ? data.currentContent
+                          : store.getState().memory,
+                      revision: data.currentRevision,
+                    });
+                  }
+                } else {
+                  memoryError = errorMessage(err);
+                }
+              })
+              .finally(() => {
+                memorySaving = false;
+                renderSettingsSlot(store.getState());
+              });
+          },
+          onReloadMemory: () => {
+            memoryError = undefined;
+            memoryConflict = undefined;
+            void transport
+              .call('memory.get', undefined)
+              .then((res) => {
+                if (destroyed) {
+                  return;
+                }
+                memoryDraft = res.content;
+                store.dispatch({
+                  type: 'memory_updated',
+                  content: res.content,
+                  revision: res.revision,
+                  observedAt: res.observedAt,
+                  origin: res.origin,
+                  profileConflicts: res.profileConflicts ?? [],
+                });
+                renderSettingsSlot(store.getState());
+              })
+              .catch((err: unknown) => {
+                memoryError = errorMessage(err);
+                renderSettingsSlot(store.getState());
+              });
+          },
+          onClearMemory: () => {
+            memorySaving = true;
+            memoryError = undefined;
+            memoryConflict = undefined;
+            renderSettingsSlot(store.getState());
+            const expectedRevision = store.getState().memoryRevision ?? 'mem:legacy:0';
+            void transport
+              .call('memory.set', { content: '', expectedRevision })
+              .then((res) => {
+                if (destroyed) return;
+                memoryDraft = '';
+                store.dispatch({
+                  type: 'memory_updated',
+                  content: '',
+                  revision: res.revision,
+                  origin: 'user',
+                  profileConflicts: [],
+                });
               })
               .catch((err: unknown) => {
                 memoryError = errorMessage(err);
@@ -1887,20 +2074,133 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
                 renderSettingsSlot(store.getState());
               });
           },
-          onReloadMemory: () => {
+          onClearMemoryHistory: () => {
             memoryError = undefined;
             void transport
-              .call('memory.get', undefined)
-              .then((res) => {
-                if (destroyed) {
-                  return;
-                }
-                memoryDraft = res.content;
-                store.dispatch({ type: 'memory_updated', content: res.content });
+              .call('memory.clearHistory', undefined)
+              .then(() => {
+                if (destroyed) return;
+                memoryHistory = [];
+                memoryPreview = undefined;
                 renderSettingsSlot(store.getState());
               })
               .catch((err: unknown) => {
                 memoryError = errorMessage(err);
+                renderSettingsSlot(store.getState());
+              });
+          },
+          onLoadMemoryHistory: () => {
+            memoryHistoryLoading = true;
+            memoryError = undefined;
+            renderSettingsSlot(store.getState());
+            void transport
+              .call('memory.history', undefined)
+              .then((res) => {
+                if (destroyed) return;
+                memoryHistory = res.revisions;
+              })
+              .catch((err: unknown) => {
+                memoryError = errorMessage(err);
+              })
+              .finally(() => {
+                memoryHistoryLoading = false;
+                renderSettingsSlot(store.getState());
+              });
+          },
+          onPreviewMemoryRevision: (revision) => {
+            memoryError = undefined;
+            void transport
+              .call('memory.revision', { revision })
+              .then((detail) => {
+                if (destroyed) return;
+                memoryPreview = detail;
+                renderSettingsSlot(store.getState());
+              })
+              .catch((err: unknown) => {
+                memoryError = errorMessage(err);
+                renderSettingsSlot(store.getState());
+              });
+          },
+          onUndoMemoryRevision: (targetRevision) => {
+            memorySaving = true;
+            memoryError = undefined;
+            memoryConflict = undefined;
+            renderSettingsSlot(store.getState());
+            const expectedRevision = store.getState().memoryRevision ?? 'mem:legacy:0';
+            void transport
+              .call('memory.undo', { targetRevision, expectedRevision })
+              .then((res) => {
+                if (destroyed) return;
+                memoryDraft = res.content;
+                memoryNotice = undefined;
+                store.dispatch({
+                  type: 'memory_updated',
+                  content: res.content,
+                  revision: res.revision,
+                  origin: 'user',
+                });
+              })
+              .catch((err: unknown) => {
+                memoryError = errorMessage(err);
+              })
+              .finally(() => {
+                memorySaving = false;
+                renderSettingsSlot(store.getState());
+              });
+          },
+          onToggleChatMemory: (enabled) => {
+            const activeCtx = store.getState().activeContext;
+            if (!activeCtx) return;
+            void transport
+              .call('context.update', {
+                conversationId: activeCtx.conversationId,
+                expectedRevision: activeCtx.revision,
+                memory: enabled,
+              })
+              .then((updated) => {
+                if (destroyed) return;
+                store.dispatch({ type: 'context_loaded', context: updated });
+                renderSettingsSlot(store.getState());
+              })
+              .catch((err: unknown) => {
+                memoryError = errorMessage(err);
+                renderSettingsSlot(store.getState());
+              });
+          },
+          onResolveMemoryConflict: (choice) => {
+            const conflict = memoryConflict;
+            if (!conflict) return;
+            if (choice === 'use-latest') {
+              memoryDraft = conflict.currentContent;
+              memoryConflict = undefined;
+              renderSettingsSlot(store.getState());
+              return;
+            }
+            // Keep proposed text and retry against latest revision.
+            const proposed = conflict.proposedContent;
+            memoryConflict = undefined;
+            memorySaving = true;
+            renderSettingsSlot(store.getState());
+            void transport
+              .call('memory.set', {
+                content: proposed,
+                expectedRevision: conflict.currentRevision,
+              })
+              .then((res) => {
+                if (destroyed) return;
+                memoryDraft = proposed;
+                store.dispatch({
+                  type: 'memory_updated',
+                  content: proposed,
+                  revision: res.revision,
+                  origin: 'user',
+                });
+              })
+              .catch((err: unknown) => {
+                memoryError = errorMessage(err);
+              })
+              .finally(() => {
+                memorySaving = false;
                 renderSettingsSlot(store.getState());
               });
           },

@@ -166,9 +166,14 @@ export function createSubmissionCoordinator(workspace: WorkspaceStore): Submissi
 
         const nextRevision: Revision = `ctx:${crypto.randomUUID().slice(0, 16)}`;
         db.prepare(
-          `INSERT OR REPLACE INTO conversation_context (
+          `INSERT INTO conversation_context (
             conversation_id, provider_id, model_id, context_revision, updated_at
-          ) VALUES (?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?)
+          ON CONFLICT(conversation_id) DO UPDATE SET
+            provider_id = excluded.provider_id,
+            model_id = excluded.model_id,
+            context_revision = excluded.context_revision,
+            updated_at = excluded.updated_at`,
         ).run(conversationId, pVal, mVal, nextRevision, new Date().toISOString());
         return nextRevision;
       });

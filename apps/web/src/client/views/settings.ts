@@ -1,3 +1,8 @@
+import type {
+  MemoryRevisionDetail,
+  MemoryRevisionMeta,
+} from '@tilde/protocol';
+import { renderMemorySection, type MemoryConflictState } from './memory.js';
 import { renderModels } from './models.js';
 import { renderProviders, type ProvidersCallbacks } from './providers.js';
 import { el } from '../dom.js';
@@ -14,11 +19,22 @@ export interface SettingsCallbacks extends ProvidersCallbacks {
   memoryDraft?: string;
   memorySaving?: boolean;
   memoryError?: string;
+  memoryConflict?: MemoryConflictState;
+  memoryHistory?: MemoryRevisionMeta[];
+  memoryHistoryLoading?: boolean;
+  memoryPreview?: MemoryRevisionDetail;
   profileRefreshing?: boolean;
   notificationPermission?: NotificationPermissionState;
   onMemoryDraftChange(content: string): void;
   onSaveMemory(content: string): void;
   onReloadMemory(): void;
+  onClearMemory?(): void;
+  onClearMemoryHistory?(): void;
+  onLoadMemoryHistory?(): void;
+  onPreviewMemoryRevision?(revision: string): void;
+  onUndoMemoryRevision?(targetRevision: string): void;
+  onToggleChatMemory?(enabled: boolean): void;
+  onResolveMemoryConflict?(choice: 'keep-mine' | 'use-latest'): void;
   onRefreshProfile(): void;
   onSelectDefaultModel(providerId: string, modelId: string): void;
   onRerunSetup(): void;
@@ -50,52 +66,7 @@ export function renderSettingsDrawer(
   state: WebAppState,
   callbacks: SettingsCallbacks,
 ): HTMLElement {
-  const currentDraft = callbacks.memoryDraft ?? state.memory;
-  const isDirty = currentDraft !== state.memory;
   const permission: NotificationPermissionState = callbacks.notificationPermission ?? 'unsupported';
-
-  const memoryTextarea = el(doc, 'textarea', {
-    className: 'input settings-memory-input',
-    attrs: {
-      rows: '8',
-      'aria-label': 'Living memory (memory.md)',
-      placeholder: '# Machine notes, preferences, and conventions…',
-    },
-    dataset: { field: 'memory' },
-  });
-  memoryTextarea.value = currentDraft;
-
-  const dirtyBadge = el(doc, 'span', {
-    className: isDirty ? 'dirty-indicator is-dirty' : 'dirty-indicator',
-    dataset: { dirty: isDirty ? 'true' : 'false' },
-    text: isDirty ? 'Unsaved changes' : 'Saved',
-  });
-
-  const saveMemoryBtn = el(doc, 'button', {
-    className: 'btn btn-accent',
-    attrs: {
-      type: 'button',
-      disabled: !isDirty || callbacks.memorySaving ? true : undefined,
-    },
-    dataset: { action: 'save-memory' },
-    text: callbacks.memorySaving ? 'Saving…' : 'Save',
-    on: { click: () => callbacks.onSaveMemory(memoryTextarea.value) },
-  });
-
-  memoryTextarea.addEventListener('input', () => {
-    const nextDirty = memoryTextarea.value !== state.memory;
-    dirtyBadge.textContent = nextDirty ? 'Unsaved changes' : 'Saved';
-    dirtyBadge.dataset.dirty = nextDirty ? 'true' : 'false';
-    dirtyBadge.classList.toggle('is-dirty', nextDirty);
-    if (nextDirty && !callbacks.memorySaving) {
-      saveMemoryBtn.removeAttribute('disabled');
-      saveMemoryBtn.disabled = false;
-    } else if (!nextDirty) {
-      saveMemoryBtn.setAttribute('disabled', '');
-      saveMemoryBtn.disabled = true;
-    }
-    callbacks.onMemoryDraftChange(memoryTextarea.value);
-  });
 
   const themeOptions: Array<{ value: ThemePreference; label: string }> = [
     { value: 'system', label: 'System' },
@@ -182,43 +153,49 @@ export function renderSettingsDrawer(
               text: profile.systemdUserActive ? 'Active' : 'Inactive',
             }),
           ),
+          el(
+            doc,
+            'div',
+            { className: 'profile-row' },
+            el(doc, 'dt', { className: 'profile-term', text: 'Collected' }),
+            el(doc, 'dd', {
+              className: 'profile-desc',
+              text: profile.collectedAt,
+            }),
+          ),
         )
       : el(doc, 'p', { className: 'section-hint', text: 'No machine profile loaded yet.' }),
+    el(doc, 'p', {
+      className: 'section-hint',
+      text: 'This machine profile is sent with model requests so Tilde knows your Linux setup.',
+    }),
   );
 
-  const memorySection = el(
-    doc,
-    'section',
-    { className: 'settings-section', attrs: { 'aria-label': 'Living memory' } },
-    el(
-      doc,
-      'div',
-      { className: 'settings-section-header' },
-      el(doc, 'h3', { className: 'section-heading', text: 'Living memory (memory.md)' }),
-      dirtyBadge,
-    ),
-    memoryTextarea,
-    callbacks.memoryError
-      ? el(doc, 'p', {
-          className: 'inline-alert inline-alert--accent',
-          attrs: { role: 'alert' },
-          text: callbacks.memoryError,
-        })
-      : null,
-    el(
-      doc,
-      'div',
-      { className: 'settings-actions-row' },
-      el(doc, 'button', {
-        className: 'btn btn-ghost',
-        attrs: { type: 'button' },
-        dataset: { action: 'reload-memory' },
-        text: 'Reload',
-        on: { click: () => callbacks.onReloadMemory() },
-      }),
-      saveMemoryBtn,
-    ),
-  );
+  const memorySection = renderMemorySection(doc, {
+    memory: state.memory,
+    memoryRevision: state.memoryRevision,
+    memoryObservedAt: state.memoryObservedAt,
+    memoryOrigin: state.memoryOrigin,
+    memoryDraft: callbacks.memoryDraft,
+    memorySaving: callbacks.memorySaving,
+    memoryError: callbacks.memoryError,
+    memoryConflict: callbacks.memoryConflict,
+    profileConflicts: state.memoryProfileConflicts,
+    memoryHistory: callbacks.memoryHistory,
+    memoryHistoryLoading: callbacks.memoryHistoryLoading,
+    previewRevision: callbacks.memoryPreview,
+    activeContext: state.activeContext,
+    onMemoryDraftChange: callbacks.onMemoryDraftChange,
+    onSaveMemory: callbacks.onSaveMemory,
+    onReloadMemory: callbacks.onReloadMemory,
+    onClearMemory: callbacks.onClearMemory,
+    onClearMemoryHistory: callbacks.onClearMemoryHistory,
+    onLoadMemoryHistory: callbacks.onLoadMemoryHistory,
+    onPreviewMemoryRevision: callbacks.onPreviewMemoryRevision,
+    onUndoMemoryRevision: callbacks.onUndoMemoryRevision,
+    onToggleChatMemory: callbacks.onToggleChatMemory,
+    onResolveMemoryConflict: callbacks.onResolveMemoryConflict,
+  });
 
   const modelSection = el(
     doc,

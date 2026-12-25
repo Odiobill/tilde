@@ -1,4 +1,4 @@
-import type { NoteOrigin } from './context.js';
+import type { ContextView, NoteOrigin } from './context.js';
 import type { Revision, Stamp } from './workspace.js';
 
 export interface DistroInfo {
@@ -312,6 +312,12 @@ export type DaemonEventPayload =
       restoredFromRevision?: Revision;
       byteLength: number;
       observedAt: string;
+      timestamp: string;
+    }
+  | {
+      type: 'context_updated';
+      conversationId: string;
+      context: ContextView;
       timestamp: string;
     };
 

@@ -616,6 +616,99 @@ describe('renderSettingsDrawer', () => {
     assert.equal(drawer.querySelector('button[data-action="copy-shortcut"]'), null);
     assert.doesNotMatch(drawer.textContent, /tilde web --app/);
   });
+
+  it('shows dated profile conflicts, memory history/undo/clear, per-chat off-switch caveats, and Review/Undo after Memory updated (M3.2)', () => {
+    const doc = createFakeDocument();
+    const calls: string[] = [];
+
+    const state = makeState({
+      settingsOpen: true,
+      memory: '# Notes\n- Runs Ubuntu\n',
+      memoryRevision: 'mem:2:cur',
+      memoryObservedAt: '2026-12-20T09:00:00.000Z',
+      memoryOrigin: 'assistant',
+      memoryProfileConflicts: [
+        {
+          field: 'distro',
+          noteExcerpt: '- Runs Ubuntu',
+          noteObservedAt: '2026-12-20T09:00:00.000Z',
+          profileValue: 'Arch Linux',
+          profileCollectedAt: '2026-12-19T07:00:00.000Z',
+        },
+      ],
+      activeContext: {
+        conversationId: '1',
+        revision: 'ctx:1:1',
+        destination: { providerId: 'anthropic', modelId: 'claude-sonnet-4-5', endpointId: '' },
+        memory: true,
+        skills: true,
+      },
+    });
+
+    const drawer = renderSettingsDrawer(
+      doc.asDocument(),
+      state,
+      makeSettingsCallbacks({
+        section: 'Machine & memory',
+        memoryHistory: [
+          {
+            revision: 'mem:2:cur',
+            previousRevision: 'mem:1:prev',
+            observedAt: '2026-12-20T09:00:00.000Z',
+            origin: 'assistant',
+            byteLength: 22,
+            sha256: 'a'.repeat(64),
+            isCurrent: true,
+          },
+          {
+            revision: 'mem:1:prev',
+            observedAt: '2026-12-19T08:00:00.000Z',
+            origin: 'user',
+            byteLength: 10,
+            sha256: 'b'.repeat(64),
+            isCurrent: false,
+          },
+        ],
+        onClearMemory: () => calls.push('clear-memory'),
+        onClearMemoryHistory: () => calls.push('clear-history'),
+        onLoadMemoryHistory: () => calls.push('load-history'),
+        onPreviewMemoryRevision: (rev) => calls.push(`preview:${rev}`),
+        onUndoMemoryRevision: (rev) => calls.push(`undo:${rev}`),
+        onToggleChatMemory: (enabled) => calls.push(`toggle-chat-memory:${enabled}`),
+      }),
+    ) as unknown as FakeElement;
+
+    // Shows dated profile conflicts and explicit caveats on off-switch + backups/history.
+    assert.match(drawer.textContent, /Runs Ubuntu/);
+    assert.match(drawer.textContent, /Arch Linux/);
+    assert.match(drawer.textContent, /2026-12-19T07:00:00\.000Z/);
+    assert.match(drawer.textContent, /does not retract earlier messages/i);
+    assert.match(drawer.textContent, /backups may still contain older notes/i);
+
+    click(drawer.querySelector('button[data-action="toggle-chat-memory"]')!);
+    click(drawer.querySelector('button[data-action="clear-memory"]')!);
+    click(drawer.querySelector('button[data-action="clear-memory-history"]')!);
+    click(drawer.querySelector('button[data-action="load-memory-history"]')!);
+    const previewBtn = drawer
+      .querySelectorAll('button[data-action="preview-memory-revision"]')
+      .find((b) => b.dataset.revision === 'mem:1:prev');
+    assert.ok(previewBtn);
+    click(previewBtn);
+    const undoBtn = drawer
+      .querySelectorAll('button[data-action="undo-memory-revision"]')
+      .find((b) => b.dataset.revision === 'mem:1:prev');
+    assert.ok(undoBtn);
+    click(undoBtn);
+
+    assert.deepEqual(calls, [
+      'toggle-chat-memory:false',
+      'clear-memory',
+      'clear-history',
+      'load-history',
+      'preview:mem:1:prev',
+      'undo:mem:1:prev',
+    ]);
+  });
 });
 
 describe('mountTildeWebApp', () => {

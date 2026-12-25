@@ -1,17 +1,32 @@
 import { formatProfileForPrompt } from '@tilde/linux';
 import type { MachineProfile } from '@tilde/protocol';
 
+export interface BuildSystemPromptOptions {
+  memoryEnabled?: boolean;
+  skillsEnabled?: boolean;
+}
+
 /**
  * Builds Tilde's complete system prompt from the live `MachineProfile`
  * and user-editable living `memory.md` content.
  */
-export function buildSystemPrompt(profile: MachineProfile, memory: string): string {
+export function buildSystemPrompt(
+  profile: MachineProfile,
+  memory: string,
+  options?: BuildSystemPromptOptions,
+): string {
   const formattedProfile = formatProfileForPrompt(profile);
-  const trimmedMemory = memory.trim();
-  const memorySection =
-    trimmedMemory.length > 0
+  const memoryEnabled = options?.memoryEnabled !== false;
+  const trimmedMemory = memoryEnabled ? memory.trim() : '';
+  const memorySection = memoryEnabled
+    ? trimmedMemory.length > 0
       ? trimmedMemory
-      : '(empty — no saved notes yet)';
+      : '(empty — no saved notes yet)'
+    : '(shared machine memory is disabled for this conversation; do not read or update memory.md)';
+
+  const memoryGuideline = memoryEnabled
+    ? '- **Living memory:** Use `memory_append` sparingly for genuinely durable machine facts or user preferences (e.g., preferred AUR helper, custom storage layout, hardware quirks).'
+    : '- **Living memory:** Shared memory (`memory_read`, `memory_append`) is disabled for this conversation and must not be read or updated.';
 
   return [
     'You are Tilde, a calm, trustworthy, strictly local personal Linux assistant.',
@@ -27,7 +42,7 @@ export function buildSystemPrompt(profile: MachineProfile, memory: string): stri
     '- **Autonomous read & user-space tasks:** Inspecting files, checking systemd units or journals, diagnosing issues, running ordinary user-level commands (`shell_run`, `file_read`, `file_write`, `file_edit`, `dir_list`), and updating durable machine notes (`memory_read`, `memory_append`) should proceed directly without asking unnecessary permission.',
     '- **Use `codemode` for low-token inspection:** Prefer the `codemode` tool (which exposes the `linux` namespace: `linux_machine_profile`, `linux_read_file`, `linux_list_dir`, `linux_command`, `linux_systemd_status`, `linux_journal_tail`) when gathering multi-step diagnostics, filtering logs, or summarizing system state inside QuickJS so raw output stays out of conversation context.',
     '- **Non-privileged shell boundary:** `shell_run` executes in the user’s real login environment (`HOME`, `PATH`, `XDG_*`, `SHELL`) with `stdin` ignored and `SUDO_ASKPASS=/bin/false`. Never attempt interactive `sudo` or ambient privilege escalation inside `shell_run`.',
-    '- **Living memory:** Use `memory_append` sparingly for genuinely durable machine facts or user preferences (e.g., preferred AUR helper, custom storage layout, hardware quirks).',
+    memoryGuideline,
     '',
     '## Prudence Rules & `propose_plan`',
     '- **Always use `propose_plan` (and warn clearly in plain language) before:**',

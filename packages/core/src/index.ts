@@ -19,7 +19,16 @@ export {
   probeLocalEndpoints,
   type LocalProbeEndpoint,
 } from './local-probe.js';
-export { buildSystemPrompt } from './prompt.js';
+export { buildSystemPrompt, type BuildSystemPromptOptions } from './prompt.js';
+export {
+  ClientUpgradeRequiredError,
+  ContextPolicyConflictError,
+  createContextStore,
+  detectMemoryProfileConflicts,
+  initialContextRevision,
+  type ContextStore,
+  type ConversationContextRecord,
+} from './context.js';
 export {
   PLAN_DECISION_SIGNAL,
   createTildeToolsExtension,

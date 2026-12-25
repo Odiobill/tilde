@@ -64,7 +64,7 @@ describe('tilde memory', () => {
 
   it('prints muted empty hint when memory.md is empty and prints content otherwise', async () => {
     const emptyFake = new FakeDaemonClient();
-    emptyFake.respond('memory.get', () => ({ content: '' }));
+    emptyFake.respond('memory.get', () => ({ content: '', revision: 'mem:1:empty' }));
     const emptyCtx = await makeCtx(emptyFake);
     try {
       const code = await runMemory(emptyCtx.ctx, { kind: 'memory', action: 'print' });
@@ -78,7 +78,7 @@ describe('tilde memory', () => {
     }
 
     const contentFake = new FakeDaemonClient();
-    contentFake.respond('memory.get', () => ({ content: '- uses systemd\n' }));
+    contentFake.respond('memory.get', () => ({ content: '- uses systemd\n', revision: 'mem:2:sysd' }));
     const contentCtx = await makeCtx(contentFake);
     try {
       const code = await runCli(['memory', 'print'], contentCtx.ctx);
@@ -92,10 +92,12 @@ describe('tilde memory', () => {
   it('edit writes appended content via memory.set when memory.md did not change concurrently', async () => {
     const fake = new FakeDaemonClient();
     let savedContent: string | undefined;
-    fake.respond('memory.get', () => ({ content: '- Arch Linux\n' }));
+    let savedExpected: string | undefined;
+    fake.respond('memory.get', () => ({ content: '- Arch Linux\n', revision: 'mem:1:arch' }));
     fake.respond('memory.set', (params) => {
       savedContent = params.content;
-      return { ok: true as const };
+      savedExpected = params.expectedRevision;
+      return { ok: true as const, revision: 'mem:2:paru' };
     });
 
     const { root, ctx, cleanup } = await makeCtx(fake);
@@ -112,6 +114,7 @@ describe('tilde memory', () => {
       const code = await runMemory(ctx, { kind: 'memory', action: 'edit' });
       assert.equal(code, ExitCode.Ok);
       assert.equal(savedContent, '- Arch Linux\n- prefers paru\n');
+      assert.equal(savedExpected, 'mem:1:arch');
       assert.deepEqual(
         fake.calls.map((c) => c.method),
         ['memory.get', 'memory.get', 'memory.set'],
@@ -126,7 +129,10 @@ describe('tilde memory', () => {
     let getCount = 0;
     fake.respond('memory.get', () => {
       getCount += 1;
-      return { content: getCount === 1 ? '- original\n' : '- changed remotely\n' };
+      return {
+        content: getCount === 1 ? '- original\n' : '- changed remotely\n',
+        revision: getCount === 1 ? 'mem:1:orig' : 'mem:2:remote',
+      };
     });
     fake.respond('memory.set', () => {
       throw new Error('memory.set must not be called on conflict');
@@ -174,7 +180,7 @@ describe('tilde memory', () => {
     fake.respond('memory.get', () => {
       getCount += 1;
       if (getCount === 1) {
-        return { content: '- original\n' };
+        return { content: '- original\n', revision: 'mem:1:orig' };
       }
       throw new Error('daemon connection lost');
     });
@@ -222,7 +228,7 @@ describe('tilde memory', () => {
 
   it('edit preserves temp file and prints its path to stderr if memory.set fails', async () => {
     const fake = new FakeDaemonClient();
-    fake.respond('memory.get', () => ({ content: '- original\n' }));
+    fake.respond('memory.get', () => ({ content: '- original\n', revision: 'mem:1:orig' }));
     fake.respond('memory.set', () => {
       throw new Error('MEMORY_TOO_LARGE');
     });
@@ -257,6 +263,89 @@ describe('tilde memory', () => {
       if (keptPath) {
         await fs.rm(path.dirname(keptPath), { recursive: true, force: true });
       }
+      await cleanup();
+    }
+  });
+
+  it('supports memory history, show, clear, undo, and prints dated profile conflicts (M3.2)', async () => {
+    const makeFake = () => {
+      const fake = new FakeDaemonClient();
+      fake.respond('memory.get', () => ({
+        content: '- Runs Ubuntu\n',
+        revision: 'mem:3:cur',
+        observedAt: '2026-12-20T09:00:00.000Z',
+        origin: 'user',
+        profileConflicts: [
+          {
+            field: 'distro',
+            noteExcerpt: '- Runs Ubuntu',
+            noteObservedAt: '2026-12-20T09:00:00.000Z',
+            profileValue: 'CachyOS Linux',
+            profileCollectedAt: '2026-12-25T08:00:00.000Z',
+          },
+        ],
+      }));
+      fake.respond('memory.history', () => ({
+        currentRevision: 'mem:3:cur',
+        maxRevisions: 20,
+        maxBytes: 2097152,
+        revisions: [
+          {
+            revision: 'mem:3:cur',
+            previousRevision: 'mem:2:old',
+            observedAt: '2026-12-20T09:00:00.000Z',
+            origin: 'assistant',
+            sourceConversationId: '7',
+            byteLength: 14,
+            sha256: 'a'.repeat(64),
+            isCurrent: true,
+          },
+        ],
+      }));
+      fake.respond('memory.revision', () => ({
+        meta: {
+          revision: 'mem:2:old',
+          observedAt: '2026-12-19T08:00:00.000Z',
+          origin: 'user',
+          byteLength: 10,
+          sha256: 'b'.repeat(64),
+          isCurrent: false,
+        },
+        content: '- Old note\n',
+      }));
+      fake.respond('memory.set', (params) => {
+        assert.equal(params.content, '');
+        assert.equal(params.expectedRevision, 'mem:3:cur');
+        return { ok: true as const, revision: 'mem:4:cleared' };
+      });
+      fake.respond('memory.undo', (params) => {
+        assert.equal(params.targetRevision, 'mem:2:old');
+        assert.equal(params.expectedRevision, 'mem:3:cur');
+        return { ok: true as const, revision: 'mem:5:undone', content: '- Old note\n' };
+      });
+      return fake;
+    };
+
+    const { ctx, getStdout, getStderr, cleanup } = await makeCtx(makeFake());
+    ctx.connect = async () => makeFake();
+    try {
+      assert.equal(await runCli(['memory', 'print'], ctx), ExitCode.Ok);
+      assert.match(getStderr(), /Runs Ubuntu/);
+      assert.match(getStderr(), /CachyOS Linux/);
+
+      assert.equal(await runCli(['memory', 'history'], ctx), ExitCode.Ok);
+      assert.match(getStdout(), /mem:3:cur/);
+      assert.match(getStdout(), /chat:7/);
+
+      assert.equal(await runCli(['memory', 'show', 'mem:2:old'], ctx), ExitCode.Ok);
+      assert.match(getStdout(), /- Old note/);
+
+      assert.equal(await runCli(['memory', 'clear'], ctx), ExitCode.Ok);
+      assert.match(getStdout(), /Retained history remains available/);
+
+      assert.equal(await runCli(['memory', 'undo', 'mem:2:old'], ctx), ExitCode.Ok);
+      assert.match(getStdout(), /mem:5:undone/);
+    } finally {
       await cleanup();
     }
   });

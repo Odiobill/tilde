@@ -30,6 +30,21 @@ import type {
   Window,
 } from './pages.js';
 import type {
+  ContextGetParams,
+  ContextUpdateParams,
+  ContextView,
+  MemoryClearHistoryResult,
+  MemoryGetResult,
+  MemoryHistoryParams,
+  MemoryHistoryResult,
+  MemoryRevisionDetail,
+  MemoryRevisionParams,
+  MemorySetParams,
+  MemorySetResult,
+  MemoryUndoParams,
+  MemoryUndoResult,
+} from './context.js';
+import type {
   ConversationCancelResult,
   ConversationUpdateParams,
   Draft,
@@ -124,11 +139,35 @@ export interface TildeRpcMethods {
   };
   'memory.get': {
     params: undefined;
-    result: { content: string };
+    result: MemoryGetResult;
   };
   'memory.set': {
-    params: { content: string };
-    result: { ok: true };
+    params: MemorySetParams;
+    result: MemorySetResult;
+  };
+  'memory.history': {
+    params: MemoryHistoryParams | undefined;
+    result: MemoryHistoryResult;
+  };
+  'memory.revision': {
+    params: MemoryRevisionParams;
+    result: MemoryRevisionDetail;
+  };
+  'memory.undo': {
+    params: MemoryUndoParams;
+    result: MemoryUndoResult;
+  };
+  'memory.clearHistory': {
+    params: undefined;
+    result: MemoryClearHistoryResult;
+  };
+  'context.get': {
+    params: ContextGetParams;
+    result: ContextView;
+  };
+  'context.update': {
+    params: ContextUpdateParams;
+    result: ContextView;
   };
   'conversations.list': {
     params: undefined;
@@ -269,6 +308,12 @@ export const RPC_METHOD_EXPOSURE: Readonly<Record<TildeRpcMethod, RpcExposure>> 
   'auth.probeLocal': 'browser',
   'memory.get': 'browser',
   'memory.set': 'browser',
+  'memory.history': 'browser',
+  'memory.revision': 'browser',
+  'memory.undo': 'browser',
+  'memory.clearHistory': 'browser',
+  'context.get': 'browser',
+  'context.update': 'browser',
   'conversations.list': 'browser',
   'conversations.page': 'browser',
   'conversations.update': 'browser',
