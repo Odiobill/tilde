@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Tilde
+Comment=Open the Tilde local assistant workspace
+Exec="@TILDE_BIN@" open
+Icon=@TILDE_ICON@
+Terminal=false
+Categories=Utility;System;
+StartupNotify=true

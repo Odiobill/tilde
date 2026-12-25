@@ -12,6 +12,7 @@ import { runExport } from './commands/export.js';
 import { runLogs } from './commands/logs.js';
 import { runMemory } from './commands/memory.js';
 import { runModels } from './commands/models.js';
+import { runOpen } from './commands/open.js';
 import { runRestoreCommand } from './commands/restore.js';
 import { runScheduleCommand } from './commands/schedule.js';
 import { runSetup } from './commands/setup.js';
@@ -45,6 +46,8 @@ async function dispatchCommand(cmd: CliCommand, ctx: CliContext): Promise<number
       return await runUpgradeCommand(ctx, cmd);
     case 'uninstall':
       return await runUninstallCommand(ctx, cmd);
+    case 'open':
+      return await runOpen(ctx, cmd);
     case 'tasks':
       return await runTasks(ctx, cmd);
     case 'logs':

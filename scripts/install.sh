@@ -9,6 +9,7 @@ PREFIX=""
 USE_SYSTEMD=1
 PRINT_UNIT=0
 NODE_MODE="auto"
+INSTALL_DESKTOP_ENTRY=0
 
 usage() {
   cat <<'EOF'
@@ -20,6 +21,7 @@ Options:
   --print-unit       Print the rendered systemd --user unit for --prefix and exit
   --portable-node    Download and use a private Node.js 22 LTS runtime under <prefix>/lib/tilde-node
   --system-node      Require system Node.js >= 22.19.0 and npm on PATH (never download Node.js)
+  --desktop-entry    Install optional desktop application entry and icon (off by default)
   -h, --help         Show this help
 EOF
 }
@@ -64,6 +66,10 @@ while [ "$#" -gt 0 ]; do
         exit 2
       fi
       NODE_MODE="system"
+      shift
+      ;;
+    --desktop-entry)
+      INSTALL_DESKTOP_ENTRY=1
       shift
       ;;
     -h|--help)
@@ -470,6 +476,78 @@ write_launcher "tilde-agentd" "$LIB/apps/daemon/dist/main.js"
 
 INSTALLED_AGENTD_UNIT=""
 INSTALLED_WEB_UNIT=""
+INSTALLED_DESKTOP_ENTRY=""
+INSTALLED_DESKTOP_ICON=""
+
+if [ "$INSTALL_DESKTOP_ENTRY" -eq 1 ]; then
+  DESKTOP_TEMPLATE="$REPO_ROOT/packaging/desktop/tilde.desktop.in"
+  ICON_SOURCE="$REPO_ROOT/apps/web/public/tilde.svg"
+  if [ "$PREFIX" = "/" ]; then
+    DESKTOP_DIR="/share/applications"
+    ICON_DIR="/share/icons/hicolor/scalable/apps"
+  else
+    DESKTOP_DIR="$PREFIX/share/applications"
+    ICON_DIR="$PREFIX/share/icons/hicolor/scalable/apps"
+  fi
+  DESKTOP_PATH="$DESKTOP_DIR/tilde.desktop"
+  ICON_PATH="$ICON_DIR/tilde.svg"
+  mkdir -p "$DESKTOP_DIR" "$ICON_DIR"
+
+  # Preserve any user-edited desktop entry or icon when a prior manifest recorded a different digest.
+  PRESERVE_DESKTOP=$("$NODE_BIN" -e '
+    const crypto = require("node:crypto");
+    const fs = require("node:fs");
+    const manifestPath = process.argv[1];
+    const targetPath = process.argv[2];
+    try {
+      const targetStat = fs.lstatSync(targetPath);
+      if (!targetStat.isFile() || targetStat.isSymbolicLink()) process.exit(0);
+      const actual = crypto.createHash("sha256").update(fs.readFileSync(targetPath)).digest("hex");
+      const m = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+      const rec = (m.desktopResources || []).find((r) => r.path === targetPath);
+      if (rec && rec.sha256 && rec.sha256 !== actual) {
+        process.stdout.write("1");
+      }
+    } catch {}
+  ' "$PREFIX/lib/tilde-runtime/installation.json" "$DESKTOP_PATH")
+
+  if [ "$PRESERVE_DESKTOP" = "1" ]; then
+    printf 'Preserving user-edited desktop entry: %s\n' "$DESKTOP_PATH"
+  else
+    ESCAPED_BIN=$(dquote "$BIN/tilde")
+    render_unit "$ESCAPED_BIN" "$DESKTOP_TEMPLATE" "@TILDE_BIN@" |
+      sed "s|@TILDE_ICON@|$(printf '%s' "$ICON_PATH" | sed -e 's/[&|\\]/\\&/g')|g" > "$DESKTOP_PATH.new"
+    chmod 0644 "$DESKTOP_PATH.new"
+    mv -f "$DESKTOP_PATH.new" "$DESKTOP_PATH"
+  fi
+  INSTALLED_DESKTOP_ENTRY="$DESKTOP_PATH"
+
+  PRESERVE_ICON=$("$NODE_BIN" -e '
+    const crypto = require("node:crypto");
+    const fs = require("node:fs");
+    const manifestPath = process.argv[1];
+    const targetPath = process.argv[2];
+    try {
+      const targetStat = fs.lstatSync(targetPath);
+      if (!targetStat.isFile() || targetStat.isSymbolicLink()) process.exit(0);
+      const actual = crypto.createHash("sha256").update(fs.readFileSync(targetPath)).digest("hex");
+      const m = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+      const rec = (m.desktopResources || []).find((r) => r.path === targetPath);
+      if (rec && rec.sha256 && rec.sha256 !== actual) {
+        process.stdout.write("1");
+      }
+    } catch {}
+  ' "$PREFIX/lib/tilde-runtime/installation.json" "$ICON_PATH")
+
+  if [ "$PRESERVE_ICON" = "1" ]; then
+    printf 'Preserving user-edited desktop icon: %s\n' "$ICON_PATH"
+  else
+    cp "$ICON_SOURCE" "$ICON_PATH.new"
+    chmod 0644 "$ICON_PATH.new"
+    mv -f "$ICON_PATH.new" "$ICON_PATH"
+  fi
+  INSTALLED_DESKTOP_ICON="$ICON_PATH"
+fi
 
 if [ "$USE_SYSTEMD" -eq 1 ]; then
   if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
@@ -507,6 +585,8 @@ TILDE_MANIFEST_RUNTIME_OWNED="$RUNTIME_OWNED" \
 TILDE_MANIFEST_ADOPTED_LEGACY="$HAD_LEGACY_INSTALL" \
 TILDE_MANIFEST_AGENTD_UNIT="$INSTALLED_AGENTD_UNIT" \
 TILDE_MANIFEST_WEB_UNIT="$INSTALLED_WEB_UNIT" \
+TILDE_MANIFEST_DESKTOP_ENTRY="$INSTALLED_DESKTOP_ENTRY" \
+TILDE_MANIFEST_DESKTOP_ICON="$INSTALLED_DESKTOP_ICON" \
 "$NODE_BIN" -e '
   const crypto = require("node:crypto");
   const fs = require("node:fs");
@@ -521,6 +601,8 @@ TILDE_MANIFEST_WEB_UNIT="$INSTALLED_WEB_UNIT" \
   const adoptedFromLegacy = process.env.TILDE_MANIFEST_ADOPTED_LEGACY === "1";
   const agentdUnit = process.env.TILDE_MANIFEST_AGENTD_UNIT || "";
   const webUnit = process.env.TILDE_MANIFEST_WEB_UNIT || "";
+  const desktopEntry = process.env.TILDE_MANIFEST_DESKTOP_ENTRY || "";
+  const desktopIcon = process.env.TILDE_MANIFEST_DESKTOP_ICON || "";
 
   const uid = typeof process.getuid === "function" ? process.getuid() : 0;
   const stateDir = prefix === "/" ? "/lib/tilde-runtime" : path.posix.join(prefix, "lib", "tilde-runtime");
@@ -595,6 +677,25 @@ TILDE_MANIFEST_WEB_UNIT="$INSTALLED_WEB_UNIT" \
     ownedUnits.push({ name: "tilde-web.service", path: webUnit, sha256: hashFile(webUnit).sha256 });
   }
 
+  let priorDesktopResources = [];
+  try {
+    const prev = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    if (Array.isArray(prev.desktopResources)) priorDesktopResources = prev.desktopResources;
+  } catch {}
+
+  const desktopResources = [];
+  if (desktopEntry) {
+    const prevRec = priorDesktopResources.find((r) => r.path === desktopEntry);
+    const current = hashFile(desktopEntry);
+    // If preserved user-edited copy, keep the original installed digest so inspect/uninstall still see it as modified!
+    desktopResources.push(prevRec && prevRec.sha256 !== current.sha256 ? prevRec : { path: desktopEntry, kind: "desktop", ...current });
+  }
+  if (desktopIcon) {
+    const prevRec = priorDesktopResources.find((r) => r.path === desktopIcon);
+    const current = hashFile(desktopIcon);
+    desktopResources.push(prevRec && prevRec.sha256 !== current.sha256 ? prevRec : { path: desktopIcon, kind: "icon", ...current });
+  }
+
   const manifest = {
     manifestVersion: 1,
     installationId,
@@ -611,6 +712,7 @@ TILDE_MANIFEST_WEB_UNIT="$INSTALLED_WEB_UNIT" \
     managedFiles,
     ownedDirectories,
     ownedUnits,
+    ...(desktopResources.length > 0 ? { desktopResources } : {}),
     ...(adoptedFromLegacy ? { adoptedFromLegacy: true } : {}),
   };
 
@@ -622,6 +724,7 @@ TILDE_MANIFEST_WEB_UNIT="$INSTALLED_WEB_UNIT" \
     fs.fsyncSync(fd);
     fs.closeSync(fd);
     fs.renameSync(tmpPath, manifestPath);
+    try { fs.unlinkSync(path.posix.join(stateDir, "uninstalled.json")); } catch {}
   } catch (err) {
     try { fs.closeSync(fd); } catch {}
     try { fs.unlinkSync(tmpPath); } catch {}

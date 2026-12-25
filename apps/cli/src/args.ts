@@ -102,6 +102,11 @@ export type CliCommand =
       yes: boolean;
       json: boolean;
     }
+  | {
+      kind: 'open';
+      taskId?: string;
+      json: boolean;
+    }
   | { kind: 'help'; topic?: string }
   | { kind: 'version' };
 
@@ -1039,6 +1044,31 @@ function parseUninstall(args: string[]): CliCommand {
   };
 }
 
+function parseOpen(args: string[]): CliCommand {
+  const { values, positionals } = runParseArgs(
+    args,
+    {
+      task: { type: 'string' },
+      json: { type: 'boolean', default: false },
+      help: { type: 'boolean', short: 'h' },
+    },
+    true,
+  );
+  if (values.help) {
+    return { kind: 'help', topic: 'open' };
+  }
+  assertNoPositionals(positionals, 'open');
+  const taskId = typeof values.task === 'string' && values.task.trim() ? values.task.trim() : undefined;
+  if (taskId && !CONVERSATION_ID_RE.test(taskId)) {
+    throw new UsageError(`Invalid --task id "${taskId}"`);
+  }
+  return {
+    kind: 'open',
+    ...(taskId ? { taskId } : {}),
+    json: Boolean(values.json),
+  };
+}
+
 function parseHelp(args: string[]): CliCommand {
   const { positionals } = runParseArgs(
     args,
@@ -1076,6 +1106,7 @@ const SUBCOMMAND_PARSERS: Record<string, (args: string[]) => CliCommand> = {
   restore: parseRestore,
   upgrade: parseUpgrade,
   uninstall: parseUninstall,
+  open: parseOpen,
   help: parseHelp,
 };
 
@@ -1317,6 +1348,18 @@ const TOPIC_HELP: Record<string, string> = {
     '      --json               Emit JSON output',
     '  -h, --help               Show this help',
   ].join('\n'),
+  open: [
+    'Usage: tilde open [options]',
+    '',
+    'Open the verified Tilde browser workspace in your default browser on a graphical session.',
+    'Starts local loopback mode only when local mode is configured and an opener is available.',
+    'Never starts a stopped network gateway, substitutes loopback, or passes credentials in URLs.',
+    '',
+    'Options:',
+    '      --task <id>          Refresh and navigate to a specific conversation id',
+    '      --json               Emit JSON output',
+    '  -h, --help               Show this help',
+  ].join('\n'),
 };
 
 export function helpText(topic?: string): string {
@@ -1342,6 +1385,7 @@ export function helpText(topic?: string): string {
     '  schedule [action]        Manage scheduled disk reports via user cron',
     '  daemon [action]          Manage the background daemon (start|stop|status|foreground)',
     '  web [action]             Manage the local web UI bridge (start|stop|status)',
+    '  open                     Open the verified Tilde browser workspace on demand',
     '  backup <directory>       Create a verified private offline backup',
     '  restore <directory>      Check or restore a verified Tilde snapshot',
     '  upgrade                  Verify and apply a local Tilde release bundle',

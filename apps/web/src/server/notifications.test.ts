@@ -107,9 +107,13 @@ describe('createDesktopNotifier', () => {
       assert.equal(call.command, 'notify-send');
       assert.ok(call.args.includes('--'));
     }
-    assert.ok(fake.calls[0]!.args.some((arg) => arg.includes('install nginx')));
-    assert.ok(fake.calls[1]!.args.some((arg) => arg.includes('Done configuring service.')));
-    assert.ok(fake.calls[2]!.args.some((arg) => arg.includes('Permission denied')));
+    // Generic privacy-safe notices by default: never leak prompt/command/model output onto lock screens
+    assert.equal(fake.calls[0]!.args.some((arg) => arg.includes('install nginx')), false);
+    assert.equal(fake.calls[1]!.args.some((arg) => arg.includes('Done configuring service.')), false);
+    assert.equal(fake.calls[2]!.args.some((arg) => arg.includes('Permission denied')), false);
+    assert.ok(fake.calls[0]!.args.some((arg) => /review|approval/i.test(arg)));
+    assert.ok(fake.calls[1]!.args.some((arg) => /finished|completed/i.test(arg)));
+    assert.ok(fake.calls[2]!.args.some((arg) => /failed|attention/i.test(arg)));
 
     notifier.close();
     notifier.handleEvent(planPendingEvent('plan-after-close'));

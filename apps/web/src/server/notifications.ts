@@ -52,30 +52,28 @@ function extractNotification(
   event: TildeEvent,
   redactFn?: (text: string) => string,
 ): { key: string; title: string; body: string } | undefined {
+  // Default to generic, privacy-safe status notices (no command text, prompts, or model output on lock screens).
+  void redactFn;
   switch (event.type) {
     case 'plan_pending': {
-      const summary = sanitizeText(event.plan.summary, redactFn) || 'A plan is waiting for review.';
       return {
         key: `plan_pending:${event.plan.planId}`,
         title: 'Tilde: Approval needed',
-        body: summary,
+        body: 'A plan needs your review. Open Tilde to inspect it.',
       };
     }
     case 'run_completed': {
-      const content = event.message?.content ?? '';
-      const body = sanitizeText(content, redactFn) || 'A background task finished.';
       return {
         key: `run_completed:${event.conversationId}:${event.submissionId ?? event.timestamp}`,
         title: 'Tilde: Task completed',
-        body,
+        body: 'A background task finished. Open Tilde to view the result.',
       };
     }
     case 'run_failed': {
-      const body = sanitizeText(event.error, redactFn) || 'A background task failed.';
       return {
         key: `run_failed:${event.conversationId}:${event.submissionId ?? event.timestamp}`,
         title: 'Tilde: Task failed',
-        body,
+        body: 'A background task failed. Open Tilde to review details.',
       };
     }
     case 'memory_updated': {

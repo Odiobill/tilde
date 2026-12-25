@@ -844,9 +844,11 @@ describe('createWebBridgeServer', () => {
 
     assert.equal(spawnCalls.length, 2);
     assert.equal(spawnCalls[0]!.command, 'notify-send');
-    assert.ok(spawnCalls[0]!.args.some((arg) => arg.includes('Restart nginx')));
+    assert.ok(spawnCalls[0]!.args.some((arg) => /approval needed/i.test(arg)));
+    assert.equal(spawnCalls[0]!.args.some((arg) => arg.includes('Restart nginx')), false);
     assert.equal(spawnCalls[1]!.command, 'notify-send');
-    assert.ok(spawnCalls[1]!.args.some((arg) => arg.includes('Nginx restarted cleanly.')));
+    assert.ok(spawnCalls[1]!.args.some((arg) => /task completed/i.test(arg)));
+    assert.equal(spawnCalls[1]!.args.some((arg) => arg.includes('Nginx restarted cleanly.')), false);
 
     // Connect a hidden WS client and emit a new event on BOTH observer and WS daemon connections:
     // notify-send must fire exactly once (observer only, not per-WS).

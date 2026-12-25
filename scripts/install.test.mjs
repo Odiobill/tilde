@@ -84,7 +84,8 @@ test('--help exits 0 and documents unified installer flags only', () => {
   assert.match(result.stdout, /--print-unit/);
   assert.match(result.stdout, /--portable-node/);
   assert.match(result.stdout, /--system-node/);
-  assert.doesNotMatch(result.stdout, /--desktop/);
+  assert.match(result.stdout, /--desktop-entry/);
+  assert.doesNotMatch(result.stdout, /--desktop(?:\s|$)/);
   assert.doesNotMatch(result.stdout, /--headless/);
   assert.doesNotMatch(result.stdout, /--print-desktop/);
 });
@@ -453,5 +454,35 @@ test('install.sh verifies staged app syntax before switching without disturbing 
     const res = runInstall(['--prefix', prefixDir, '--no-systemd', '--system-node'], env);
     assert.equal(res.status, 0, `${res.stdout}\n${res.stderr}`);
     assert.match(res.stdout, /Verified staged Tilde/i);
+  });
+});
+
+test('install.sh installs opt-in --desktop-entry and icon, tracks ownership, and preserves edited entries (M5.5)', async () => {
+  await withTempInstallEnv(async ({ prefixDir, env }) => {
+    const res = runInstall(['--prefix', prefixDir, '--no-systemd', '--desktop-entry'], env);
+    assert.equal(res.status, 0, `${res.stdout}\n${res.stderr}`);
+
+    const desktopPath = path.join(prefixDir, 'share', 'applications', 'tilde.desktop');
+    const iconPath = path.join(prefixDir, 'share', 'icons', 'hicolor', 'scalable', 'apps', 'tilde.svg');
+    const desktopText = await fs.readFile(desktopPath, 'utf8');
+    assert.match(desktopText, /Exec=.*bin\/tilde" open/);
+    assert.match(desktopText, /Terminal=false/);
+    await fs.access(iconPath);
+
+    const manifest = JSON.parse(
+      await fs.readFile(path.join(prefixDir, 'lib', 'tilde-runtime', 'installation.json'), 'utf8'),
+    );
+    assert.ok(Array.isArray(manifest.desktopResources) && manifest.desktopResources.length === 2);
+    assert.ok(manifest.desktopResources.some((r) => r.path === desktopPath && r.kind === 'desktop'));
+    assert.ok(manifest.desktopResources.some((r) => r.path === iconPath && r.kind === 'icon'));
+
+    // User customizes desktop entry -> reinstall preserves the edited copy!
+    const customDesktop = `${desktopText}# User custom note\n`;
+    await fs.writeFile(desktopPath, customDesktop, 'utf8');
+
+    const res2 = runInstall(['--prefix', prefixDir, '--no-systemd', '--desktop-entry'], env);
+    assert.equal(res2.status, 0, `${res2.stdout}\n${res2.stderr}`);
+    const afterText = await fs.readFile(desktopPath, 'utf8');
+    assert.equal(afterText, customDesktop, 'user-edited desktop entry must be preserved on reinstall');
   });
 });
