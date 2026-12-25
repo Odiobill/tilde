@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import {
   ClientUpgradeRequiredError,
+  ConfirmationRequiredError,
   detectMemoryProfileConflicts,
   MemoryRevisionNotFoundError,
   probeLocalEndpoints,
@@ -38,6 +39,7 @@ import {
   type TildeRpcMethod,
 } from '@tilde/protocol';
 import { createEventBroker, type EventBroker } from './events.js';
+import { createModelReviewStore } from './model-review.js';
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const ALLOWED_ELEVATION_MODES = new Set<ElevationMode>(['pkexec', 'tty_sudo', 'none']);
@@ -134,6 +136,7 @@ export const DAEMON_CAPABILITIES: readonly string[] = Object.freeze([
   'submissions.idempotent',
   'memory.journal',
   'context.policy',
+  'models.review',
 ]);
 
 export interface DaemonRpcDeps {
@@ -164,6 +167,7 @@ export interface RpcDispatcher {
 }
 
 interface ConnectionContext {
+  connectionId: string;
   sendEvent(event: ConnectionEvent): void;
   oauthSessions: Set<string>;
 }
@@ -547,6 +551,7 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
   });
   const disposedConnections = new WeakSet<ConnectionContext>();
   const oauthSessionSecrets = new Map<string, string[]>();
+  const modelReviews = createModelReviewStore();
 
   const getMemoryJournal = (): MemoryJournal | undefined => {
     if (deps.memoryJournal) {
@@ -827,6 +832,92 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
         expectedRevision,
         ...(memory !== undefined ? { memory } : {}),
         ...(skills !== undefined ? { skills } : {}),
+      });
+    },
+    'models.previewSwitch': async (params, _sensitiveInputs, conn) => {
+      const obj = requiredParamsObject(params, 'models.previewSwitch');
+      const conversationId = requireNonEmptyString(obj, 'conversationId', 'models.previewSwitch');
+      const expectedRevision = requireNonEmptyString(
+        obj,
+        'expectedRevision',
+        'models.previewSwitch',
+      );
+      const destRaw = obj.destination;
+      if (!isPlainObject(destRaw)) {
+        throw new InvalidRpcParamsError('models.previewSwitch requires object "destination"');
+      }
+      const providerId = requireNonEmptyString(
+        destRaw,
+        'providerId',
+        'models.previewSwitch.destination',
+      );
+      const modelId = requireNonEmptyString(
+        destRaw,
+        'modelId',
+        'models.previewSwitch.destination',
+      );
+      const endpointId = optionalNonEmptyString(
+        destRaw,
+        'endpointId',
+        'models.previewSwitch.destination',
+      );
+
+      const preview = await deps.engine.previewModelSwitch({
+        conversationId,
+        expectedRevision,
+        destination: {
+          providerId,
+          modelId,
+          ...(endpointId !== undefined ? { endpointId } : {}),
+        },
+      });
+
+      if (disposedConnections.has(conn)) {
+        throw new ConfirmationRequiredError(
+          'Connection closed before model switch preview could be issued',
+        );
+      }
+
+      const issued = modelReviews.issue({
+        connectionId: conn.connectionId,
+        conversationId,
+        expectedRevision,
+        historyRevision: preview.historyRevision,
+        from: preview.from,
+        to: preview.to,
+        categories: preview.categories,
+      });
+
+      return {
+        from: preview.from,
+        to: preview.to,
+        categories: preview.categories,
+        historyRevision: preview.historyRevision,
+        token: issued.token,
+        expiresAt: issued.expiresAt,
+        messageCount: preview.messageCount,
+        memoryEnabled: preview.memoryEnabled,
+        skillsEnabled: preview.skillsEnabled,
+        ...(preview.priorRoutingUnknown ? { priorRoutingUnknown: true } : {}),
+      };
+    },
+    'models.commitSwitch': async (params, sensitiveInputs, conn) => {
+      const obj = requiredParamsObject(params, 'models.commitSwitch');
+      const token = requireNonEmptyString(obj, 'token', 'models.commitSwitch');
+      sensitiveInputs.push(token);
+
+      const review = modelReviews.consume(token, conn.connectionId);
+      if (!review) {
+        throw new ConfirmationRequiredError(
+          'Model switch confirmation token is invalid, expired, or bound to a different connection',
+        );
+      }
+
+      return await deps.engine.commitModelSwitch({
+        conversationId: review.conversationId,
+        expectedRevision: review.expectedRevision,
+        historyRevision: review.historyRevision,
+        to: review.to,
       });
     },
     'conversations.list': async (params) => {
@@ -1190,6 +1281,7 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
       };
 
       const connContext: ConnectionContext = {
+        connectionId: crypto.randomUUID(),
         sendEvent(event: ConnectionEvent): void {
           sendSafely({
             jsonrpc: '2.0',
@@ -1377,6 +1469,7 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
         dispose(): void {
           disposed = true;
           disposedConnections.add(connContext);
+          modelReviews.destroyForConnection(connContext.connectionId);
           unsubscribeEvents?.();
           unsubscribeEvents = undefined;
           const pendingOAuthIds = Array.from(connContext.oauthSessions);

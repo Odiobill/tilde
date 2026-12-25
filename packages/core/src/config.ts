@@ -16,6 +16,7 @@ export class InvalidConfigFileError extends Error {
 export interface ConfigStore {
   load(): Promise<TildeConfig>;
   update(patch: Partial<TildeConfig>): Promise<TildeConfig>;
+  onChange?(listener: (config: TildeConfig) => void): () => void;
 }
 
 /**
@@ -23,6 +24,7 @@ export interface ConfigStore {
  */
 export function createConfigStore(paths: RuntimePaths): ConfigStore {
   let mutationQueue: Promise<unknown> = Promise.resolve();
+  const listeners = new Set<(config: TildeConfig) => void>();
 
   function enqueue<T>(task: () => Promise<T>): Promise<T> {
     const run = mutationQueue.then(task, task);
@@ -75,8 +77,22 @@ export function createConfigStore(paths: RuntimePaths): ConfigStore {
 
         const serialized = `${JSON.stringify(merged, null, 2)}\n`;
         await writePrivateFileAtomically(paths.configPath, serialized, 0o600);
-        return structuredClone(merged) as TildeConfig;
+        const snapshot = structuredClone(merged) as TildeConfig;
+        for (const listener of listeners) {
+          try {
+            listener(structuredClone(snapshot));
+          } catch {
+            // Isolate listener errors.
+          }
+        }
+        return snapshot;
       });
+    },
+    onChange(listener: (config: TildeConfig) => void): () => void {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
     },
   };
 }

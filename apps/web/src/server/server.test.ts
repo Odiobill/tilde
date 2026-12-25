@@ -1063,5 +1063,21 @@ it('missing migrated workspace fails closed and private methods stay local', asy
     assert.notEqual(reply.error?.code, -32601, `${method} must be forwarded to daemon`);
   }
 
+  // M3.3 model switch preview/commit are allowlisted and commit token is redacted from errors.
+  for (const [idx, method] of ['models.previewSwitch', 'models.commitSwitch'].entries()) {
+    ws.sendJson({
+      jsonrpc: '2.0',
+      id: 300 + idx,
+      method,
+      params: method === 'models.commitSwitch' ? { token: 'secret-review-token-99999' } : {},
+    });
+    const reply = (await ws.nextJson()) as { id: number; error?: { code: number; message: string } };
+    assert.equal(reply.id, 300 + idx);
+    assert.notEqual(reply.error?.code, -32601, `${method} must be forwarded to daemon`);
+    if (reply.error?.message) {
+      assert.equal(reply.error.message.includes('secret-review-token-99999'), false);
+    }
+  }
+
   ws.close();
 });

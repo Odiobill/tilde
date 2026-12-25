@@ -92,6 +92,10 @@ export {
   type MemorySnapshot,
   type MemoryUndoParams,
   type MemoryUndoResult,
+  type ModelSwitchCommitParams,
+  type ModelSwitchDisclosureCategory,
+  type ModelSwitchPreviewParams,
+  type ModelSwitchPreviewResult,
   type NoteOrigin,
 } from './context.js';
 export {

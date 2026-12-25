@@ -43,6 +43,9 @@ import type {
   MemorySetResult,
   MemoryUndoParams,
   MemoryUndoResult,
+  ModelSwitchCommitParams,
+  ModelSwitchPreviewParams,
+  ModelSwitchPreviewResult,
 } from './context.js';
 import type {
   ConversationCancelResult,
@@ -167,6 +170,14 @@ export interface TildeRpcMethods {
   };
   'context.update': {
     params: ContextUpdateParams;
+    result: ContextView;
+  };
+  'models.previewSwitch': {
+    params: ModelSwitchPreviewParams;
+    result: ModelSwitchPreviewResult;
+  };
+  'models.commitSwitch': {
+    params: ModelSwitchCommitParams;
     result: ContextView;
   };
   'conversations.list': {
@@ -314,6 +325,8 @@ export const RPC_METHOD_EXPOSURE: Readonly<Record<TildeRpcMethod, RpcExposure>> 
   'memory.clearHistory': 'browser',
   'context.get': 'browser',
   'context.update': 'browser',
+  'models.previewSwitch': 'browser',
+  'models.commitSwitch': 'browser',
   'conversations.list': 'browser',
   'conversations.page': 'browser',
   'conversations.update': 'browser',

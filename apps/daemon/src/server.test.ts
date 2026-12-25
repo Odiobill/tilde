@@ -2522,4 +2522,183 @@ describe('DaemonServer & tilde-agentd IPC', () => {
       await client.close();
     }
   });
+
+  it('endpoint replacement invalidates review even under the same provider ID (M3.3)', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({
+      defaultProvider: 'my-custom',
+      defaultModel: 'qwen3:8b',
+      customProviders: [
+        {
+          id: 'my-custom',
+          name: 'Custom Local',
+          baseUrl: 'http://127.0.0.1:11434/v1',
+          api: 'openai-completions',
+          models: ['qwen3:8b'],
+          keyless: true,
+        },
+        {
+          id: 'cloud-prov',
+          name: 'Cloud Custom',
+          baseUrl: 'http://127.0.0.1:19999/v1',
+          api: 'openai-completions',
+          models: ['cloud-1'],
+          keyless: true,
+        },
+      ],
+    });
+    const auth = createAuthManager({ paths, config, env: {} });
+    const memory = createMemoryStore(paths.memoryPath);
+
+    const unintendedProvider = { requests: [] as string[] };
+    const models = buildFauxModels('my-custom', () => fauxAssistantMessage('local reply'));
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async (providerId) => {
+        if (providerId === 'cloud-prov') {
+          unintendedProvider.requests.push(providerId);
+        }
+        return models;
+      },
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    const server = createDaemonServer({ paths, engine, config, auth, memory });
+    serversToStop.push(server);
+    await server.start();
+
+    const client1 = await connectRpcClient(paths.socketPath);
+    const client2 = await connectRpcClient(paths.socketPath);
+    try {
+      const conv = await client1.call<{ id: string }>('conversations.create', {
+        title: 'Switch review',
+        providerId: 'my-custom',
+        modelId: 'qwen3:8b',
+      });
+      const ctx0 = await client1.call<{
+        conversationId: string;
+        revision: string;
+        destination: { providerId: string; modelId: string; endpointId: string };
+      }>('context.get', { conversationId: conv.id });
+
+      // 1. Preview switch on client1, attempt commit from second connection -> CONFIRMATION_REQUIRED.
+      const preview1 = await client1.call<{
+        from: { providerId: string; modelId: string; endpointId: string };
+        to: { providerId: string; modelId: string; endpointId: string };
+        categories: string[];
+        historyRevision: string;
+        token: string;
+        expiresAt: string;
+      }>('models.previewSwitch', {
+        conversationId: conv.id,
+        expectedRevision: ctx0.revision,
+        destination: { providerId: 'cloud-prov', modelId: 'cloud-1' },
+      });
+      assert.ok(preview1.token.length > 0);
+      assert.ok(preview1.categories.includes('machine_profile'));
+
+      let secondConnection: { code?: string } = {};
+      try {
+        await client2.call('models.commitSwitch', { token: preview1.token });
+      } catch (err) {
+        secondConnection = { code: (err as { data?: { code?: string } }).data?.code };
+      }
+      assert.equal(secondConnection.code, 'CONFIRMATION_REQUIRED');
+
+      // 2. Replace custom provider endpoint URL under the SAME providerId before commit -> invalidated!
+      await client1.call('config.update', {
+        customProviders: [
+          {
+            id: 'my-custom',
+            name: 'Custom Local',
+            baseUrl: 'http://127.0.0.1:11434/v1',
+            api: 'openai-completions',
+            models: ['qwen3:8b'],
+            keyless: true,
+          },
+          {
+            id: 'cloud-prov',
+            name: 'Cloud Custom',
+            baseUrl: 'http://127.0.0.1:29999/v2',
+            api: 'openai-completions',
+            models: ['cloud-1'],
+            keyless: true,
+          },
+        ],
+      });
+
+      await assert.rejects(
+        () => client1.call('models.commitSwitch', { token: preview1.token }),
+        (err: unknown) =>
+          (err as { data?: { code?: string } }).data?.code === 'CONFIRMATION_REQUIRED',
+      );
+      // Previous selection must be preserved.
+      const ctxAfterFailed = await client1.call<{
+        destination: { providerId: string; modelId: string };
+      }>('context.get', { conversationId: conv.id });
+      assert.equal(ctxAfterFailed.destination.providerId, 'my-custom');
+
+      // 3. Stale history invalidates review token.
+      const preview2 = await client1.call<{ token: string; historyRevision: string }>(
+        'models.previewSwitch',
+        {
+          conversationId: conv.id,
+          expectedRevision: ctx0.revision,
+          destination: { providerId: 'cloud-prov', modelId: 'cloud-1' },
+        },
+      );
+      await client1.call('conversations.send', {
+        conversationId: conv.id,
+        content: 'New history message before commit',
+      });
+      // Wait for run to finish so conversation is idle again, then try committing stale history review.
+      await new Promise((r) => setTimeout(r, 150));
+      let staleHistory = { accepted: true };
+      try {
+        await client1.call('models.commitSwitch', { token: preview2.token });
+      } catch (err) {
+        assert.equal(
+          (err as { data?: { code?: string } }).data?.code,
+          'CONFIRMATION_REQUIRED',
+        );
+        staleHistory = { accepted: false };
+      }
+      assert.equal(staleHistory.accepted, false);
+
+      // 4. Fresh preview + commit succeeds on owning connection, and single-use replay fails.
+      const ctxLatest = await client1.call<{ revision: string }>('context.get', {
+        conversationId: conv.id,
+      });
+      const preview3 = await client1.call<{ token: string }>('models.previewSwitch', {
+        conversationId: conv.id,
+        expectedRevision: ctxLatest.revision,
+        destination: { providerId: 'cloud-prov', modelId: 'cloud-1' },
+      });
+      const committed = await client1.call<{
+        revision: string;
+        destination: { providerId: string; modelId: string; endpointId: string };
+      }>('models.commitSwitch', { token: preview3.token });
+      assert.equal(committed.destination.providerId, 'cloud-prov');
+      assert.equal(committed.destination.modelId, 'cloud-1');
+      assert.notEqual(committed.revision, ctxLatest.revision);
+
+      // Single-use replay rejected.
+      await assert.rejects(
+        () => client1.call('models.commitSwitch', { token: preview3.token }),
+        (err: unknown) =>
+          (err as { data?: { code?: string } }).data?.code === 'CONFIRMATION_REQUIRED',
+      );
+
+      assert.equal(unintendedProvider.requests.length, 0);
+    } finally {
+      await client1.close();
+      await client2.close();
+    }
+  });
 });

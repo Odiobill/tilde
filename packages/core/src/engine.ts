@@ -73,6 +73,8 @@ import {
   type MachineProfile,
   type MessageRow,
   type MessagesPageParams,
+  type ModelSwitchDisclosureCategory,
+  type ModelSwitchPreviewParams,
   type PlanCheckPayload,
   type PlanDecision,
   type PlanRow,
@@ -112,6 +114,11 @@ import {
   createContextStore,
   type ContextStore,
 } from './context.js';
+import {
+  ConfirmationRequiredError,
+  resolveDestination,
+  SwitchBlockedError,
+} from './destination.js';
 import {
   createMemoryJournal,
   type MemoryJournal,
@@ -204,14 +211,35 @@ export interface CreateTildeEngineOptions {
   onAfterRenameIntentBeforeMetaCommit?: () => void;
 }
 
+export interface ModelSwitchPreviewData {
+  from: { providerId: string; modelId: string; endpointId: string };
+  to: { providerId: string; modelId: string; endpointId: string };
+  categories: ModelSwitchDisclosureCategory[];
+  historyRevision: string;
+  messageCount: number;
+  memoryEnabled: boolean;
+  skillsEnabled: boolean;
+  priorRoutingUnknown?: boolean;
+}
+
+export interface CommitModelSwitchInput {
+  conversationId: string;
+  expectedRevision: string;
+  historyRevision: string;
+  to: { providerId: string; modelId: string; endpointId: string };
+}
+
 export interface TildeEngine {
   readonly epoch: string;
   start(): Promise<void>;
   close(): Promise<void>;
   getWorkspaceStatus(): WorkspaceStatusInfo;
   getMemoryJournal(): MemoryJournal;
+  invalidateModelCache(providerId?: string): void;
   getContext(conversationId: string): Promise<ContextView>;
   updateContext(params: ContextUpdateParams): Promise<ContextView>;
+  previewModelSwitch(params: ModelSwitchPreviewParams): Promise<ModelSwitchPreviewData>;
+  commitModelSwitch(input: CommitModelSwitchInput): Promise<ContextView>;
   getProfile(refresh?: boolean): Promise<MachineProfile>;
   listConversations(): Promise<ConversationSummary[]>;
   createConversation(options?: {
@@ -697,6 +725,20 @@ export async function createTildeEngine(
   let submissions: SubmissionCoordinator | undefined;
   let memoryJournal: MemoryJournal | undefined;
   let contextStore: ContextStore | undefined;
+  let unsubConfigChange: (() => void) | undefined;
+  let unsubAuthChange: (() => void) | undefined;
+  let modelCacheGeneration = 0;
+
+  function invalidateModelCacheInternal(providerId?: string): void {
+    modelCacheGeneration += 1;
+    if (providerId !== undefined) {
+      modelsByProvider.delete(providerId);
+      inflightModelLoads.delete(providerId);
+    } else {
+      modelsByProvider.clear();
+      inflightModelLoads.clear();
+    }
+  }
   let ownsWorkspace = false;
   let harness: Harness | undefined;
   let sandbox: CodemodeSandbox | undefined;
@@ -774,14 +816,17 @@ export async function createTildeEngine(
       return await existingInflight;
     }
 
+    const genAtStart = modelCacheGeneration;
     const loadPromise = (async () => {
       const loaded = options.modelsFactory
         ? await options.modelsFactory(providerId)
         : await options.auth.createModelsForProvider(providerId);
-      modelsByProvider.set(providerId, loaded);
-      for (const provider of loaded.getProviders()) {
-        if (!modelsByProvider.has(provider.id)) {
-          modelsByProvider.set(provider.id, loaded);
+      if (genAtStart === modelCacheGeneration) {
+        modelsByProvider.set(providerId, loaded);
+        for (const provider of loaded.getProviders()) {
+          if (!modelsByProvider.has(provider.id)) {
+            modelsByProvider.set(provider.id, loaded);
+          }
         }
       }
       return loaded;
@@ -1840,6 +1885,10 @@ export async function createTildeEngine(
       return memoryJournal;
     },
 
+    invalidateModelCache(providerId?: string): void {
+      invalidateModelCacheInternal(providerId);
+    },
+
     async getContext(conversationId: string): Promise<ContextView> {
       const activeHarness = assertStarted();
       const piId = parseConversationId(conversationId);
@@ -1897,6 +1946,265 @@ export async function createTildeEngine(
       });
     },
 
+    async previewModelSwitch(
+      params: ModelSwitchPreviewParams,
+    ): Promise<ModelSwitchPreviewData> {
+      const activeHarness = assertStarted();
+      const piId = parseConversationId(params.conversationId);
+      if (piId === undefined) {
+        throw new ConversationNotFoundError(params.conversationId);
+      }
+
+      return await submissions!.serialize(params.conversationId, async () => {
+        const conversation = await activeHarness.conversation(piId, BACKGROUND_CONTEXT);
+        if (!conversation) {
+          throw new ConversationNotFoundError(params.conversationId);
+        }
+
+        // Block switches during live runs, queued follow-ups, or pending/running/awaiting_elevation plans.
+        const [agent, live, inbox, plans] = await Promise.all([
+          activeHarness.snapshot(AgentDoc, piId, BACKGROUND_CONTEXT),
+          activeHarness.snapshot(LiveDoc, piId, BACKGROUND_CONTEXT),
+          activeHarness.snapshot(InboxDoc, piId, BACKGROUND_CONTEXT),
+          planStore.list(params.conversationId),
+        ]);
+        if (
+          live?.run !== undefined ||
+          (inbox?.items.length ?? 0) > 0 ||
+          plans.some(
+            (p) =>
+              p.status === 'pending' ||
+              p.status === 'running' ||
+              p.status === 'awaiting_elevation',
+          )
+        ) {
+          throw new SwitchBlockedError(
+            'Cannot switch model while a run, queued message, or pending plan is active',
+          );
+        }
+
+        const currentProviderId = agent?.model?.provider ?? '';
+        const currentModelId = agent?.model?.modelId ?? '';
+        const existingRec = contextStore!.getRecord(params.conversationId, {
+          providerId: currentProviderId,
+          modelId: currentModelId,
+          endpointId: '',
+        });
+        const ensured = contextStore!.ensure(params.conversationId, {
+          providerId: existingRec.view.destination.providerId || currentProviderId,
+          modelId: existingRec.view.destination.modelId || currentModelId,
+          endpointId: existingRec.view.destination.endpointId,
+        });
+
+        if (ensured.revision !== params.expectedRevision) {
+          throw new ContextRevisionConflictError(
+            `Expected context revision "${params.expectedRevision}" does not match current "${ensured.revision}"`,
+          );
+        }
+
+        // Resolve target destination live against current config & auth (no implicit fallback).
+        const resolvedTo = await resolveDestination({
+          providerId: params.destination.providerId,
+          modelId: params.destination.modelId,
+          config: options.config,
+          auth: options.auth,
+          modelsFactory: options.modelsFactory,
+        });
+        if (
+          params.destination.endpointId !== undefined &&
+          params.destination.endpointId !== resolvedTo.endpointId
+        ) {
+          throw new ConfirmationRequiredError(
+            'Target provider endpoint changed before switch preview; refresh and review again',
+          );
+        }
+
+        // Compute bounded history revision and disclosure categories.
+        let lastEntryId = 0;
+        let messageCount = 0;
+        let hasToolResults = false;
+        let cursor: Record<string, never> | undefined;
+        do {
+          const page = await activeHarness.commit(
+            async (tx) =>
+              await tx.scanEntries(
+                { conversationId: piId, order: 'ascending' },
+                SCAN_PAGE_SIZE,
+                cursor,
+              ),
+            BACKGROUND_CONTEXT,
+          );
+          for (const entry of page.items) {
+            const numId = Number(entry.id);
+            if (Number.isFinite(numId) && numId > lastEntryId) {
+              lastEntryId = numId;
+            }
+            if (entry.kind === UserEntry.kind || entry.kind === AssistantEntry.kind) {
+              messageCount += 1;
+            } else if (entry.kind === ToolResultEntry.kind) {
+              hasToolResults = true;
+            }
+          }
+          cursor = page.next as Record<string, never> | undefined;
+        } while (cursor !== undefined);
+
+        const historyRevision = `hist:${params.conversationId}:${lastEntryId}:${messageCount}`;
+
+        const categories: ModelSwitchDisclosureCategory[] = ['machine_profile'];
+        if (messageCount > 0) {
+          categories.push('messages');
+        }
+        if (hasToolResults) {
+          categories.push('tool_results');
+        }
+        if (ensured.memory) {
+          categories.push('shared_memory');
+        }
+        if (ensured.skills) {
+          categories.push('skills');
+        }
+
+        const priorRoutingUnknown =
+          !existingRec.destinationVerified ||
+          !ensured.destination.providerId ||
+          !ensured.destination.endpointId;
+
+        return {
+          from: { ...ensured.destination },
+          to: {
+            providerId: resolvedTo.providerId,
+            modelId: resolvedTo.modelId,
+            endpointId: resolvedTo.endpointId,
+          },
+          categories,
+          historyRevision,
+          messageCount,
+          memoryEnabled: ensured.memory,
+          skillsEnabled: ensured.skills,
+          ...(priorRoutingUnknown ? { priorRoutingUnknown: true } : {}),
+        };
+      });
+    },
+
+    async commitModelSwitch(input: CommitModelSwitchInput): Promise<ContextView> {
+      const activeHarness = assertStarted();
+      const piId = parseConversationId(input.conversationId);
+      if (piId === undefined) {
+        throw new ConversationNotFoundError(input.conversationId);
+      }
+
+      return await submissions!.serialize(input.conversationId, async () => {
+        const conversation = await activeHarness.conversation(piId, BACKGROUND_CONTEXT);
+        if (!conversation) {
+          throw new ConversationNotFoundError(input.conversationId);
+        }
+
+        const [live, inbox, plans] = await Promise.all([
+          activeHarness.snapshot(LiveDoc, piId, BACKGROUND_CONTEXT),
+          activeHarness.snapshot(InboxDoc, piId, BACKGROUND_CONTEXT),
+          planStore.list(input.conversationId),
+        ]);
+        if (
+          live?.run !== undefined ||
+          (inbox?.items.length ?? 0) > 0 ||
+          plans.some(
+            (p) =>
+              p.status === 'pending' ||
+              p.status === 'running' ||
+              p.status === 'awaiting_elevation',
+          )
+        ) {
+          throw new SwitchBlockedError(
+            'Cannot commit model switch while a run, queued message, or pending plan is active',
+          );
+        }
+
+        const currentCtx = contextStore!.get(input.conversationId);
+        if (currentCtx.revision !== input.expectedRevision) {
+          throw new ConfirmationRequiredError(
+            'Conversation context changed since switch preview; review again before committing',
+          );
+        }
+
+        // Recompute history revision under serialization to catch any concurrent message arrival.
+        let lastEntryId = 0;
+        let messageCount = 0;
+        let cursor: Record<string, never> | undefined;
+        do {
+          const page = await activeHarness.commit(
+            async (tx) =>
+              await tx.scanEntries(
+                { conversationId: piId, order: 'ascending' },
+                SCAN_PAGE_SIZE,
+                cursor,
+              ),
+            BACKGROUND_CONTEXT,
+          );
+          for (const entry of page.items) {
+            const numId = Number(entry.id);
+            if (Number.isFinite(numId) && numId > lastEntryId) {
+              lastEntryId = numId;
+            }
+            if (entry.kind === UserEntry.kind || entry.kind === AssistantEntry.kind) {
+              messageCount += 1;
+            }
+          }
+          cursor = page.next as Record<string, never> | undefined;
+        } while (cursor !== undefined);
+        const liveHistoryRevision = `hist:${input.conversationId}:${lastEntryId}:${messageCount}`;
+        if (liveHistoryRevision !== input.historyRevision) {
+          throw new ConfirmationRequiredError(
+            'Conversation history changed since switch preview; review again before committing',
+          );
+        }
+
+        // Re-resolve actual destination live to catch custom endpoint replacement under the same provider ID.
+        const resolvedTo = await resolveDestination({
+          providerId: input.to.providerId,
+          modelId: input.to.modelId,
+          config: options.config,
+          auth: options.auth,
+          modelsFactory: options.modelsFactory,
+        });
+        if (
+          resolvedTo.providerId !== input.to.providerId ||
+          resolvedTo.modelId !== input.to.modelId ||
+          resolvedTo.endpointId !== input.to.endpointId
+        ) {
+          throw new ConfirmationRequiredError(
+            'Provider endpoint or model changed since switch preview; review again before committing',
+          );
+        }
+
+        // Persist Pi AgentDoc model first, then commit WorkspaceStore context revision.
+        // If Pi configure fails, previous selection in both stores stays untouched.
+        await conversation.configure(
+          { model: { provider: resolvedTo.providerId, modelId: resolvedTo.modelId } },
+          BACKGROUND_CONTEXT,
+        );
+
+        const updated = contextStore!.update({
+          conversationId: input.conversationId,
+          expectedRevision: input.expectedRevision,
+          destination: {
+            providerId: resolvedTo.providerId,
+            modelId: resolvedTo.modelId,
+            endpointId: resolvedTo.endpointId,
+          },
+          destinationVerified: true,
+        });
+
+        emit({
+          type: 'context_updated',
+          conversationId: input.conversationId,
+          context: updated,
+          timestamp: nowIso(),
+        });
+        await emitConversationUpdated(piId);
+        return updated;
+      });
+    },
+
     async start(): Promise<void> {
       if (started) {
         return;
@@ -1921,6 +2229,12 @@ export async function createTildeEngine(
       taskAcks = createTaskAcknowledgementStore(workspace);
       submissions = createSubmissionCoordinator(workspace);
       contextStore = createContextStore(workspace);
+      unsubConfigChange = options.config.onChange?.(() => {
+        invalidateModelCacheInternal();
+      });
+      unsubAuthChange = options.auth.onChange?.((providerId) => {
+        invalidateModelCacheInternal(providerId);
+      });
       memoryJournal =
         options.memoryJournal ??
         createMemoryJournal({
@@ -2239,6 +2553,10 @@ export async function createTildeEngine(
       }
       closing = true;
       closePromise = (async () => {
+        unsubConfigChange?.();
+        unsubConfigChange = undefined;
+        unsubAuthChange?.();
+        unsubAuthChange = undefined;
         exportPager.clear();
         detachController.abort(new Error('TildeEngine closing'));
         for (const active of activeElevations.values()) {
@@ -2354,6 +2672,29 @@ export async function createTildeEngine(
 
       if (explicitInitialTitle && explicitInitialTitle.length > 0) {
         preferences?.recordInitialExplicitTitle(String(conversation.id), explicitInitialTitle);
+      }
+
+      if (providerId && modelId && contextStore) {
+        let endpointId = '';
+        let verified = false;
+        try {
+          const resolved = await resolveDestination({
+            providerId,
+            modelId,
+            config: options.config,
+            auth: options.auth,
+            modelsFactory: options.modelsFactory,
+          });
+          endpointId = resolved.endpointId;
+          verified = true;
+        } catch {
+          // Preserve explicit IDs even if destination is not yet configured.
+        }
+        contextStore.ensure(
+          String(conversation.id),
+          { providerId, modelId, endpointId },
+          { destinationVerified: verified },
+        );
       }
 
       await ensureObserved(conversation.id);

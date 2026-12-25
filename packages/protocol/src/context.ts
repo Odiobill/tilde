@@ -113,3 +113,37 @@ export interface ContextUpdateParams {
   memory?: boolean;
   skills?: boolean;
 }
+
+export type ModelSwitchDisclosureCategory =
+  | 'messages'
+  | 'tool_results'
+  | 'machine_profile'
+  | 'shared_memory'
+  | 'skills';
+
+export interface ModelSwitchPreviewParams {
+  conversationId: string;
+  expectedRevision: Revision;
+  destination: {
+    providerId: string;
+    modelId: string;
+    endpointId?: string;
+  };
+}
+
+export interface ModelSwitchPreviewResult {
+  from: Destination;
+  to: Destination;
+  categories: ModelSwitchDisclosureCategory[];
+  historyRevision: Revision;
+  token: string;
+  expiresAt: string;
+  messageCount: number;
+  memoryEnabled: boolean;
+  skillsEnabled: boolean;
+  priorRoutingUnknown?: boolean;
+}
+
+export interface ModelSwitchCommitParams {
+  token: string;
+}

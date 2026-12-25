@@ -251,6 +251,24 @@ export class AuthManager {
   private readonly deviceId: string;
   private mutationQueue: Promise<unknown> = Promise.resolve();
   private readonly activeOAuthSessions = new Map<string, ActiveOAuthSession>();
+  private readonly changeListeners = new Set<(providerId: string) => void>();
+
+  onChange(listener: (providerId: string) => void): () => void {
+    this.changeListeners.add(listener);
+    return () => {
+      this.changeListeners.delete(listener);
+    };
+  }
+
+  private notifyChange(providerId: string): void {
+    for (const listener of this.changeListeners) {
+      try {
+        listener(providerId);
+      } catch {
+        // Isolate subscriber errors.
+      }
+    }
+  }
 
   constructor(options: AuthManagerOptions) {
     this.metadataFetch = options.metadataFetch ?? fetch;
@@ -311,6 +329,7 @@ export class AuthManager {
           if (next !== undefined) {
             const updated: Record<string, unknown> = { ...data, [providerId]: next };
             await writePrivateFileAtomically(authPath, `${JSON.stringify(updated, null, 2)}\n`, 0o600);
+            this.notifyChange(providerId);
             return structuredClone(next);
           }
           return current;
@@ -328,6 +347,7 @@ export class AuthManager {
           const updated: Record<string, unknown> = { ...data };
           delete updated[providerId];
           await writePrivateFileAtomically(authPath, `${JSON.stringify(updated, null, 2)}\n`, 0o600);
+          this.notifyChange(providerId);
         });
       },
     };
@@ -361,6 +381,50 @@ export class AuthManager {
       });
     }
     return result;
+  }
+
+  async getProviderEndpointInfo(
+    providerId: string,
+    modelId?: string,
+  ): Promise<
+    | {
+        providerId: string;
+        name: string;
+        kind: 'builtin' | 'custom';
+        api: string;
+        baseUrl: string;
+        models: string[];
+      }
+    | undefined
+  > {
+    const defs = await this.resolveProviderDefinitions();
+    const match = defs.find((d) => d.provider.id === providerId);
+    if (!match) {
+      return undefined;
+    }
+    const { provider, kind, custom } = match;
+    const providerModels = provider.getModels();
+    const matchedModel = modelId
+      ? providerModels.find((m) => m.id === modelId)
+      : providerModels[0];
+    const api =
+      (typeof matchedModel?.api === 'string' && matchedModel.api) ||
+      custom?.api ||
+      (providerModels[0] && typeof providerModels[0].api === 'string'
+        ? providerModels[0].api
+        : 'unknown');
+    const baseUrl =
+      (typeof matchedModel?.baseUrl === 'string' && matchedModel.baseUrl) ||
+      custom?.baseUrl ||
+      (typeof provider.baseUrl === 'string' ? provider.baseUrl : '');
+    return {
+      providerId: provider.id,
+      name: custom?.name ?? provider.name ?? provider.id,
+      kind,
+      api,
+      baseUrl,
+      models: providerModels.map((m) => m.id),
+    };
   }
 
   async detectPiAuth(): Promise<PiAuthDetection> {

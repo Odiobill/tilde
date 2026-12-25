@@ -21,6 +21,20 @@ export {
 } from './local-probe.js';
 export { buildSystemPrompt, type BuildSystemPromptOptions } from './prompt.js';
 export {
+  ConfirmationRequiredError,
+  DestinationUnavailableError,
+  SwitchBlockedError,
+  computeEndpointId,
+  destinationsEqual,
+  needsSwitchReview,
+  normalizeEndpointParts,
+  resolveDestination,
+  type DestinationUnavailableReason,
+  type NormalizedEndpointParts,
+  type ResolveDestinationInput,
+  type ResolvedDestination,
+} from './destination.js';
+export {
   ClientUpgradeRequiredError,
   ContextPolicyConflictError,
   createContextStore,
