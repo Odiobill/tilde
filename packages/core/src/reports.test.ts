@@ -1,9 +1,17 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import type { DiskObservation } from '@tilde/protocol';
-import { renderReport } from './reports.js';
+import { formatDecimalBytes, renderReport } from './reports.js';
 
 describe('reports (M4B.2)', () => {
+  it('rounds human-readable byte units half-up while keeping exact decimal bytes (Minor #8)', () => {
+    // 2,400,000,000 / 1024^3 = 2.235174... -> rounds half-up to 2.24 GiB (not truncated 2.23 GiB)
+    assert.equal(formatDecimalBytes('2400000000'), '2.24 GiB (2400000000 bytes)');
+    // 1535 / 1024 = 1.499023... -> rounds half-up to 1.50 KiB
+    assert.equal(formatDecimalBytes('1535'), '1.50 KiB (1535 bytes)');
+    // 1024 * 1024 - 1 = 1048575 -> 1023.999... KiB rounds up cleanly to 1.00 MiB (not 1024.00 KiB)
+    assert.equal(formatDecimalBytes('1048575'), '1.00 MiB (1048575 bytes)');
+  });
   it('renders deterministic shortfall and headroom reports without model or shell calls', () => {
     const shortfallObs: DiskObservation = {
       kind: 'disk_headroom',

@@ -195,8 +195,40 @@ describe('CLI schedule command (M4B.3)', () => {
       assert.ok(calls.some((c) => c.method === 'schedules.prepare'));
       assert.ok(calls.some((c) => c.method === 'schedules.arm'));
 
-      // Runtime metadata was persisted privately under prefixDir
+      // Minor #2: Failed arm must NOT write/overwrite runtime.json!
       const installPaths = resolveScheduleInstallPaths(prefixDir);
+      await assert.rejects(() => fs.lstat(installPaths.runtimeMetaPath), { code: 'ENOENT' });
+
+      // When arm succeeds, runtime.json IS persisted with 0600 permissions.
+      let table2 = '# existing user job\n0 3 * * * /bin/true\n';
+      const { ctx: okCtx } = makeTestContext({
+        isTTY: true,
+        stdinLines: ['y'],
+        handler: async (method) => {
+          if (method === 'schedules.prepare') {
+            return { binding, schedule, nextExpected: '2026-12-28 08:00 (Europe/Rome)' };
+          }
+          if (method === 'schedules.arm') {
+            return { ...schedule, status: 'armed' };
+          }
+          return { ok: true };
+        },
+      });
+      const okCode = await runScheduleCommand(okCtx, installCmd, {
+        launcherPath,
+        prefixDir,
+        uid,
+        cronRunner: {
+          async list() {
+            return { exitCode: 0, stdout: table2, stderr: '' };
+          },
+          async edit() {
+            table2 += `# tilde schedule ${binding.id}\n0 8 * * 1 '${launcherPath}' schedule run ${binding.id}\n`;
+            return { exitCode: 0 };
+          },
+        },
+      });
+      assert.equal(okCode, ExitCode.Ok);
       const metaStats = await fs.lstat(installPaths.runtimeMetaPath);
       assert.equal(metaStats.mode & 0o777, 0o600);
     } finally {

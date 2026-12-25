@@ -77,7 +77,8 @@ export function reduceEvent(
     event.type === 'oauth_completed' ||
     event.type === 'oauth_failed' ||
     event.type === 'events_resync' ||
-    event.type === 'memory_updated'
+    event.type === 'memory_updated' ||
+    event.type === 'schedule_updated'
   ) {
     return state;
   }

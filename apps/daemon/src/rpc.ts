@@ -533,6 +533,9 @@ function eventMatchesConversation(event: TildeEvent, conversationId: string): bo
   if (event.type === 'memory_updated') {
     return event.sourceConversationId === undefined || event.sourceConversationId === conversationId;
   }
+  if (event.type === 'schedule_updated') {
+    return conversationId === `schedule:${event.scheduleId}`;
+  }
   if (
     event.type === 'events_resync' ||
     event.type === 'oauth_completed' ||

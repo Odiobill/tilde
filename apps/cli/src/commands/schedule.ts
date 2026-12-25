@@ -273,6 +273,12 @@ export async function runScheduleCommand(
           );
         },
         onArm: async (afterCrontab) => {
+          armedSchedule = await client.call('schedules.arm', {
+            binding: prepared.binding,
+            revision: prepared.schedule.revision,
+            cronTableText: afterCrontab,
+            launcherPath,
+          });
           if (!options?.skipRuntimeMetadataWrite) {
             const prefixDir = options?.prefixDir ?? resolvePrefixFromLauncher(launcherPath);
             await writeScheduleRuntimeMetadata({
@@ -283,12 +289,6 @@ export async function runScheduleCommand(
               env: ctx.env,
             });
           }
-          armedSchedule = await client.call('schedules.arm', {
-            binding: prepared.binding,
-            revision: prepared.schedule.revision,
-            cronTableText: afterCrontab,
-            launcherPath,
-          });
         },
       });
 

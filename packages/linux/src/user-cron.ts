@@ -357,13 +357,22 @@ export function verifyUnrelatedCrontabPreserved(
   // Strip the single trailing newline belonging to the inserted block if present.
   const suffixWithoutBlockNewline = suffix.startsWith('\n') ? suffix.slice(1) : suffix;
   const reconstructedA = `${prefix}${suffixWithoutBlockNewline}`;
-  // Also allow the case where `before` lacked a trailing newline and the editor added one before the inserted block.
+  // Also allow the case where `before` lacked a trailing newline and the editor added one before the inserted block,
+  // or the operator inserted a single blank separator line right before the Tilde block.
   const reconstructedB =
     prefix.endsWith('\n') && !normBefore.endsWith('\n') && suffixWithoutBlockNewline === ''
       ? prefix.slice(0, -1)
       : undefined;
+  const reconstructedWithSingleBlankSep =
+    normBefore.length > 0 && prefix.endsWith('\n\n')
+      ? `${prefix.slice(0, -1)}${suffixWithoutBlockNewline}`
+      : undefined;
 
-  if (reconstructedA !== normBefore && reconstructedB !== normBefore) {
+  if (
+    reconstructedA !== normBefore &&
+    reconstructedB !== normBefore &&
+    reconstructedWithSingleBlankSep !== normBefore
+  ) {
     throw new UserCronError(
       'UNRELATED_LINES_MODIFIED',
       'Unrelated crontab lines were modified during edit; refusing to arm',

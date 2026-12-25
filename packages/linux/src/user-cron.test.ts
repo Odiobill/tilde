@@ -227,5 +227,18 @@ describe('user-cron (M4B.3)', () => {
       () => verifyCronEntryRemoved(before, leftoverMarker, validBlock),
       (err: unknown) => err instanceof UserCronError && err.code === 'ENTRY_MISMATCH',
     );
+
+    // Minor #6: allow a single blank separator line inserted right before the Tilde block
+    const beforeExisting = 'MAILTO=""\n30 2 * * * /usr/local/bin/keep-me\n';
+    const afterWithBlankSep = `${beforeExisting}\n${validBlock}\n`;
+    assert.doesNotThrow(() =>
+      verifyUnrelatedCrontabPreserved(beforeExisting, afterWithBlankSep, validBlock),
+    );
+    // Multiple extra lines or unrelated edits are still rejected
+    const afterTwoBlanks = `${beforeExisting}\n\n${validBlock}\n`;
+    assert.throws(
+      () => verifyUnrelatedCrontabPreserved(beforeExisting, afterTwoBlanks, validBlock),
+      (err: unknown) => err instanceof UserCronError && err.code === 'UNRELATED_LINES_MODIFIED',
+    );
   });
 });

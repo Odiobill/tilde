@@ -3148,6 +3148,7 @@ describe('DaemonServer & tilde-agentd IPC', () => {
         launcherPath: launcher,
       });
       assert.equal(armed.status, 'armed');
+      await client.call('events.subscribe', {});
 
       const triggered = await client.call<{ status: string; runId?: string }>(
         'schedules.trigger',
@@ -3160,6 +3161,14 @@ describe('DaemonServer & tilde-agentd IPC', () => {
       const occ = engine.getReportRunner().getOccurrence(triggered.runId);
       assert.equal(occ?.status, 'completed');
       assert.equal(occ?.report?.status, 'ok');
+
+      // Minor #1: live subscribed clients must receive content-free schedule_updated events.
+      const schedEvent = await client.waitForEvent(
+        'schedule_updated',
+        (ev) => ev.scheduleId === proposed.id && ev.status === 'completed',
+        2_000,
+      );
+      assert.equal(schedEvent.runId, triggered.runId);
 
       // Duplicate trigger on same Monday must be refused and linked to existing runId.
       const dup = await client.call<{ status: string; code?: string; runId?: string }>(

@@ -162,6 +162,33 @@ describe('disk-report (M4B.2)', () => {
         }),
       (err: unknown) => err instanceof DiskReportError && err.code === 'MOUNT_IDENTITY_CHANGED',
     );
+
+    // Minor #7: bind-mount root or parentId change with same mountNumericId/majorMinor/dev must fail!
+    let rootChangeCalls = 0;
+    const altRootMountInfo = SAMPLE_MOUNTINFO.replace(
+      '128 25 8:17 / /mnt/backup',
+      '128 25 8:17 /subvol-b /mnt/backup',
+    );
+    await assert.rejects(
+      () =>
+        collectDisk('/mnt/backup', '1024', {
+          readMountInfo: async () => {
+            rootChangeCalls += 1;
+            return rootChangeCalls === 1 ? SAMPLE_MOUNTINFO : altRootMountInfo;
+          },
+          lstat: async () => ({ isDirectory: () => true, isSymbolicLink: () => false, dev: 2065n }),
+          statfs: async () => ({
+            type: 0xef53n,
+            bsize: 4096n,
+            blocks: 1000n,
+            bfree: 500n,
+            bavail: 500n,
+            files: 100n,
+            ffree: 50n,
+          }),
+        }),
+      (err: unknown) => err instanceof DiskReportError && err.code === 'MOUNT_IDENTITY_CHANGED',
+    );
   });
 
   it('unescapes octal spaces in mountinfo and lists real host mounts', async () => {

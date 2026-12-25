@@ -334,6 +334,14 @@ export type DaemonEventPayload =
       reason: string;
       matchingSkillName?: string;
       timestamp: string;
+    }
+  | {
+      type: 'schedule_updated';
+      scheduleId: string;
+      runId?: string;
+      status: string;
+      intendedDate?: string;
+      timestamp: string;
     };
 
 export type DaemonEvent = DaemonEventPayload & {

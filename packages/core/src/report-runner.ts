@@ -234,13 +234,13 @@ export function createReportRunner(options: CreateReportRunnerOptions): ReportRu
         attempt.linkedRunId ?? null,
       );
       if (attempt.scheduleId) {
-        // Keep attempts bounded per schedule.
+        // Keep attempts bounded per schedule with deterministic tie-breaking.
         db.prepare(
           `DELETE FROM schedule_attempts
            WHERE schedule_id = ? AND id NOT IN (
              SELECT id FROM schedule_attempts
              WHERE schedule_id = ?
-             ORDER BY observed_at DESC
+             ORDER BY observed_at DESC, id DESC
              LIMIT ?
            )`,
         ).run(attempt.scheduleId, attempt.scheduleId, MAX_ATTEMPTS_PER_SCHEDULE);
@@ -268,6 +268,10 @@ export function createReportRunner(options: CreateReportRunnerOptions): ReportRu
         .get(runId) as RawOccurrenceRow | undefined;
       if (!existing) {
         return undefined;
+      }
+      // Never allow late background settlement to overwrite an already-cancelled occurrence.
+      if (existing.status === 'cancelled' && patch.status !== 'cancelled') {
+        return existing;
       }
       db.prepare(
         `UPDATE schedule_occurrences
@@ -418,6 +422,18 @@ export function createReportRunner(options: CreateReportRunnerOptions): ReportRu
             },
           },
         );
+        if (controller.signal.aborted) {
+          updateOccurrence(
+            runId,
+            {
+              status: 'cancelled',
+              report: renderReport(observation),
+              completedAt: nowIso(),
+            },
+            schedule,
+          );
+          return;
+        }
         const report = renderReport(observation, interpretationText);
         updateOccurrence(
           runId,
@@ -856,14 +872,14 @@ export function createReportRunner(options: CreateReportRunnerOptions): ReportRu
               .prepare(
                 `SELECT * FROM schedule_attempts
                  WHERE schedule_id = ?
-                 ORDER BY observed_at DESC
+                 ORDER BY observed_at DESC, id DESC
                  LIMIT ?`,
               )
               .all(scheduleId, bounded) as unknown as RawAttemptRow[])
           : (db
               .prepare(
                 `SELECT * FROM schedule_attempts
-                 ORDER BY observed_at DESC
+                 ORDER BY observed_at DESC, id DESC
                  LIMIT ?`,
               )
               .all(bounded) as unknown as RawAttemptRow[]);

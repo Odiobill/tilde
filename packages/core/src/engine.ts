@@ -2993,6 +2993,16 @@ export async function createTildeEngine(
           typeof options.auth.getKnownSecretValues === 'function'
             ? options.auth.getKnownSecretValues()
             : [],
+        onOccurrenceUpdated: (occ, sched) => {
+          emit({
+            type: 'schedule_updated',
+            scheduleId: sched.id,
+            runId: occ.runId,
+            status: occ.status,
+            intendedDate: occ.intendedDate,
+            timestamp: occ.updatedAt,
+          });
+        },
       });
       reportRunner.reconcileOnStartup();
       unsubConfigChange = options.config.onChange?.(() => {
@@ -4992,7 +5002,14 @@ export async function createTildeEngine(
 
     async armSchedule(params: SchedulesArmParams): Promise<Schedule> {
       assertStarted();
-      return await scheduleStore!.arm(params);
+      const armed = await scheduleStore!.arm(params);
+      emit({
+        type: 'schedule_updated',
+        scheduleId: armed.id,
+        status: armed.status ?? 'armed',
+        timestamp: armed.updatedAt ?? nowIso(),
+      });
+      return armed;
     },
 
     listSchedules(): SchedulesListResult {
@@ -5059,12 +5076,26 @@ export async function createTildeEngine(
 
     pauseSchedule(params: SchedulesPauseParams): Schedule {
       assertStarted();
-      return scheduleStore!.pause(params);
+      const paused = scheduleStore!.pause(params);
+      emit({
+        type: 'schedule_updated',
+        scheduleId: paused.id,
+        status: paused.status ?? 'paused',
+        timestamp: paused.updatedAt ?? nowIso(),
+      });
+      return paused;
     },
 
     removeSchedule(params: SchedulesRemoveParams): SchedulesRemoveResult {
       assertStarted();
-      return scheduleStore!.remove(params);
+      const removed = scheduleStore!.remove(params);
+      emit({
+        type: 'schedule_updated',
+        scheduleId: removed.schedule.id,
+        status: removed.schedule.status ?? 'removed',
+        timestamp: removed.schedule.updatedAt ?? nowIso(),
+      });
+      return removed;
     },
 
     async triggerSchedule(bindingId: string): Promise<SchedulesTriggerResult> {

@@ -684,6 +684,92 @@ describe('report-runner (M4B.5)', () => {
           'outcome_unknown',
           'Real error containing SIMULATED_CRASH must settle to outcome_unknown, not strand running',
         );
+
+        // Minor #3: If a provider ignores AbortSignal and resolves AFTER cancelRun(), row stays 'cancelled'!
+        let releaseLateProvider: (() => void) | undefined;
+        const lateFaux = fauxProvider({
+          provider: 'faux',
+          models: [{ id: 'faux-m', name: 'Faux' }],
+        });
+        lateFaux.setResponses([
+          async () => {
+            await new Promise<void>((resolve) => {
+              releaseLateProvider = resolve;
+            });
+            return fauxAssistantMessage('Late answer after cancel');
+          },
+        ]);
+        const lateModels = createModels();
+        lateModels.setProvider(lateFaux.provider);
+
+        const satNow = new Date('2026-12-26T03:30:00.000Z'); // Sat 09:00 IST
+        const lateSched = await store.propose({
+          definition: {
+            zone: 'Asia/Kolkata',
+            hour: 9,
+            minute: 0,
+            weekdays: [6],
+            mountId: '/mnt/backup',
+            backupBytes: '1000',
+            interpretation: {
+              destination: { providerId: 'faux', modelId: 'faux-m', endpointId: 'ep:1' },
+              consent: true,
+              referenceIds: [],
+              budgets: { maxInputBytes: 32_768, maxOutputTokens: 1_024, timeoutMs: 30_000 },
+            },
+          },
+        });
+        const prepLate = await store.prepare({ id: lateSched.id, launcherPath: launcher });
+        liveCrontab += `${renderCron(lateSched, prepLate.binding, launcher)}\n`;
+        await store.arm({
+          binding: prepLate.binding,
+          revision: lateSched.revision,
+          cronTableText: liveCrontab,
+          launcherPath: launcher,
+        });
+        const runnerLate = createReportRunner({
+          workspace,
+          paths,
+          scheduleStore: store,
+          skillRegistry: registry,
+          getHostZone: () => 'Asia/Kolkata',
+          readCrontab: async () => liveCrontab,
+          collectDisk: async () => MOCK_OBS,
+          verifyDestination: async (d) => d,
+          modelsFactory: async () => lateModels,
+          uid: 1000,
+          now: () => satNow,
+        });
+        const admLate = await runnerLate.admitReport(prepLate.binding.id, satNow);
+        assert.equal(admLate.status, 'admitted');
+        // Wait until provider callback is actually entered
+        while (!releaseLateProvider) {
+          await new Promise((r) => setImmediate(r));
+        }
+        assert.equal(runnerLate.cancelRun(admLate.runId!), true);
+        releaseLateProvider();
+        await runnerLate.whenIdle();
+        assert.equal(
+          runnerLate.getOccurrence(admLate.runId!)?.status,
+          'cancelled',
+          'Late-resolved provider must never overwrite cancelled status with completed',
+        );
+
+        // Minor #4: Equal-timestamp schedule_attempts use deterministic (observed_at DESC, id DESC) ordering
+        const sameTs = '2026-12-26T10:00:00.000Z';
+        workspace.transaction((db) => {
+          for (const id of ['att-0001', 'att-0003', 'att-0002']) {
+            db.prepare(
+              `INSERT INTO schedule_attempts (id, schedule_id, observed_at, outcome, summary)
+               VALUES (?, ?, ?, 'refused', ?)`,
+            ).run(id, lateSched.id, sameTs, `summary-${id}`);
+          }
+        });
+        const orderedAttempts = runnerLate.listAttempts(lateSched.id, 10).filter((a) => a.observedAt === sameTs);
+        assert.deepEqual(
+          orderedAttempts.map((a) => a.id),
+          ['att-0003', 'att-0002', 'att-0001'],
+        );
       } finally {
         store.dispose();
         workspace.close();

@@ -143,7 +143,9 @@ function sameMountIdentity(a: MountInfoEntry, b: MountInfoEntry): boolean {
   return (
     a.mountPoint === b.mountPoint &&
     a.mountNumericId === b.mountNumericId &&
+    a.parentId === b.parentId &&
     a.majorMinor === b.majorMinor &&
+    a.root === b.root &&
     a.fsType === b.fsType &&
     a.mountSource === b.mountSource
   );

@@ -926,7 +926,8 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
           event.type === 'run_completed' ||
           event.type === 'run_failed' ||
           event.type === 'run_cancelled' ||
-          event.type === 'conversation_updated')
+          event.type === 'conversation_updated' ||
+          event.type === 'schedule_updated')
       ) {
         scheduleTaskCenterRefresh();
       }

@@ -11,10 +11,17 @@ export function formatDecimalBytes(decimalBytes: string): string {
     return `${value.toString(10)} B`;
   }
   let unitIndex = 0;
-  let scaled = value * 100n; // 2 decimal places in integer math
-  while (scaled >= 1024n * 100n && unitIndex < UNITS.length - 1) {
-    scaled = scaled / 1024n;
+  let divisor = 1n;
+  while (value >= divisor * 1024n && unitIndex < UNITS.length - 1) {
+    divisor *= 1024n;
     unitIndex += 1;
+  }
+  // Exact half-up rounding to 2 decimal places in BigInt math.
+  let scaled = (value * 100n + divisor / 2n) / divisor;
+  if (scaled >= 1024n * 100n && unitIndex < UNITS.length - 1) {
+    divisor *= 1024n;
+    unitIndex += 1;
+    scaled = (value * 100n + divisor / 2n) / divisor;
   }
   const whole = scaled / 100n;
   const frac = (scaled % 100n).toString(10).padStart(2, '0');

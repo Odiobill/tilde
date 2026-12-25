@@ -241,6 +241,25 @@ describe('schedule-runtime (M4B.4)', () => {
       });
       assert.notEqual(missingInstCode, ExitCode.Ok);
       assert.equal(triggerCalledWhenMissing, false);
+
+      // Minor #5: Concurrent appendScheduleDiagnostic calls must not lose records under lock!
+      const { appendScheduleDiagnostic } = await import('@tilde/linux');
+      const concurrentDiagPath = path.join(tmpRoot, 'concurrent-diag', 'diagnostics.ndjson');
+      await Promise.all(
+        Array.from({ length: 16 }, (_, idx) =>
+          appendScheduleDiagnostic(
+            concurrentDiagPath,
+            {
+              bindingId: `${idx.toString(16).padStart(32, '0')}`,
+              code: 'DAEMON_OFFLINE',
+              category: `cat_${idx}`,
+            },
+            uid,
+          ),
+        ),
+      );
+      const allConcurrent = await readScheduleDiagnostics(concurrentDiagPath, uid);
+      assert.equal(allConcurrent.length, 16, 'All 16 concurrent diagnostic records must be preserved');
     } finally {
       await fs.rm(tmpRoot, { recursive: true, force: true });
     }

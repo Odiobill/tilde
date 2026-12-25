@@ -46,6 +46,9 @@ function eventConversationId(event: DaemonEvent): string | undefined {
   if (event.type === 'memory_updated') {
     return event.sourceConversationId;
   }
+  if (event.type === 'schedule_updated') {
+    return `schedule:${event.scheduleId}`;
+  }
   return event.conversationId;
 }
 

@@ -34,7 +34,8 @@ function isDaemonEventForConversation(
     event.type === 'oauth_failed' ||
     event.type === 'events_resync' ||
     event.type === 'memory_updated' ||
-    event.type === 'context_updated'
+    event.type === 'context_updated' ||
+    event.type === 'schedule_updated'
   ) {
     return false;
   }
