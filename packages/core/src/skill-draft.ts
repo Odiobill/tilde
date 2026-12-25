@@ -1,9 +1,5 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs/promises';
-import os from 'node:os';
-import path from 'node:path';
 import {
-  MAX_SKILL_MAIN_BYTES,
   type Destination,
   type RuntimePaths,
   type SkillDraft,
@@ -21,8 +17,8 @@ import type { ContextStore } from './context.js';
 import {
   computeSkillDigest,
   computeSkillId,
+  inspectLocalSkillSnapshot,
   isValidSkillName,
-  readBoundedRegularFile,
   SkillFileError,
   validateSkillDocument,
   writeSkillFileAtomically,
@@ -116,10 +112,6 @@ const SUSPICIOUS_INSTRUCTION_RULES: ReadonlyArray<{ message: string; pattern: Re
     pattern: /\b(?:crontab\s+-[er]|\/var\/spool\/cron|\/etc\/cron)\b/i,
   },
 ];
-
-function sha256Hex(data: Buffer | string): string {
-  return crypto.createHash('sha256').update(data).digest('hex');
-}
 
 export function sanitizeSkillEvidenceText(
   raw: string,
@@ -390,30 +382,14 @@ export function createSkillDraftCoordinator(
   const inspectExistingLocalSkill = async (
     name: string,
   ): Promise<{ exists: boolean; content?: string; existingDigest?: string }> => {
-    if (!isValidSkillName(name)) {
+    const snap = await inspectLocalSkillSnapshot(paths, name);
+    if (!snap.exists) {
       return { exists: false };
     }
-    const targetPath = path.join(paths.skillsDir, name, 'SKILL.md');
-    try {
-      await fs.lstat(targetPath);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-        return { exists: false };
-      }
-      throw err;
-    }
-    const expectedUid =
-      typeof process.getuid === 'function' ? process.getuid() : os.userInfo().uid;
-    const read = await readBoundedRegularFile(
-      targetPath,
-      expectedUid,
-      MAX_SKILL_MAIN_BYTES,
-      `tilde/${name}/SKILL.md`,
-    );
     return {
       exists: true,
-      content: read.text,
-      existingDigest: `sha256:${sha256Hex(read.bytes)}`,
+      content: snap.content,
+      existingDigest: snap.digest,
     };
   };
 

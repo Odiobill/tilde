@@ -1,12 +1,17 @@
 import assert from 'node:assert/strict';
+import { chmodSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import { resolveRuntimePaths } from '@tilde/protocol';
 import {
+  readBoundedRegularFile,
   readSkill,
   scanSkills,
+  SkillFileError,
+  validateExternalRootPath,
+  writeSkillFileAtomically,
   type SkillFileAccessHook,
 } from './skill-files.js';
 
@@ -336,6 +341,68 @@ describe('skill-files discovery and validation', () => {
     await assert.rejects(
       () => readSkill({ id: fromA.id, digest: fromA.digest }, paths, [extA]),
       /digest/i,
+    );
+  });
+
+  it('does not create an orphan directory on missing replacement target, detects ctimeMs metadata changes during read, and omits raw paths from validateExternalRootPath errors (M4a minors #1, #2, #3)', async () => {
+    const base = await makeTempDir('tilde-skills-minors-');
+    const paths = resolveRuntimePaths({
+      HOME: base,
+      XDG_CONFIG_HOME: path.join(base, 'config'),
+      XDG_DATA_HOME: path.join(base, 'data'),
+      XDG_RUNTIME_DIR: path.join(base, 'run'),
+    });
+    await fs.mkdir(paths.skillsDir, { recursive: true, mode: 0o700 });
+
+    // Minor #1: replacement targeting a missing skill must fail without creating an orphan directory
+    await assert.rejects(
+      () =>
+        writeSkillFileAtomically(
+          paths,
+          'missing-skill',
+          '---\nname: missing-skill\ndescription: Does not exist.\n---\n\nBody.\n',
+          {
+            isReplacement: true,
+            expectedExistingDigest: 'sha256:0000',
+          },
+        ),
+      (err: unknown) => err instanceof SkillFileError && err.code === 'SKILL_CHANGED_DURING_READ',
+    );
+    await assert.rejects(
+      () => fs.lstat(path.join(paths.skillsDir, 'missing-skill')),
+      (err: unknown) => (err as NodeJS.ErrnoException).code === 'ENOENT',
+    );
+
+    // Minor #2: readBoundedRegularFile must reject ctimeMs metadata change (e.g. chmod during read)
+    const metaDir = await writeSkillFile(
+      paths.skillsDir,
+      'meta-check',
+      '---\nname: meta-check\ndescription: Metadata check.\n---\n\nBody.\n',
+    );
+    const metaFile = path.join(metaDir, 'SKILL.md');
+    const expectedUid = typeof process.getuid === 'function' ? process.getuid() : os.userInfo().uid;
+    const waitBuf = new Int32Array(new SharedArrayBuffer(4));
+    await assert.rejects(
+      () =>
+        readBoundedRegularFile(metaFile, expectedUid, 65_536, 'tilde/meta-check/SKILL.md', (fp) => {
+          Atomics.wait(waitBuf, 0, 0, 15);
+          chmodSync(fp, 0o400);
+        }),
+      (err: unknown) => err instanceof SkillFileError && err.code === 'SKILL_CHANGED_DURING_READ',
+    );
+    await fs.chmod(metaFile, 0o600);
+
+    // Minor #3: validateExternalRootPath error text must not echo the raw filesystem path
+    const missingRoot = path.join(base, 'secret-missing-external-root-99999');
+    await assert.rejects(
+      () => validateExternalRootPath(missingRoot),
+      (err: unknown) => {
+        assert.ok(err instanceof SkillFileError);
+        assert.equal(err.code, 'SKILL_UNSAFE_PATH');
+        assert.equal(err.message.includes('secret-missing-external-root-99999'), false);
+        assert.equal(err.message.includes(base), false);
+        return true;
+      },
     );
   });
 });

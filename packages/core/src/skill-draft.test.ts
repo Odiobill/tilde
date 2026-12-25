@@ -10,6 +10,7 @@ import {
   sanitizeSkillEvidenceText,
 } from './skill-draft.js';
 import { createSkillProposalStore } from './skill-proposals.js';
+import { scanSkills } from './skill-files.js';
 import { createSkillRegistry } from './skill-registry.js';
 import { deriveTask } from './task-evidence.js';
 import { openWorkspace } from './workspace.js';
@@ -457,6 +458,107 @@ describe('skill-draft review, sanitization, and atomic save (M4A.5)', () => {
         }),
       (err: unknown) => (err as { code?: string }).code === 'REVISION_CONFLICT',
     );
+
+    workspace.close();
+  });
+
+  it('compares full skill bundle digest (including references/) on replacement save (M4a minor #1)', async () => {
+    const { paths } = await makeEnv('tilde-skill-draft-bundle-');
+    const workspace = openWorkspace(paths);
+    const contextStore = createContextStore(workspace);
+    const ctxView = contextStore.ensure('1', {
+      providerId: 'local',
+      modelId: 'qwen3:8b',
+      endpointId: 'ep-local',
+    });
+    const registry = createSkillRegistry({ workspace, paths });
+    const proposals = createSkillProposalStore({ workspace, registry });
+
+    // Seed an existing local skill with SKILL.md AND references/thresholds.md
+    const skillDir = path.join(paths.skillsDir, 'disk-headroom');
+    const refsDir = path.join(skillDir, 'references');
+    await fs.mkdir(refsDir, { recursive: true, mode: 0o700 });
+    await fs.writeFile(
+      path.join(skillDir, 'SKILL.md'),
+      '---\nname: disk-headroom\ndescription: Old version.\n---\n\nOld instructions.\n',
+      { mode: 0o600 },
+    );
+    await fs.writeFile(path.join(refsDir, 'thresholds.md'), 'Keep 15% free.\n', { mode: 0o600 });
+
+    const [beforeView] = await scanSkills(paths, []);
+    assert.ok(beforeView);
+
+    const now = '2026-12-25T10:30:00.000Z';
+    const task = deriveTask({
+      conversationId: '1',
+      submissionId: 'sub-bundle-1',
+      title: 'disk headroom',
+      submissionState: 'completed',
+      plans: [],
+      updatedAt: now,
+      completedAt: now,
+    });
+    await proposals.offerSkill(task, true, { evidenceIds: ['ev-1'] });
+
+    const drafts = createSkillDraftCoordinator({
+      paths,
+      registry,
+      proposals,
+      contextStore,
+      resolveEvidence: async () => [{ id: 'ev-1', summary: 'Checked space cleanly.' }],
+    });
+
+    const draft = await drafts.draft('conn-bundle', {
+      submissionId: 'sub-bundle-1',
+      evidenceIds: ['ev-1'],
+      contextRevision: ctxView.revision,
+    });
+    assert.equal(draft.isReplacement, true);
+    assert.equal(draft.existingDigest, beforeView.digest);
+
+    const updatedText =
+      '---\nname: disk-headroom\ndescription: New version.\n---\n\nNew instructions.\n';
+    const preview1 = await drafts.previewSave('conn-bundle', {
+      reviewId: draft.reviewId,
+      text: updatedText,
+    });
+    assert.equal(preview1.existingDigest, beforeView.digest);
+
+    // Externally modify references/thresholds.md WITHOUT modifying SKILL.md
+    await fs.writeFile(path.join(refsDir, 'thresholds.md'), 'Keep 25% free.\n', { mode: 0o600 });
+
+    // Save must reject with REVISION_CONFLICT because the full bundle digest changed!
+    await assert.rejects(
+      () =>
+        drafts.save('conn-bundle', {
+          reviewId: draft.reviewId,
+          expectedDigest: preview1.expectedDigest,
+          text: updatedText,
+          enable: false,
+        }),
+      (err: unknown) => (err as { code?: string }).code === 'REVISION_CONFLICT',
+    );
+    const unchangedMain = await fs.readFile(path.join(skillDir, 'SKILL.md'), 'utf8');
+    assert.match(unchangedMain, /Old version/);
+
+    // Fresh previewSave picks up the new bundle digest and allows replacement save
+    const [afterRefEditView] = await scanSkills(paths, []);
+    assert.ok(afterRefEditView);
+    assert.notEqual(afterRefEditView.digest, beforeView.digest);
+
+    const preview2 = await drafts.previewSave('conn-bundle', {
+      reviewId: draft.reviewId,
+      text: updatedText,
+    });
+    assert.equal(preview2.existingDigest, afterRefEditView.digest);
+
+    const saved = await drafts.save('conn-bundle', {
+      reviewId: draft.reviewId,
+      expectedDigest: preview2.expectedDigest,
+      text: updatedText,
+      enable: false,
+    });
+    assert.equal(saved.description, 'New version.');
 
     workspace.close();
   });

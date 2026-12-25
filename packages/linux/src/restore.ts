@@ -774,7 +774,19 @@ function disableRestoredSkillApprovals(workspaceDbPath: string): void {
     const rootsTable = db
       .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'skill_roots'")
       .get() as { name?: string } | undefined;
-    if (approvalsTable || rootsTable) {
+    const contextTable = db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'conversation_context'")
+      .get() as { name?: string } | undefined;
+    let hasSkillsContext = false;
+    if (contextTable) {
+      const cols = db.prepare('PRAGMA table_info(conversation_context)').all() as Array<{ name: string }>;
+      const colNames = new Set(cols.map((c) => c.name));
+      hasSkillsContext =
+        colNames.has('skills_enabled') &&
+        colNames.has('rev_seq') &&
+        colNames.has('context_revision');
+    }
+    if (approvalsTable || rootsTable || hasSkillsContext) {
       db.exec('BEGIN IMMEDIATE');
       try {
         if (approvalsTable) {
@@ -792,6 +804,24 @@ function disableRestoredSkillApprovals(workspaceDbPath: string): void {
         }
         if (rootsTable) {
           db.exec('DELETE FROM skill_roots');
+        }
+        if (hasSkillsContext) {
+          const now = new Date().toISOString();
+          const rows = db
+            .prepare(
+              'SELECT conversation_id, rev_seq FROM conversation_context WHERE skills_enabled != 0',
+            )
+            .all() as Array<{ conversation_id: string; rev_seq: number }>;
+          const updateStmt = db.prepare(
+            `UPDATE conversation_context
+             SET rev_seq = ?, context_revision = ?, updated_at = ?
+             WHERE conversation_id = ?`,
+          );
+          for (const row of rows) {
+            const nextSeq = row.rev_seq + 1;
+            const nextRev = `ctx:${row.conversation_id}:${nextSeq}:${crypto.randomBytes(4).toString('hex')}`;
+            updateStmt.run(nextSeq, nextRev, now, row.conversation_id);
+          }
         }
         db.exec('COMMIT');
       } catch (err) {

@@ -1747,4 +1747,132 @@ describe('TildeTuiApp', () => {
     assert.equal(controller.getBoundContextRevision('c1'), 'ctx:c1:cloud');
     controller.clearAll();
   });
+
+  it('TUI clears selectedSkill on conversation switch and new conversation (M4a minor #4)', async () => {
+    const terminal = new FakeTerminal(80, 24);
+    const sendCalls: Array<Record<string, unknown>> = [];
+    const client = new FakeDaemonClient(async (method, params) => {
+      if (method === 'health') {
+        return {
+          ok: true,
+          pid: 1,
+          version: '0.3.0',
+          epoch: 'ep-skill-switch',
+          capabilities: ['history.pages', 'workspace.pages', 'context.policy', 'skills.local'],
+        };
+      }
+      if (method === 'config.get') return { defaultProvider: 'p1', defaultModel: 'm1' };
+      if (method === 'events.subscribe') {
+        return { ok: true, subscribed: true, stamp: { epoch: 'ep-skill-switch', sequence: 1 } };
+      }
+      if (method === 'tasks.page') {
+        return { items: [], revision: 'g1', stamp: { epoch: 'ep-skill-switch', sequence: 1 } };
+      }
+      if (method === 'conversations.page') {
+        return {
+          items: [
+            { id: '1', title: 'Chat 1', status: 'idle', revision: 'pref:1:0', contextRevision: 'ctx:1:1', createdAt: '2026-12-25T01:00:00Z', updatedAt: '2026-12-25T01:00:00Z' },
+            { id: '2', title: 'Chat 2', status: 'idle', revision: 'pref:2:0', contextRevision: 'ctx:2:1', createdAt: '2026-12-25T01:01:00Z', updatedAt: '2026-12-25T01:01:00Z' },
+          ],
+          revision: 'g1',
+          stamp: { epoch: 'ep-skill-switch', sequence: 1 },
+        };
+      }
+      if (method === 'conversations.create') {
+        return {
+          id: '3',
+          title: 'Chat 3',
+          status: 'idle',
+          revision: 'pref:3:0',
+          contextRevision: 'ctx:3:1',
+          createdAt: '2026-12-25T01:02:00Z',
+          updatedAt: '2026-12-25T01:02:00Z',
+        };
+      }
+      if (method === 'messages.page') {
+        return { items: [], revision: 'e0', stamp: { epoch: 'ep-skill-switch', sequence: 1 } };
+      }
+      if (method === 'plans.page') {
+        return { items: [], revision: 'p0', stamp: { epoch: 'ep-skill-switch', sequence: 1 } };
+      }
+      if (method === 'context.get') {
+        const cid = String((params as { conversationId?: string })?.conversationId ?? '1');
+        return {
+          conversationId: cid,
+          revision: `ctx:${cid}:1`,
+          destination: { providerId: 'p1', modelId: 'm1', endpointId: 'ep1' },
+          memory: true,
+          skills: true,
+        };
+      }
+      if (method === 'skills.list') {
+        return {
+          items: [
+            {
+              id: 'skill_disk',
+              digest: 'sha256:diskdigest',
+              name: 'disk-headroom',
+              description: 'Check disk room.',
+              source: 'tilde/disk-headroom',
+              sourceKind: 'tilde',
+              state: 'enabled',
+              enabled: true,
+              revision: 'skill:skill_disk:1',
+              references: [],
+              warnings: [],
+              errors: [],
+            },
+          ],
+          total: 1,
+          roots: [{ id: 'tilde', label: 'tilde', kind: 'tilde' }],
+        };
+      }
+      if (method === 'conversations.send') {
+        sendCalls.push((params ?? {}) as Record<string, unknown>);
+        return { submissionId: `sub-${sendCalls.length}` };
+      }
+      return [];
+    });
+
+    const app = new TildeTuiApp({
+      connect: async () => client,
+      terminal,
+      theme: createTuiTheme('dark', 'none'),
+      initialConversationId: '1',
+      handoff: async () => ({ status: 'started', pid: 1 }),
+    });
+    const runP = app.run();
+    await waitFor(() => terminal.startCount === 1);
+
+    // Select skill in chat 1
+    terminal.type('/skill disk-headroom');
+    terminal.type('\r');
+    await waitFor(() => terminal.plainOutput().includes('Selected skill "disk-headroom"'));
+
+    // Switch to chat 2 -> selectedSkill must clear
+    await app.openThread('2');
+    await flushTicks(2);
+    terminal.type('hello chat 2');
+    terminal.type('\r');
+    await waitFor(() => sendCalls.length === 1);
+    assert.equal(sendCalls[0]!.conversationId, '2');
+    assert.equal(sendCalls[0]!.skill, undefined);
+
+    // Select skill again in chat 2, then press Ctrl+N to start a new chat -> selectedSkill must clear
+    terminal.clearOutput();
+    terminal.type('/skill disk-headroom');
+    terminal.type('\r');
+    await waitFor(() => terminal.plainOutput().includes('Selected skill "disk-headroom"'));
+
+    terminal.type('\x0e');
+    await flushTicks(2);
+    terminal.type('hello new chat');
+    terminal.type('\r');
+    await waitFor(() => sendCalls.length === 2);
+    assert.equal(sendCalls[1]!.conversationId, '3');
+    assert.equal(sendCalls[1]!.skill, undefined);
+
+    terminal.type('\x04');
+    assert.equal(await runP, ExitCode.Ok);
+  });
 });

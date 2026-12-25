@@ -672,6 +672,8 @@ export function createPersistentComposer(
         }
         skillSelect.value = selectedSkillValue;
       }
+    } else if (skillSelect.value !== selectedSkillValue) {
+      skillSelect.value = selectedSkillValue;
     }
   };
 

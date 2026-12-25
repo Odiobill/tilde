@@ -974,7 +974,12 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
   };
 
   const openThread = async (conversationId: string, anchor?: string): Promise<void> => {
-    const prevKey = store.getState().activeConversationId ?? activeProvisionalKey;
+    const prevConvId = store.getState().activeConversationId;
+    const prevKey = prevConvId ?? activeProvisionalKey;
+    if (prevConvId !== conversationId) {
+      selectedComposerSkill = undefined;
+      persistentComposerRef?.setSelectedSkill(undefined);
+    }
     if (prevKey && prevKey !== conversationId) {
       await draftController.flush(prevKey);
     }
@@ -1281,6 +1286,8 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
     modelId?: string;
     profileId?: string;
   }): Promise<void> => {
+    selectedComposerSkill = undefined;
+    persistentComposerRef?.setSelectedSkill(undefined);
     const prevKey = store.getState().activeConversationId ?? activeProvisionalKey;
     if (prevKey) {
       await draftController.flush(prevKey);

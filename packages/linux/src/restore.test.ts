@@ -387,4 +387,85 @@ describe('checkSnapshot and restoreSnapshot', () => {
     assert.equal(approval.provenance_json, '{"sourceSubmissionId":"sub-1"}');
     assert.equal(rootsCount, 0);
   });
+
+  it('bumps conversation_context.context_revision for skills-enabled chats on backup restore (M4a minor #5)', async () => {
+    const { root: srcRoot, paths: srcPaths } = await makeEnv('tilde-ctx-bak-src-');
+    await seedGeneration(srcPaths, 'ctx-src');
+
+    const wsDb = new DatabaseSync(srcPaths.workspaceDbPath);
+    wsDb.exec(`
+      CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+      INSERT INTO schema_meta VALUES ('schema_version', '11');
+      CREATE TABLE conversation_context (
+        conversation_id TEXT PRIMARY KEY,
+        provider_id TEXT,
+        model_id TEXT,
+        endpoint_id TEXT,
+        memory_enabled INTEGER NOT NULL DEFAULT 1,
+        skills_enabled INTEGER NOT NULL DEFAULT 1,
+        rev_seq INTEGER NOT NULL DEFAULT 1,
+        destination_verified INTEGER NOT NULL DEFAULT 1,
+        context_revision TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      ) STRICT;
+      INSERT INTO conversation_context VALUES (
+        '1', 'local', 'qwen3:8b', 'ep1', 1, 1, 2, 1, 'ctx:1:2:aaaa', '2026-12-25T08:00:00.000Z'
+      );
+      INSERT INTO conversation_context VALUES (
+        '2', 'local', 'qwen3:8b', 'ep1', 1, 0, 3, 1, 'ctx:2:3:bbbb', '2026-12-25T08:00:00.000Z'
+      );
+      CREATE TABLE skill_approvals (
+        skill_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        source TEXT NOT NULL,
+        source_kind TEXT NOT NULL,
+        approved_digest TEXT,
+        enabled INTEGER NOT NULL DEFAULT 0,
+        review_required INTEGER NOT NULL DEFAULT 0,
+        rev_seq INTEGER NOT NULL DEFAULT 1,
+        revision TEXT NOT NULL,
+        provenance_json TEXT,
+        updated_at TEXT NOT NULL
+      ) STRICT;
+      INSERT INTO skill_approvals VALUES (
+        'skill_1', 'disk-headroom', 'tilde/disk-headroom', 'tilde',
+        'sha256:aaaa', 1, 0, 2, 'skill:skill_1:2', NULL, '2026-12-25T08:00:00.000Z'
+      );
+    `);
+    wsDb.close();
+    await fs.chmod(srcPaths.workspaceDbPath, 0o600);
+    await fs.writeFile(
+      srcPaths.workspaceManifestPath,
+      JSON.stringify({
+        version: 1,
+        expectedSchema: 11,
+        phase: 'ready',
+        operationId: 'op-ctx-1',
+        createdAt: '2026-12-25T08:00:00.000Z',
+        updatedAt: '2026-12-25T08:00:00.000Z',
+      }),
+      { mode: 0o600 },
+    );
+
+    const snap = path.join(srcRoot, 'ctx-backup');
+    await captureSnapshot(srcPaths, snap, 'backup');
+
+    const { paths: dstPaths } = await makeEnv('tilde-ctx-bak-dst-');
+    await restoreSnapshot(snap, dstPaths);
+
+    const restoredDb = new DatabaseSync(dstPaths.workspaceDbPath, { readOnly: true });
+    const c1 = restoredDb
+      .prepare('SELECT rev_seq, context_revision FROM conversation_context WHERE conversation_id = ?')
+      .get('1') as { rev_seq: number; context_revision: string };
+    const c2 = restoredDb
+      .prepare('SELECT rev_seq, context_revision FROM conversation_context WHERE conversation_id = ?')
+      .get('2') as { rev_seq: number; context_revision: string };
+    restoredDb.close();
+
+    assert.equal(c1.rev_seq, 3);
+    assert.notEqual(c1.context_revision, 'ctx:1:2:aaaa');
+    assert.match(c1.context_revision, /^ctx:1:3:[0-9a-f]{8}$/);
+    assert.equal(c2.rev_seq, 3);
+    assert.equal(c2.context_revision, 'ctx:2:3:bbbb');
+  });
 });

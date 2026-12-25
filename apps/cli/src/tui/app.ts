@@ -1330,6 +1330,7 @@ export class TildeTuiApp {
     this.bufferOverflowed = false;
     this.deferredKeys.clear();
     this.clearCancelConfirm();
+    this.selectedSkill = undefined;
     this.state = undefined;
     this.activeProvisionalKey = this.draftController.createProvisionalKey();
     this.editor.setText('');
@@ -1436,6 +1437,9 @@ export class TildeTuiApp {
       return;
     }
     const token = ++this.loadToken;
+    if (this.state?.summary.id !== conversationId) {
+      this.selectedSkill = undefined;
+    }
     this.loadingConversation = true;
     this.loadingEarlier = false;
     this.bufferedEvents.length = 0;

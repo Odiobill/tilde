@@ -612,8 +612,10 @@ export async function readBoundedRegularFile(
       postFdStat.ino !== fdStat.ino ||
       postFdStat.size !== fdStat.size ||
       postFdStat.mtimeMs !== fdStat.mtimeMs ||
+      postFdStat.ctimeMs !== fdStat.ctimeMs ||
       postPathStat.dev !== fdStat.dev ||
-      postPathStat.ino !== fdStat.ino
+      postPathStat.ino !== fdStat.ino ||
+      postPathStat.ctimeMs !== fdStat.ctimeMs
     ) {
       throw new SkillFileError(
         'SKILL_CHANGED_DURING_READ',
@@ -1322,13 +1324,82 @@ function serializeSkillWrite<T>(key: string, fn: () => Promise<T>): Promise<T> {
   return next;
 }
 
+async function fsyncDirBestEffort(dirPath: string): Promise<void> {
+  let handle: fs.FileHandle | undefined;
+  try {
+    handle = await fs.open(dirPath, 'r');
+    await handle.sync();
+  } catch {
+    // Ignore on filesystems that do not support directory fsync.
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
+export interface LocalSkillSnapshot {
+  exists: boolean;
+  content?: string;
+  digest?: string;
+}
+
+/**
+ * Safely inspects an existing local skill under `<skillsDir>/<name>` without creating directories.
+ * Returns the full skill bundle digest (covering `SKILL.md` and all `references/`) when valid,
+ * falling back to the `SKILL.md` digest only if the existing on-disk skill is currently invalid.
+ */
+export async function inspectLocalSkillSnapshot(
+  paths: RuntimePaths,
+  name: string,
+  expectedUid: number = defaultUid(),
+): Promise<LocalSkillSnapshot> {
+  if (!isValidSkillName(name)) {
+    return { exists: false };
+  }
+  const skillDir = path.join(paths.skillsDir, name);
+  const targetPath = path.join(skillDir, 'SKILL.md');
+  try {
+    await fs.lstat(targetPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      return { exists: false };
+    }
+    throw err;
+  }
+
+  const read = await readBoundedRegularFile(
+    targetPath,
+    expectedUid,
+    MAX_SKILL_MAIN_BYTES,
+    `tilde/${name}/SKILL.md`,
+  );
+
+  const root: ScannedRoot = {
+    kind: 'tilde',
+    rootPath: path.resolve(paths.skillsDir),
+    sourceIdentity: 'tilde:skills',
+    displayPrefix: 'tilde',
+  };
+  const scanned = await scanSingleSkillDir(root, name, expectedUid);
+  const digest =
+    scanned.view.state !== 'invalid'
+      ? scanned.view.digest
+      : `sha256:${sha256Hex(read.bytes)}`;
+
+  return {
+    exists: true,
+    content: read.text,
+    digest,
+  };
+}
+
 /**
  * Atomically publishes a validated SKILL.md into `<configDir>/skills/<name>/SKILL.md`
  * with `0700` directories and `0600` file permissions.
  *
  * - Serializes concurrent writes per skill target path to prevent replacement TOCTOU races.
  * - New skills use strict `O_CREAT | O_EXCL` (`wx`) no-overwrite creation.
- * - Replacements re-verify `expectedExistingDigest` against the live on-disk file
+ * - Replacements re-verify `expectedExistingDigest` against the live on-disk bundle
  *   before staging a private temp file, fsyncing, and atomically renaming.
  */
 export async function writeSkillFileAtomically(
@@ -1355,9 +1426,6 @@ export async function writeSkillFileAtomically(
       );
     }
 
-    await ensurePrivateDir(paths.configDir, expectedUid);
-    await ensurePrivateDir(paths.skillsDir, expectedUid);
-
     const skillDir = path.join(paths.skillsDir, name);
     const targetPath = path.join(skillDir, 'SKILL.md');
     const sourceIdentity = 'tilde:skills';
@@ -1365,6 +1433,8 @@ export async function writeSkillFileAtomically(
     const source = `tilde/${name}`;
 
     if (!options.isReplacement) {
+      await ensurePrivateDir(paths.configDir, expectedUid);
+      await ensurePrivateDir(paths.skillsDir, expectedUid);
       await ensurePrivateDir(skillDir, expectedUid);
       let fh: fs.FileHandle | undefined;
       try {
@@ -1372,6 +1442,8 @@ export async function writeSkillFileAtomically(
         await fh.writeFile(payload);
         await fh.chmod(0o600);
         await fh.sync();
+        await fh.close();
+        fh = undefined;
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
           throw new SkillFileError(
@@ -1383,33 +1455,38 @@ export async function writeSkillFileAtomically(
       } finally {
         await fh?.close().catch(() => undefined);
       }
+      await fsyncDirBestEffort(skillDir);
+      await fsyncDirBestEffort(paths.skillsDir);
       const digest = computeSkillDigest(sourceIdentity, payload, []);
       return { id, digest, source, filePath: targetPath };
     }
 
-    await ensurePrivateDir(skillDir, expectedUid);
-    let liveBytes: Buffer;
+    // Replacement path: verify target existence and full bundle digest BEFORE creating or touching directories.
+    let existing: LocalSkillSnapshot;
     try {
-      const read = await readBoundedRegularFile(
-        targetPath,
-        expectedUid,
-        MAX_SKILL_MAIN_BYTES,
-        `${source}/SKILL.md`,
-      );
-      liveBytes = read.bytes;
+      existing = await inspectLocalSkillSnapshot(paths, name, expectedUid);
     } catch (err) {
       throw new SkillFileError(
         'SKILL_CHANGED_DURING_READ',
         `Existing skill "${name}" changed or disappeared before replacement: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
-    const liveDigest = `sha256:${sha256Hex(liveBytes)}`;
-    if (!options.expectedExistingDigest || liveDigest !== options.expectedExistingDigest) {
+    if (!existing.exists || !existing.digest) {
+      throw new SkillFileError(
+        'SKILL_CHANGED_DURING_READ',
+        `Existing skill "${name}" disappeared before replacement; preview a fresh draft before saving.`,
+      );
+    }
+    if (!options.expectedExistingDigest || existing.digest !== options.expectedExistingDigest) {
       throw new SkillFileError(
         'SKILL_CHANGED_DURING_READ',
         `Skill "${name}" was modified concurrently on disk; preview a fresh diff before replacing.`,
       );
     }
+
+    await ensurePrivateDir(paths.configDir, expectedUid);
+    await ensurePrivateDir(paths.skillsDir, expectedUid);
+    await ensurePrivateDir(skillDir, expectedUid);
 
     const tmpPath = path.join(
       skillDir,
@@ -1429,6 +1506,7 @@ export async function writeSkillFileAtomically(
       await fs.unlink(tmpPath).catch(() => undefined);
       throw err;
     }
+    await fsyncDirBestEffort(skillDir);
 
     const scanned = await scanSkills(paths, [], { expectedUid });
     const updated = scanned.find((s) => s.id === id);
@@ -1449,10 +1527,16 @@ export async function validateExternalRootPath(
   try {
     stat = await fs.lstat(resolved);
   } catch (err) {
-    throw new SkillFileError(
-      'SKILL_UNSAFE_PATH',
-      `External skill root is not accessible: ${err instanceof Error ? err.message : String(err)}`,
-    );
+    const code = (err as NodeJS.ErrnoException).code;
+    const reason =
+      code === 'ENOENT'
+        ? 'External skill root does not exist.'
+        : code === 'EACCES' || code === 'EPERM'
+          ? 'External skill root is not accessible (permission denied).'
+          : code === 'ENOTDIR'
+            ? 'External skill root path is not a directory.'
+            : 'External skill root is not accessible.';
+    throw new SkillFileError('SKILL_UNSAFE_PATH', reason);
   }
   assertSafeDirStats(stat, expectedUid, 'external-root');
   return resolved;
