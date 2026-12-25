@@ -17,6 +17,7 @@ import { runScheduleCommand } from './commands/schedule.js';
 import { runSetup } from './commands/setup.js';
 import { runSkills } from './commands/skills.js';
 import { runTasks } from './commands/tasks.js';
+import { runUninstallCommand } from './commands/uninstall.js';
 import { runUpgradeCommand } from './commands/upgrade.js';
 import { runWebCommand } from './commands/web.js';
 import { CLI_VERSION, createCliContext, ExitCode, type CliContext } from './context.js';
@@ -42,6 +43,8 @@ async function dispatchCommand(cmd: CliCommand, ctx: CliContext): Promise<number
       return await runRestoreCommand(ctx, cmd);
     case 'upgrade':
       return await runUpgradeCommand(ctx, cmd);
+    case 'uninstall':
+      return await runUninstallCommand(ctx, cmd);
     case 'tasks':
       return await runTasks(ctx, cmd);
     case 'logs':

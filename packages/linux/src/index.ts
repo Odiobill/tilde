@@ -156,6 +156,7 @@ export {
   InstallationError,
   computeFileSha256,
   inspectInstallation,
+  planRemoval,
   readInstallation,
   validateInstallationManifest,
   writeInstallationManifest,
@@ -170,7 +171,9 @@ export {
   type InstallationReport,
   type InstallationUnitRecord,
   type InspectInstallationOptions,
+  type PlanRemovalOptions,
   type ReadInstallationOptions,
+  type RemovalPlan,
 } from './installation.js';
 export {
   DEFAULT_MIN_FREE_BYTES,

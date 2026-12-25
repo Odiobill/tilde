@@ -10,6 +10,7 @@ import {
   createSystemCrontabRunner,
   crontabReferencesBinding,
   guideCrontabInstall,
+  parseTildeCronMarkers,
   readUserCrontab,
   renderCron,
   validateLauncherExecutable,
@@ -492,4 +493,120 @@ export async function runScheduleCommand(
     `${ctx.errStyle.accent('tilde:')} Unknown schedule action "${String(cmd.action)}".\n`,
   );
   return ExitCode.Usage;
+}
+
+export interface DisarmForUninstallResult {
+  disarmedScheduleIds: string[];
+  removedBindingIds: string[];
+  remainingCronNote?: string;
+}
+
+/**
+ * Disarms schedules belonging to `installationId` (or matching `launcherPath`) on the
+ * daemon FIRST, then guides verified host removal of ONLY those exact owned crontab
+ * entries via `crontab -e`, leaving all unrelated user cron lines intact.
+ */
+export async function disarmSchedulesForUninstall(
+  ctx: CliContext,
+  options: {
+    installationId: string;
+    launcherPath: string;
+    cronRunner?: CrontabRunner;
+  },
+): Promise<DisarmForUninstallResult> {
+  const disarmedScheduleIds: string[] = [];
+  const removedBindingIds: string[] = [];
+  const ownedBindings = new Map<string, { id: string; cronLine?: string }>();
+
+  // 1. If daemon is reachable, disarm all armed/paused schedules owned by this installation first.
+  let client;
+  try {
+    client = await ctx.connect({ autostart: false });
+  } catch {
+    client = undefined;
+  }
+  if (client) {
+    try {
+      const list = await client.call('schedules.list', undefined);
+      for (const item of list.items) {
+        const b = item.activeBinding;
+        const owned =
+          b &&
+          (b.installationId === options.installationId ||
+            b.launcherPath === options.launcherPath);
+        if (owned && b) {
+          ownedBindings.set(b.id, { id: b.id, cronLine: b.cronLine });
+          if (item.schedule.status !== 'removed') {
+            const removed = await client.call('schedules.remove', {
+              id: item.schedule.id,
+              expectedRevision: item.schedule.revision,
+            });
+            disarmedScheduleIds.push(item.schedule.id);
+            if (removed.disarmedBinding) {
+              ownedBindings.set(removed.disarmedBinding.id, {
+                id: removed.disarmedBinding.id,
+                cronLine: removed.disarmedBinding.cronLine,
+              });
+            }
+          }
+        }
+      }
+    } finally {
+      client.close();
+    }
+  }
+
+  // 2. Inspect user crontab; if exact owned Tilde markers remain, guide verified removal via crontab -e.
+  const runner = options.cronRunner ?? createSystemCrontabRunner(ctx.env);
+  let before: string;
+  try {
+    before = await readUserCrontab(runner);
+  } catch {
+    return {
+      disarmedScheduleIds,
+      removedBindingIds,
+      remainingCronNote: 'User crontab unavailable; no crontab entries modified.',
+    };
+  }
+
+  // Also include any marker whose command line specifically invokes this prefix's launcher
+  const parsed = parseTildeCronMarkers(before);
+  for (const m of parsed.markers) {
+    if (
+      !ownedBindings.has(m.bindingId) &&
+      m.commandLine &&
+      m.commandLine.includes(options.launcherPath)
+    ) {
+      ownedBindings.set(m.bindingId, { id: m.bindingId, cronLine: m.commandLine });
+    }
+  }
+
+  const matching = [...ownedBindings.values()].filter((b) =>
+    crontabReferencesBinding(before, b.id),
+  );
+  if (matching.length === 0) {
+    return { disarmedScheduleIds, removedBindingIds };
+  }
+
+  const blocksToRemove = matching.map((b) =>
+    b.cronLine ? `# tilde schedule ${b.id}\n${b.cronLine}` : `# tilde schedule ${b.id}`,
+  );
+  ctx.stdout.write(
+    `\nOpening crontab -e before launcher removal. Remove ONLY these Tilde schedule entries:\n${blocksToRemove.join('\n')}\n`,
+  );
+  const editRes = await runner.edit();
+  if (editRes.exitCode !== 0) {
+    throw new Error(
+      `Schedules were disarmed, but crontab -e exited with code ${editRes.exitCode}. Remove the Tilde schedule entries before removing the launcher.`,
+    );
+  }
+
+  const after = await readUserCrontab(runner);
+  for (const b of matching) {
+    const block = b.cronLine ? `# tilde schedule ${b.id}\n${b.cronLine}` : `# tilde schedule ${b.id}`;
+    verifyCronEntryRemoved(before, after, block, b.id);
+    removedBindingIds.push(b.id);
+  }
+
+  return { disarmedScheduleIds, removedBindingIds };
 }

@@ -95,6 +95,13 @@ export type CliCommand =
       yes?: boolean;
       json: boolean;
     }
+  | {
+      kind: 'uninstall';
+      dryRun: boolean;
+      prefix?: string;
+      yes: boolean;
+      json: boolean;
+    }
   | { kind: 'help'; topic?: string }
   | { kind: 'version' };
 
@@ -1006,6 +1013,32 @@ function parseUpgrade(args: string[]): CliCommand {
   };
 }
 
+function parseUninstall(args: string[]): CliCommand {
+  const { values, positionals } = runParseArgs(
+    args,
+    {
+      'dry-run': { type: 'boolean', default: false },
+      prefix: { type: 'string' },
+      yes: { type: 'boolean', default: false },
+      json: { type: 'boolean', default: false },
+      help: { type: 'boolean', short: 'h' },
+    },
+    true,
+  );
+  if (values.help) {
+    return { kind: 'help', topic: 'uninstall' };
+  }
+  assertNoPositionals(positionals, 'uninstall');
+  const prefix = typeof values.prefix === 'string' && values.prefix.trim() ? values.prefix.trim() : undefined;
+  return {
+    kind: 'uninstall',
+    dryRun: Boolean(values['dry-run']),
+    ...(prefix ? { prefix } : {}),
+    yes: Boolean(values.yes),
+    json: Boolean(values.json),
+  };
+}
+
 function parseHelp(args: string[]): CliCommand {
   const { positionals } = runParseArgs(
     args,
@@ -1042,6 +1075,7 @@ const SUBCOMMAND_PARSERS: Record<string, (args: string[]) => CliCommand> = {
   backup: parseBackup,
   restore: parseRestore,
   upgrade: parseUpgrade,
+  uninstall: parseUninstall,
   help: parseHelp,
 };
 
@@ -1270,6 +1304,19 @@ const TOPIC_HELP: Record<string, string> = {
     '      --json               Emit JSON output',
     '  -h, --help               Show this help',
   ].join('\n'),
+  uninstall: [
+    'Usage: tilde uninstall [options]',
+    '',
+    'Remove only verified Tilde-owned artifacts for this installation prefix.',
+    'Preserves modified files, shared runtimes, unrelated cron jobs, history, notes, config, credentials, and backups.',
+    '',
+    'Options:',
+    '      --dry-run            Show what would be removed and preserved without making changes',
+    '      --prefix <dir>       Target installation prefix',
+    '      --yes                Confirm removal without interactive prompt',
+    '      --json               Emit JSON output',
+    '  -h, --help               Show this help',
+  ].join('\n'),
 };
 
 export function helpText(topic?: string): string {
@@ -1298,6 +1345,7 @@ export function helpText(topic?: string): string {
     '  backup <directory>       Create a verified private offline backup',
     '  restore <directory>      Check or restore a verified Tilde snapshot',
     '  upgrade                  Verify and apply a local Tilde release bundle',
+    '  uninstall [--dry-run]    Remove verified Tilde-owned files while keeping user data',
     '  help [command]           Show help for a command',
     '',
     'Options:',

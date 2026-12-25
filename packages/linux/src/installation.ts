@@ -120,6 +120,185 @@ export interface InspectInstallationOptions {
   env?: NodeJS.ProcessEnv;
 }
 
+export interface RemovalPlan {
+  prefix: string;
+  installationId: string;
+  version: string;
+  canProceed: boolean;
+  ownedToRemove: string[];
+  ownedUnitsToRemove: Array<{ name: string; path: string }>;
+  ownedDirectoriesToRemove: string[];
+  modifiedToPreserve: string[];
+  sharedToPreserve: string[];
+  retainedUserData: string[];
+  missingPaths: string[];
+  unsafePaths: Array<{ path: string; reason: string }>;
+  blockers: string[];
+}
+
+export interface PlanRemovalOptions {
+  expectedUid?: number;
+  paths?: RuntimePaths;
+  env?: NodeJS.ProcessEnv;
+}
+
+function isContainedInDir(targetPath: string, rootDir: string): boolean {
+  const rel = path.posix.relative(path.posix.normalize(rootDir), path.posix.normalize(targetPath));
+  return rel !== '' && !rel.startsWith('..') && !path.posix.isAbsolute(rel);
+}
+
+/**
+ * Builds a strict removal plan from a verified v1 installation manifest.
+ * Never marks modified files, shared runtimes, unsafe/symlinked paths, or user data for removal.
+ */
+export async function planRemoval(
+  manifest: InstallationManifest,
+  options?: PlanRemovalOptions,
+): Promise<RemovalPlan> {
+  const validated = validateInstallationManifest(manifest);
+  const expectedUid = options?.expectedUid ?? currentUid();
+  const installPaths = resolveInstallationPaths(validated.prefix);
+  const env = options?.env ?? process.env;
+
+  const ownedToRemove: string[] = [];
+  const ownedUnitsToRemove: Array<{ name: string; path: string }> = [];
+  const ownedDirectoriesToRemove: string[] = [];
+  const modifiedToPreserve: string[] = [];
+  const sharedToPreserve: string[] = [];
+  const missingPaths: string[] = [];
+  const unsafePaths: Array<{ path: string; reason: string }> = [];
+  const blockers: string[] = [];
+
+  if (validated.ownerKind !== 'managed') {
+    blockers.push('Installation is package-managed; use your distribution package manager to remove it.');
+  }
+  if (validated.uid !== expectedUid) {
+    blockers.push(`Installation owner UID ${validated.uid} does not match current UID ${expectedUid}.`);
+  }
+
+  const systemdUserDir =
+    env.XDG_CONFIG_HOME && path.isAbsolute(env.XDG_CONFIG_HOME)
+      ? path.posix.join(path.posix.normalize(env.XDG_CONFIG_HOME), 'systemd', 'user')
+      : env.HOME && path.isAbsolute(env.HOME)
+        ? path.posix.join(path.posix.normalize(env.HOME), '.config', 'systemd', 'user')
+        : undefined;
+
+  const allManagedFiles = [
+    ...validated.managedFiles,
+    ...(validated.desktopResources ?? []),
+  ];
+  for (const record of allManagedFiles) {
+    if (!isContainedInDir(record.path, installPaths.prefixDir)) {
+      unsafePaths.push({
+        path: record.path,
+        reason: `Managed file escapes installation prefix "${installPaths.prefixDir}"`,
+      });
+      continue;
+    }
+    const inspected = await inspectManagedFile(record, expectedUid);
+    if (inspected.status === 'intact') {
+      ownedToRemove.push(record.path);
+    } else if (inspected.status === 'modified') {
+      modifiedToPreserve.push(record.path);
+    } else if (inspected.status === 'missing') {
+      missingPaths.push(record.path);
+    } else {
+      unsafePaths.push({ path: record.path, reason: inspected.detail ?? 'Failed ownership/safety check' });
+    }
+  }
+
+  for (const unit of validated.ownedUnits) {
+    const unitSafeRoot = systemdUserDir ? isContainedInDir(unit.path, systemdUserDir) : false;
+    if (!unitSafeRoot && !unit.path.endsWith(`/${unit.name}`)) {
+      unsafePaths.push({
+        path: unit.path,
+        reason: `Owned unit path "${unit.path}" is outside expected systemd user unit directory`,
+      });
+      continue;
+    }
+    const inspected = await inspectManagedUnit(unit, expectedUid);
+    if (inspected.status === 'intact') {
+      ownedUnitsToRemove.push({ name: unit.name, path: unit.path });
+    } else if (inspected.status === 'modified') {
+      modifiedToPreserve.push(unit.path);
+    } else if (inspected.status === 'missing') {
+      missingPaths.push(unit.path);
+    } else {
+      unsafePaths.push({ path: unit.path, reason: inspected.detail ?? 'Unit failed safety check' });
+    }
+  }
+
+  // Only allow removing explicitly owned app/runtime directories under <prefix>/lib/
+  const allowedOwnedDirs = new Set<string>([installPaths.libDir]);
+  if (validated.runtimeOwned) {
+    allowedOwnedDirs.add(installPaths.portableNodeDir);
+  }
+  for (const dirPath of validated.ownedDirectories) {
+    const norm = path.posix.normalize(dirPath);
+    if (!allowedOwnedDirs.has(norm)) {
+      unsafePaths.push({
+        path: norm,
+        reason: `Directory "${norm}" is not an explicitly removable Tilde-owned directory`,
+      });
+      continue;
+    }
+    try {
+      const stats = await fs.lstat(norm);
+      if (stats.isSymbolicLink() || !stats.isDirectory() || stats.uid !== expectedUid) {
+        unsafePaths.push({
+          path: norm,
+          reason: 'Owned directory is a symlink, non-directory, or owned by another UID',
+        });
+      } else {
+        ownedDirectoriesToRemove.push(norm);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        missingPaths.push(norm);
+      } else {
+        unsafePaths.push({
+          path: norm,
+          reason: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }
+
+  if (!validated.runtimeOwned) {
+    sharedToPreserve.push(validated.nodePath);
+  }
+
+  const retainedUserData: string[] = [];
+  if (options?.paths) {
+    retainedUserData.push(
+      options.paths.dataDir,
+      options.paths.configDir,
+      options.paths.defaultPiAuthPath,
+    );
+  }
+  retainedUserData.push(installPaths.rollbackDir);
+
+  if (unsafePaths.length > 0) {
+    blockers.push(`${unsafePaths.length} managed path(s) failed safety or containment checks.`);
+  }
+
+  return {
+    prefix: installPaths.prefixDir,
+    installationId: validated.installationId,
+    version: validated.version,
+    canProceed: blockers.length === 0,
+    ownedToRemove,
+    ownedUnitsToRemove,
+    ownedDirectoriesToRemove,
+    modifiedToPreserve,
+    sharedToPreserve,
+    retainedUserData,
+    missingPaths,
+    unsafePaths,
+    blockers,
+  };
+}
+
 function currentUid(): number {
   return typeof process.getuid === 'function' ? process.getuid() : os.userInfo().uid;
 }
@@ -359,6 +538,7 @@ export async function writeInstallationManifest(
     await handle.close();
     handle = undefined;
     await fs.rename(tmpPath, installPaths.manifestPath);
+    await fs.unlink(path.join(installPaths.privateStateDir, 'uninstalled.json')).catch(() => undefined);
   } catch (err) {
     if (handle) {
       await handle.close().catch(() => undefined);
@@ -789,12 +969,34 @@ export async function inspectInstallation(
     };
   }
 
-  // No manifest present: detect legacy 0.2.x layout conservatively.
-  const [hasLib, hasTildeBin, hasAgentdBin] = await Promise.all([
+  // No manifest present: check if cleanly uninstalled previously (even if user-edited files were preserved).
+  const uninstalledMarkerPath = path.join(installPaths.privateStateDir, 'uninstalled.json');
+  const [hasLib, hasTildeBin, hasAgentdBin, hasUninstalledMarker] = await Promise.all([
     pathExists(installPaths.libDir),
     pathExists(installPaths.tildeBin),
     pathExists(installPaths.agentdBin),
+    pathExists(uninstalledMarkerPath),
   ]);
+  if (!hasLib && hasUninstalledMarker) {
+    return {
+      prefix: installPaths.prefixDir,
+      status: 'uninstalled',
+      managedRemoval: false,
+      adoptionRequired: false,
+      runtimeOwned: false,
+      manifestPath: installPaths.manifestPath,
+      manifestValid: false,
+      ownedFiles: [],
+      modifiedFiles: [],
+      missingFiles: [],
+      unsafeFiles: [],
+      ownedUnits: [],
+      desktopResources: [],
+      permissionIssues,
+      warnings,
+      nextSteps: [],
+    };
+  }
   if (hasLib || hasTildeBin || hasAgentdBin) {
     const legacyVersion = await readPackageVersion(installPaths.libDir);
     warnings.push(
