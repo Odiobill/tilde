@@ -6,9 +6,14 @@ export {
 } from './profiler.js';
 export {
   DEFAULT_MAX_MEMORY_BYTES,
+  MemoryDiskChangedError,
   MemoryTooLargeError,
+  appendNoteContent,
   createMemoryStore,
+  hashMemoryContent,
+  type MemoryDiskSnapshot,
   type MemoryStore,
+  type WriteAtomicCheckedOptions,
 } from './memory.js';
 export {
   checkCommandGuardrails,

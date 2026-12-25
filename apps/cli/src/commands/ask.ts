@@ -54,7 +54,8 @@ function isDaemonEventForConversation(
   if (
     event.type === 'oauth_completed' ||
     event.type === 'oauth_failed' ||
-    event.type === 'events_resync'
+    event.type === 'events_resync' ||
+    event.type === 'memory_updated'
   ) {
     return false;
   }

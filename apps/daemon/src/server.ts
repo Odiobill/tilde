@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import net from 'node:net';
-import type { AuthManager, ConfigStore, TildeEngine } from '@tilde/core';
+import type { AuthManager, ConfigStore, MemoryJournal, TildeEngine } from '@tilde/core';
 import type { MemoryStore } from '@tilde/linux';
 import {
   createFrameDecoder,
@@ -43,6 +43,7 @@ export interface CreateDaemonServerOptions {
   config: ConfigStore;
   auth: AuthManager;
   memory: MemoryStore;
+  memoryJournal?: MemoryJournal;
   version?: string;
   epoch?: string;
   capabilities?: readonly string[];
@@ -144,6 +145,7 @@ export function createDaemonServer(options: CreateDaemonServerOptions): DaemonSe
     config: options.config,
     auth: options.auth,
     memory: options.memory,
+    memoryJournal: options.memoryJournal,
     version: options.version,
     epoch: options.epoch,
     capabilities: options.capabilities,

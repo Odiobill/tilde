@@ -27,6 +27,7 @@ import type {
   PlanStep,
 } from '@tilde/protocol';
 import { Type } from 'typebox';
+import type { MemoryJournal } from './memory-history.js';
 import { buildSystemPrompt } from './prompt.js';
 
 export interface PlanSignalPayload {
@@ -55,6 +56,7 @@ export const PLAN_DECISION_SIGNAL = defineSignal({
 
 export interface TildeToolsDeps {
   memory: MemoryStore;
+  memoryJournal?: MemoryJournal;
   planStore: PlanStore;
   getProfile: () => Promise<MachineProfile>;
   onActivityOutput?: (
@@ -365,7 +367,9 @@ export function createTildeToolsExtension(deps: TildeToolsDeps): Extension {
     parameters: memoryReadParameters,
     async execute() {
       try {
-        const content = await deps.memory.read();
+        const content = deps.memoryJournal
+          ? (await deps.memoryJournal.readNotes()).content
+          : await deps.memory.read();
         return {
           output: [{ type: 'text', text: content || '(empty)' }],
         };
@@ -381,9 +385,15 @@ export function createTildeToolsExtension(deps: TildeToolsDeps): Extension {
     replay: 'unsafe',
     callers: ['model', 'tools'],
     parameters: memoryAppendParameters,
-    async execute(args) {
+    async execute(args, api) {
       try {
-        const next = await deps.memory.append(args.note);
+        const next = deps.memoryJournal
+          ? (
+              await deps.memoryJournal.appendNotes(args.note, 'assistant', {
+                sourceConversationId: String(api.conversationId),
+              })
+            ).content
+          : await deps.memory.append(args.note);
         return {
           output: [{ type: 'text', text: `Updated memory.md (${Buffer.byteLength(next, 'utf8')} bytes)` }],
         };
@@ -490,7 +500,12 @@ export function createTildeToolsExtension(deps: TildeToolsDeps): Extension {
   ];
 
   const tildePromptSection = section('tilde_context', async () => {
-    const [profile, memory] = await Promise.all([deps.getProfile(), deps.memory.read()]);
+    const [profile, memory] = await Promise.all([
+      deps.getProfile(),
+      deps.memoryJournal
+        ? deps.memoryJournal.readNotes().then((snap) => snap.content)
+        : deps.memory.read(),
+    ]);
     return buildSystemPrompt(profile, memory);
   });
 

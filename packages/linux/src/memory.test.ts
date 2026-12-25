@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
-import { createMemoryStore } from './memory.js';
+import { createMemoryStore, hashMemoryContent, MemoryDiskChangedError } from './memory.js';
 
 const tempDirs: string[] = [];
 
@@ -111,5 +111,33 @@ describe('createMemoryStore', () => {
     assert.match(finalContent, /- Fact A/);
     assert.match(finalContent, /- Fact B/);
     assert.match(finalContent, /- Fact C/);
+  });
+
+  it('writeAtomicChecked detects competing disk change before rename and cleans up temp file', async () => {
+    const dir = await makeTempDir();
+    const memoryPath = path.join(dir, 'memory.md');
+    const store = createMemoryStore(memoryPath);
+
+    await store.write('original\n');
+    const snap = await store.readSnapshot();
+    assert.equal(snap.sha256, hashMemoryContent('original\n'));
+
+    await assert.rejects(
+      () =>
+        store.writeAtomicChecked('proposed\n', {
+          expectedSha256: snap.sha256,
+          onBeforeHashRecheck: async () => {
+            await fs.writeFile(memoryPath, 'external edit\n', 'utf8');
+          },
+        }),
+      (err: unknown) =>
+        err instanceof MemoryDiskChangedError &&
+        err.code === 'MEMORY_DISK_CHANGED' &&
+        err.actualContent === 'external edit\n',
+    );
+
+    assert.equal(await store.read(), 'external edit\n');
+    const entries = await fs.readdir(dir);
+    assert.deepEqual(entries, ['memory.md']);
   });
 });

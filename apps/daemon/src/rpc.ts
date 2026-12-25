@@ -6,6 +6,7 @@ import {
   type AuthManager,
   type ConfigStore,
   type LocalProbeEndpoint,
+  type MemoryJournal,
   type TildeEngine,
 } from '@tilde/core';
 import type { MemoryStore } from '@tilde/linux';
@@ -133,6 +134,7 @@ export interface DaemonRpcDeps {
   config: ConfigStore;
   auth: AuthManager;
   memory: MemoryStore;
+  memoryJournal?: MemoryJournal;
   version?: string;
   epoch?: string;
   capabilities?: readonly string[];
@@ -440,9 +442,18 @@ function extractErrorData(
   if (typeof rec.code === 'string' && rec.code.length > 0) {
     data.code = rec.code;
   }
-  for (const key of ['currentRevision', 'updatedAt', 'editedAt', 'contextRevision'] as const) {
+  for (const key of [
+    'currentRevision',
+    'updatedAt',
+    'editedAt',
+    'contextRevision',
+    'origin',
+    'observedAt',
+    'currentContent',
+    'proposedContent',
+  ] as const) {
     const val = rec[key];
-    if (typeof val === 'string' && val.length > 0) {
+    if (typeof val === 'string' && (val.length > 0 || key === 'currentContent' || key === 'proposedContent')) {
       data[key] = redactSecrets(val, sensitiveInputs);
     }
   }
@@ -502,6 +513,9 @@ function eventMatchesConversation(event: TildeEvent, conversationId: string): bo
   if (event.type === 'conversation_updated') {
     return event.conversation.id === conversationId;
   }
+  if (event.type === 'memory_updated') {
+    return event.sourceConversationId === undefined || event.sourceConversationId === conversationId;
+  }
   if (
     event.type === 'events_resync' ||
     event.type === 'oauth_completed' ||
@@ -526,6 +540,20 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
   });
   const disposedConnections = new WeakSet<ConnectionContext>();
   const oauthSessionSecrets = new Map<string, string[]>();
+
+  const getMemoryJournal = (): MemoryJournal | undefined => {
+    if (deps.memoryJournal) {
+      return deps.memoryJournal;
+    }
+    if (typeof deps.engine.getMemoryJournal === 'function') {
+      try {
+        return deps.engine.getMemoryJournal();
+      } catch {
+        return undefined;
+      }
+    }
+    return undefined;
+  };
 
   const handlers: Record<DispatchedRpcMethod, RpcMethodHandler> = {
     health: async (params) => {
@@ -671,12 +699,24 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
     },
     'memory.get': async (params) => {
       optionalParamsObject(params, 'memory.get');
+      const journal = getMemoryJournal();
+      if (journal) {
+        const snap = await journal.readNotes();
+        return { content: snap.content };
+      }
       const content = await deps.memory.read();
       return { content };
     },
     'memory.set': async (params) => {
       const obj = requiredParamsObject(params, 'memory.set');
       const content = requireString(obj, 'content', 'memory.set');
+      const expectedRevision = optionalNonEmptyString(obj, 'expectedRevision', 'memory.set');
+      const journal = getMemoryJournal();
+      if (journal) {
+        const expected = expectedRevision ?? (await journal.readNotes()).revision;
+        await journal.writeNotes(content, expected, 'user');
+        return { ok: true };
+      }
       await deps.memory.write(content);
       return { ok: true };
     },

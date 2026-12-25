@@ -1,3 +1,4 @@
+import type { NoteOrigin } from './context.js';
 import type { Revision, Stamp } from './workspace.js';
 
 export interface DistroInfo {
@@ -300,6 +301,17 @@ export type DaemonEventPayload =
       revision: Revision;
       hasDraft: boolean;
       editedAt: string;
+      timestamp: string;
+    }
+  | {
+      type: 'memory_updated';
+      revision: Revision;
+      previousRevision?: Revision;
+      origin: NoteOrigin;
+      sourceConversationId?: string;
+      restoredFromRevision?: Revision;
+      byteLength: number;
+      observedAt: string;
       timestamp: string;
     };
 

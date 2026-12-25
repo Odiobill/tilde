@@ -448,6 +448,46 @@ const MIGRATIONS: readonly MigrationDefinition[] = [
       `);
     },
   },
+  {
+    version: 5,
+    name: 'memory_revision_journal',
+    apply(db: DatabaseSync): void {
+      db.exec(`
+        CREATE TABLE memory_revisions (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          revision TEXT NOT NULL UNIQUE,
+          previous_revision TEXT,
+          observed_at TEXT NOT NULL,
+          origin TEXT NOT NULL,
+          source_conversation_id TEXT,
+          restored_from_revision TEXT,
+          byte_length INTEGER NOT NULL,
+          sha256 TEXT NOT NULL,
+          content TEXT NOT NULL
+        ) STRICT;
+
+        CREATE TABLE memory_journal_state (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          rev_seq INTEGER NOT NULL DEFAULT 0,
+          current_revision TEXT,
+          current_sha256 TEXT,
+          current_byte_length INTEGER NOT NULL DEFAULT 0,
+          current_observed_at TEXT,
+          current_origin TEXT,
+          staged_operation_id TEXT,
+          staged_previous_revision TEXT,
+          staged_previous_sha256 TEXT,
+          staged_proposed_revision TEXT,
+          staged_proposed_sha256 TEXT,
+          staged_proposed_content TEXT,
+          staged_origin TEXT,
+          staged_source_conversation_id TEXT,
+          staged_restored_from_revision TEXT,
+          staged_at TEXT
+        ) STRICT;
+      `);
+    },
+  },
 ];
 
 function readDbSchemaVersion(db: DatabaseSync): number {

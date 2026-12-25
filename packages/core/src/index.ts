@@ -105,6 +105,15 @@ export {
   type ExportedTranscriptV1,
 } from './export.js';
 export {
+  MemoryRevisionConflictError,
+  MemoryRevisionNotFoundError,
+  createMemoryJournal,
+  type AppendNotesResult,
+  type MemoryJournal,
+  type MemoryJournalOptions,
+  type WriteNotesOptions,
+} from './memory-history.js';
+export {
   ContextRevisionConflictError,
   RequestConflictError,
   RequestUncertainError,

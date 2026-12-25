@@ -107,6 +107,10 @@ import {
   type HistoryHelpers,
 } from './history.js';
 import {
+  createMemoryJournal,
+  type MemoryJournal,
+} from './memory-history.js';
+import {
   createDraftStore,
   type DraftStore,
 } from './drafts.js';
@@ -179,6 +183,7 @@ export interface CreateTildeEngineOptions {
   config: ConfigStore;
   auth: AuthManager;
   memory: MemoryStore;
+  memoryJournal?: MemoryJournal;
   storage?: Storage;
   workspace?: WorkspaceStore;
   legacyPreflightVerified?: boolean;
@@ -198,6 +203,7 @@ export interface TildeEngine {
   start(): Promise<void>;
   close(): Promise<void>;
   getWorkspaceStatus(): WorkspaceStatusInfo;
+  getMemoryJournal(): MemoryJournal;
   getProfile(refresh?: boolean): Promise<MachineProfile>;
   listConversations(): Promise<ConversationSummary[]>;
   createConversation(options?: {
@@ -681,6 +687,7 @@ export async function createTildeEngine(
   let drafts: DraftStore | undefined;
   let taskAcks: TaskAcknowledgementStore | undefined;
   let submissions: SubmissionCoordinator | undefined;
+  let memoryJournal: MemoryJournal | undefined;
   let ownsWorkspace = false;
   let harness: Harness | undefined;
   let sandbox: CodemodeSandbox | undefined;
@@ -1816,6 +1823,14 @@ export async function createTildeEngine(
       return workspace.status();
     },
 
+    getMemoryJournal(): MemoryJournal {
+      assertStarted();
+      if (!memoryJournal) {
+        throw new Error('MemoryJournal is not initialized');
+      }
+      return memoryJournal;
+    },
+
     async start(): Promise<void> {
       if (started) {
         return;
@@ -1839,6 +1854,32 @@ export async function createTildeEngine(
       drafts = createDraftStore(workspace);
       taskAcks = createTaskAcknowledgementStore(workspace);
       submissions = createSubmissionCoordinator(workspace);
+      memoryJournal =
+        options.memoryJournal ??
+        createMemoryJournal({
+          workspace,
+          memory: options.memory,
+          onMemoryUpdated: (meta) => {
+            emit({
+              type: 'memory_updated',
+              revision: meta.revision,
+              ...(meta.previousRevision !== undefined
+                ? { previousRevision: meta.previousRevision }
+                : {}),
+              origin: meta.origin,
+              ...(meta.sourceConversationId !== undefined
+                ? { sourceConversationId: meta.sourceConversationId }
+                : {}),
+              ...(meta.restoredFromRevision !== undefined
+                ? { restoredFromRevision: meta.restoredFromRevision }
+                : {}),
+              byteLength: meta.byteLength,
+              observedAt: meta.observedAt,
+              timestamp: nowIso(),
+            });
+          },
+        });
+      await memoryJournal.recover();
 
       try {
         await resolveProfile(false);
@@ -1878,6 +1919,7 @@ export async function createTildeEngine(
 
       const toolsExtension = createTildeToolsExtension({
         memory: options.memory,
+        memoryJournal,
         planStore,
         getProfile: () => resolveProfile(false),
         onActivityOutput: (conversationId, callId, stream, chunk) => {

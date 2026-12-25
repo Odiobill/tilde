@@ -72,6 +72,17 @@ export {
   type TildeRpcMethods,
 } from './rpc-methods.js';
 export {
+  MAX_MEMORY_BYTES,
+  MAX_MEMORY_HISTORY_BYTES,
+  MAX_MEMORY_HISTORY_COUNT,
+  type ContextView,
+  type Destination,
+  type MemoryRevisionDetail,
+  type MemoryRevisionMeta,
+  type MemorySnapshot,
+  type NoteOrigin,
+} from './context.js';
+export {
   CURRENT_WORKSPACE_SCHEMA,
   MAX_DRAFT_BYTES,
   type ConversationCancelResult,

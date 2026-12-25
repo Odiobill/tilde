@@ -625,6 +625,10 @@ function reduceEvent(state: WebAppState, event: TildeEvent): WebAppState {
       };
     }
 
+    case 'memory_updated': {
+      return state;
+    }
+
     case 'draft_updated':
     case 'events_resync': {
       return state;

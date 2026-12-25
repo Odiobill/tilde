@@ -127,9 +127,16 @@ async function main(): Promise<void> {
     const auth = createAuthManager({ paths, config });
     const memory = createMemoryStore(paths.memoryPath);
     engine = await createTildeEngine({ paths, config, auth, memory, workspace });
-    server = createDaemonServer({ paths, engine, config, auth, memory });
-
     await engine.start();
+    server = createDaemonServer({
+      paths,
+      engine,
+      config,
+      auth,
+      memory,
+      memoryJournal: engine.getMemoryJournal(),
+    });
+
     await server.start();
 
     process.stderr.write(`tilde-agentd ${DAEMON_VERSION} listening on ${server.socketPath}\n`);
