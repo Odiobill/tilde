@@ -616,6 +616,86 @@ const MIGRATIONS: readonly MigrationDefinition[] = [
       `);
     },
   },
+  {
+    version: 12,
+    name: 'scheduled_reports',
+    apply(db: DatabaseSync): void {
+      db.exec(`
+        CREATE TABLE schedules (
+          id TEXT PRIMARY KEY,
+          status TEXT NOT NULL DEFAULT 'disabled',
+          zone TEXT NOT NULL,
+          hour INTEGER NOT NULL,
+          minute INTEGER NOT NULL,
+          weekdays_json TEXT NOT NULL,
+          report_kind TEXT NOT NULL DEFAULT 'disk_headroom',
+          mount_id TEXT NOT NULL,
+          backup_bytes TEXT NOT NULL,
+          interpretation_json TEXT,
+          rev_seq INTEGER NOT NULL DEFAULT 1,
+          revision TEXT NOT NULL,
+          pause_reason TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        ) STRICT;
+
+        CREATE TABLE schedule_bindings (
+          id TEXT PRIMARY KEY,
+          schedule_id TEXT NOT NULL,
+          revision TEXT NOT NULL,
+          installation_id TEXT NOT NULL,
+          launcher_path TEXT,
+          cron_line TEXT,
+          state TEXT NOT NULL DEFAULT 'prepared',
+          created_at TEXT NOT NULL,
+          armed_at TEXT,
+          disarmed_at TEXT
+        ) STRICT;
+
+        CREATE INDEX idx_schedule_bindings_schedule
+          ON schedule_bindings (schedule_id, state);
+
+        CREATE TABLE schedule_occurrences (
+          schedule_id TEXT NOT NULL,
+          intended_date TEXT NOT NULL,
+          occurrence_key TEXT NOT NULL UNIQUE,
+          run_id TEXT NOT NULL UNIQUE,
+          request_id TEXT NOT NULL UNIQUE,
+          binding_id TEXT,
+          schedule_revision TEXT NOT NULL,
+          zone TEXT NOT NULL,
+          status TEXT NOT NULL,
+          refusal_code TEXT,
+          refusal_reason TEXT,
+          dispatch_intent_at TEXT,
+          model_dispatched INTEGER NOT NULL DEFAULT 0,
+          report_json TEXT,
+          started_at TEXT,
+          updated_at TEXT NOT NULL,
+          completed_at TEXT,
+          PRIMARY KEY (schedule_id, intended_date)
+        ) STRICT;
+
+        CREATE INDEX idx_schedule_occurrences_status
+          ON schedule_occurrences (schedule_id, status, updated_at DESC);
+
+        CREATE TABLE schedule_attempts (
+          id TEXT PRIMARY KEY,
+          schedule_id TEXT,
+          binding_id TEXT,
+          intended_date TEXT,
+          observed_at TEXT NOT NULL,
+          outcome TEXT NOT NULL,
+          code TEXT,
+          summary TEXT NOT NULL,
+          linked_run_id TEXT
+        ) STRICT;
+
+        CREATE INDEX idx_schedule_attempts_schedule
+          ON schedule_attempts (schedule_id, observed_at DESC);
+      `);
+    },
+  },
 ];
 
 function readDbSchemaVersion(db: DatabaseSync): number {

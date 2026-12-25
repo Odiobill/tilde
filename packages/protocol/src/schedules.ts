@@ -1,0 +1,82 @@
+import type { Destination } from './context.js';
+import type { SkillRef } from './skills.js';
+import type { Revision } from './workspace.js';
+
+export const SCHEDULE_LATE_ALLOWANCE_MINUTES = 5;
+export const DEFAULT_INTERPRETATION_MAX_INPUT_BYTES = 32_768;
+export const DEFAULT_INTERPRETATION_MAX_OUTPUT_TOKENS = 1_024;
+export const DEFAULT_INTERPRETATION_TIMEOUT_MS = 30_000;
+
+export type ScheduleStatus = 'disabled' | 'armed' | 'paused' | 'removed';
+
+export type SchedulePauseReason =
+  | 'user_paused'
+  | 'skill_changed'
+  | 'zone_changed'
+  | 'restored'
+  | 'definition_updated'
+  | 'removed';
+
+export type ScheduleOccurrenceStatus =
+  | 'admitted'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'refused'
+  | 'cancelled'
+  | 'outcome_unknown'
+  | 'skipped'
+  | 'blocked';
+
+export interface InterpretationBudgets {
+  maxInputBytes: number;
+  maxOutputTokens: number;
+  timeoutMs: number;
+}
+
+export interface Interpretation {
+  destination: Destination;
+  consent: true;
+  skill?: SkillRef;
+  referenceIds: string[];
+  budgets: InterpretationBudgets;
+}
+
+export interface Schedule {
+  id: string;
+  revision: Revision;
+  zone: string;
+  hour: number;
+  minute: number;
+  weekdays: number[];
+  mountId: string;
+  backupBytes: string;
+  interpretation?: Interpretation;
+  status?: ScheduleStatus;
+  pauseReason?: SchedulePauseReason;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface ScheduleDefinitionInput {
+  zone?: string;
+  hour: number;
+  minute: number;
+  weekdays: number[];
+  mountId: string;
+  backupBytes: string;
+  interpretation?: Interpretation;
+}
+
+export interface Binding {
+  id: string;
+  scheduleId: string;
+  revision: Revision;
+  installationId: string;
+  launcherPath?: string;
+  cronLine?: string;
+  state?: 'prepared' | 'armed' | 'disarmed' | 'removed';
+  createdAt?: string;
+  armedAt?: string;
+  disarmedAt?: string;
+}

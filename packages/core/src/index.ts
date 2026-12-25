@@ -209,3 +209,23 @@ export {
   type SanitizedEvidenceItem,
   type SkillDraftCoordinator,
 } from './skill-draft.js';
+export {
+  InvalidScheduleError,
+  canonicalTimeZone,
+  describeCadence,
+  formatLocalDate,
+  formatLocalDateTime,
+  intendedDate,
+  isValidIanaTimeZone,
+  isValidPositiveByteString,
+  nextExpected,
+  normalizeTimeZone,
+  occurrenceKey,
+  resolveHostTimeZone,
+  sameTimeZone,
+  validateScheduleDefinition,
+  type InvalidScheduleErrorCode,
+  type OccurrenceOptions,
+  type ValidateScheduleOptions,
+  type ValidatedScheduleDefinition,
+} from './occurrences.js';
