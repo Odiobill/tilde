@@ -1686,4 +1686,39 @@ describe('TildeTuiApp', () => {
     assert.equal(controller.getText('c1'), 'new session text');
     controller.clearAll();
   });
+
+  it('TUI draft controller tombstones via discardDraft when backspaced to empty', async () => {
+    const { createTuiDraftController } = await import('./drafts.js');
+    let discards = 0;
+    let saves = 0;
+    let rev = 'draft:c1:1';
+    const controller = createTuiDraftController({
+      debounceMs: 10,
+      isConnected: () => true,
+      supportsDrafts: () => true,
+      getDraft: async () => ({
+        draft: rev.includes('tombstone')
+          ? null
+          : { conversationId: 'c1', text: 'initial', revision: rev, contextRevision: 'ctx:1', editedAt: '2026-12-20T00:00:00Z' },
+        revision: rev,
+      }),
+      saveDraft: async (params) => {
+        saves += 1;
+        return { conversationId: 'c1', text: params.text, revision: 'draft:c1:2', contextRevision: 'ctx:1', editedAt: '2026-12-20T00:00:01Z' };
+      },
+      discardDraft: async () => {
+        discards += 1;
+        rev = 'draft:c1:tombstone:2';
+        return { ok: true };
+      },
+      lookupSubmission: async () => ({ state: 'absent' }),
+    });
+
+    await controller.loadConversation('c1', 'ctx:1');
+    controller.setText('c1', '');
+    await controller.flush('c1');
+    assert.equal(discards, 1, 'Backspacing a saved draft to empty must call discardDraft');
+    assert.equal(saves, 0);
+    controller.clearAll();
+  });
 });

@@ -178,11 +178,12 @@ export async function streamConversationPages(
   onPage: (page: Window<MessageRow>) => Promise<void> | void,
   shouldStop?: () => boolean,
 ): Promise<{ stamp?: Stamp }> {
-  const pendingCursors: Array<string | undefined> = [];
+  const pendingCursors: string[] = [];
   let cursor: string | undefined = undefined;
   let watermark: Stamp | undefined;
+  let newestPage: Window<MessageRow> | undefined;
 
-  // Walk backward retaining only opaque cursor strings (~200 bytes each), never message payloads.
+  // Walk backward retaining only opaque cursor strings (~200 bytes each), never all message payloads.
   let oldestPage: Window<MessageRow> | undefined;
   while (true) {
     if (shouldStop?.()) return { stamp: watermark };
@@ -193,28 +194,60 @@ export async function streamConversationPages(
     if (shouldStop?.()) return { stamp: watermark };
     if (!watermark) {
       watermark = page.stamp;
+      newestPage = page;
     }
     if (!page.earlier) {
       oldestPage = page;
       break;
     }
-    pendingCursors.push(cursor);
+    if (cursor !== undefined) {
+      pendingCursors.push(cursor);
+    }
     cursor = page.earlier;
   }
 
-  if (oldestPage) {
-    await onPage(oldestPage);
+  if (!oldestPage) {
+    return { stamp: watermark };
+  }
+
+  // Prefer pinned forward traversal via `later` cursors so concurrent appends never shift the window.
+  if (oldestPage.later) {
+    newestPage = undefined;
+    let current: Window<MessageRow> = oldestPage;
+    while (true) {
+      await onPage(current);
+      if (shouldStop?.() || !current.later) {
+        break;
+      }
+      current = await client.call('messages.page', {
+        conversationId,
+        cursor: current.later,
+      });
+      if (shouldStop?.()) {
+        break;
+      }
+    }
+    return { stamp: watermark };
+  }
+
+  await onPage(oldestPage);
+  if (oldestPage === newestPage) {
+    return { stamp: watermark };
   }
 
   while (pendingCursors.length > 0) {
     if (shouldStop?.()) return { stamp: watermark };
-    const nextCursor = pendingCursors.pop();
+    const nextCursor = pendingCursors.pop()!;
     const page = await client.call('messages.page', {
       conversationId,
-      ...(nextCursor !== undefined ? { cursor: nextCursor } : {}),
+      cursor: nextCursor,
     });
     if (shouldStop?.()) return { stamp: watermark };
     await onPage(page);
+  }
+
+  if (newestPage && !shouldStop?.()) {
+    await onPage(newestPage);
   }
 
   return { stamp: watermark };

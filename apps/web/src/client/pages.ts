@@ -273,6 +273,7 @@ export interface ThreadSnapshotPayload {
   pendingPlans: PlanCheckPayload[];
   pendingPlanRevisions?: Record<string, string>;
   incompletePlanIds?: string[];
+  plansError?: string;
   earlier?: string;
   anchor?: string;
 }
@@ -402,12 +403,16 @@ export function createPagedThreadController(
           }
           return rows;
         };
+        let plansError: string | undefined;
         const [msgPage, planRows] = await Promise.all([
           deps.transport.call('messages.page', {
             conversationId: id,
             ...(anchor !== undefined ? { anchor } : {}),
           }),
-          fetchAllPlanRows().catch(() => [] as PlanRow[]),
+          fetchAllPlanRows().catch((err: unknown) => {
+            plansError = err instanceof Error ? err.message : String(err);
+            return [] as PlanRow[];
+          }),
         ]);
         if (gen !== generation || activeConversationId !== id) {
           return;
@@ -457,6 +462,7 @@ export function createPagedThreadController(
           pendingPlans,
           pendingPlanRevisions,
           incompletePlanIds,
+          ...(plansError !== undefined ? { plansError } : {}),
           earlier: msgPage.earlier,
           anchor: firstVisibleId,
         });

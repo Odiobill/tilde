@@ -787,6 +787,13 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
         earlier: snapshot.earlier,
         anchor: snapshot.anchor,
       });
+      if (snapshot.plansError) {
+        store.dispatch({
+          type: 'run_error_set',
+          conversationId: snapshot.summary.id,
+          error: `Could not load pending plans (reopen chat to retry): ${snapshot.plansError}`,
+        });
+      }
     },
     onEarlierLoaded: (payload) => {
       if (destroyed) return;
@@ -1276,7 +1283,13 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
     if (capabilities.historyPages && activeId && rev) {
       void inspectPlan(transport, activeId, planId, rev)
         .then((fullPlan) => {
-          if (destroyed) return;
+          if (
+            destroyed ||
+            store.getState().activeConversationId !== activeId ||
+            planRevisions.get(planId) !== rev
+          ) {
+            return;
+          }
           reviewedPlanRevisions.set(planId, rev);
           planReviewBlocked.delete(planId);
           store.dispatch({
@@ -1290,7 +1303,13 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
           });
         })
         .catch((err) => {
-          if (destroyed) return;
+          if (
+            destroyed ||
+            store.getState().activeConversationId !== activeId ||
+            planRevisions.get(planId) !== rev
+          ) {
+            return;
+          }
           planReviewBlocked.set(planId, errorMessage(err));
           renderWorkspaceSlot(store.getState());
         });
@@ -1587,6 +1606,19 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
       });
   };
 
+  const findMessageElementById = (
+    container: HTMLElement,
+    messageId: string,
+  ): HTMLElement | null => {
+    const nodes = container.querySelectorAll<HTMLElement>('[data-message-id]');
+    for (const node of nodes) {
+      if (node.getAttribute('data-message-id') === messageId) {
+        return node;
+      }
+    }
+    return null;
+  };
+
   let renderedConversationId: string | undefined;
   const renderWorkspaceSlot = (state: WebAppState, action?: WebAction): void => {
     workspaceEl.className = state.railOpen ? 'workspace rail-open' : 'workspace';
@@ -1599,7 +1631,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
     const anchorId = state.firstVisibleMessageId ?? threadController.getFirstVisibleId();
     const anchorBeforeEl =
       action?.type === 'messages_prepended' && anchorId
-        ? scrollRegion.querySelector<HTMLElement>(`[data-message-id="${anchorId}"]`)
+        ? findMessageElementById(scrollRegion, anchorId)
         : null;
     const anchorBeforeOffset =
       anchorBeforeEl && typeof anchorBeforeEl.offsetTop === 'number'
@@ -1765,7 +1797,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
     );
 
     if (action?.type === 'messages_prepended' && anchorId && anchorBeforeOffset !== undefined) {
-      const anchorAfterEl = scrollRegion.querySelector<HTMLElement>(`[data-message-id="${anchorId}"]`);
+      const anchorAfterEl = findMessageElementById(scrollRegion, anchorId);
       if (anchorAfterEl && typeof anchorAfterEl.offsetTop === 'number') {
         scrollRegion.scrollTop = top + (anchorAfterEl.offsetTop - anchorBeforeOffset);
       } else {

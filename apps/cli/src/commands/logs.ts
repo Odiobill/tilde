@@ -408,7 +408,7 @@ export async function runLogs(
         },
         () => interrupted,
       );
-      watermark = stamp;
+      watermark = stamp ?? watermark;
       if (interrupted) {
         return ExitCode.Interrupted;
       }

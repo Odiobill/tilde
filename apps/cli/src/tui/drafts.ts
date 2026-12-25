@@ -145,6 +145,29 @@ export function createTuiDraftController(deps: TuiDraftControllerDeps): TuiDraft
     entry.saving = true;
 
     try {
+      if (
+        textToSave.length === 0 &&
+        entry.serverRevision &&
+        !entry.serverRevision.includes(':tombstone:') &&
+        entry.serverRevision !== `draft:${chatKey}:0`
+      ) {
+        await deps.discardDraft({ conversationId: chatKey, expectedRevision });
+        const latest = await deps.getDraft(chatKey).catch(() => undefined);
+        if (epoch !== sessionEpoch || !entries.has(chatKey)) return;
+        entry.saving = false;
+        if (latest) {
+          entry.serverRevision = latest.revision;
+        }
+        if (entry.saveSeq === seq && entry.text === textToSave) {
+          entry.dirty = false;
+          entry.pendingSync = false;
+        } else if (entry.text !== textToSave) {
+          scheduleSave(chatKey, entry);
+        }
+        deps.onChange?.();
+        return;
+      }
+
       const saved = await deps.saveDraft({
         conversationId: chatKey,
         expectedRevision,

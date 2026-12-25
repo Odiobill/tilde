@@ -486,4 +486,34 @@ describe('Conversation preferences and filtered history', () => {
     assert.equal(succeeded.length, 1, 'Exactly one of concurrent archive/send must win');
     assert.equal(failed.length, 1, 'The losing operation must be rejected cleanly');
   });
+
+  it('rejects invalid initial title before creating an orphaned conversation', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({ defaultProvider: 'faux-title', defaultModel: 'faux-title-model' });
+    const auth = createAuthManager({ paths, config });
+    const memory = createMemoryStore(paths.memoryPath);
+
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () => buildModels('faux-title', () => fauxAssistantMessage('ok')),
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    await assert.rejects(
+      () => engine.createConversation({ title: 'x'.repeat(205) }),
+      { code: 'INVALID_PREFERENCE' },
+    );
+    await assert.rejects(
+      () => engine.createConversation({ title: 'bad\0title' }),
+      { code: 'INVALID_PREFERENCE' },
+    );
+    const list = await engine.listConversations();
+    assert.equal(list.length, 0, 'Invalid initial title must not create an orphaned conversation');
+  });
 });

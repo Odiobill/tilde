@@ -124,6 +124,7 @@ function renderRailItem(
   isCurrent: boolean,
   variant: 'task' | 'conversation',
   supportsPreferences: boolean,
+  supportsExports: boolean,
   callbacks: RailCallbacks,
 ): HTMLLIElement {
   const statusLabel = statusLabelForEntry(entry);
@@ -215,6 +216,7 @@ function renderRailItem(
       callbacks.onExportConversation);
   const archiveBlocked = !entry.archivedAt && isActiveTaskStatus(entry.status);
   const prefDisabledReason = !supportsPreferences ? 'Requires Tilde 0.3 daemon' : undefined;
+  const exportDisabledReason = !supportsExports ? 'Export requires Tilde 0.3 daemon' : undefined;
   const archiveDisabledReason =
     prefDisabledReason ??
     (archiveBlocked ? 'Finish or resolve active work before archiving' : undefined);
@@ -271,13 +273,31 @@ function renderRailItem(
               className: 'rail-action-btn',
               attrs: {
                 type: 'button',
-                'aria-label': `Export ${entry.title || 'conversation'}`,
-                disabled: prefDisabledReason ? true : undefined,
-                title: prefDisabledReason ?? 'Download Markdown transcript (omits raw tool output)',
+                'aria-label': `Export ${entry.title || 'conversation'} as Markdown`,
+                disabled: exportDisabledReason ? true : undefined,
+                title:
+                  exportDisabledReason ??
+                  'Download Markdown transcript (omits raw tool output)',
               },
               dataset: { action: 'export', conversationId: entry.conversationId },
               text: 'Export',
               on: { click: () => callbacks.onExportConversation?.(conv, 'markdown') },
+            })
+          : null,
+        callbacks.onExportConversation
+          ? el(doc, 'button', {
+              className: 'rail-action-btn',
+              attrs: {
+                type: 'button',
+                'aria-label': `Export ${entry.title || 'conversation'} as JSON`,
+                disabled: exportDisabledReason ? true : undefined,
+                title:
+                  exportDisabledReason ??
+                  'Download versioned JSON transcript (omits raw tool output)',
+              },
+              dataset: { action: 'export-json', conversationId: entry.conversationId },
+              text: 'JSON',
+              on: { click: () => callbacks.onExportConversation?.(conv, 'json') },
             })
           : null,
       )
@@ -296,6 +316,7 @@ export function renderRail(
   callbacks: RailCallbacks,
 ): HTMLElement {
   const supportsPreferences = state.capabilities.includes('workspace.preferences');
+  const supportsExports = state.capabilities.includes('workspace.exports');
   const activeTasks = collectActiveTasks(state);
   const activeTaskIds = new Set(activeTasks.map((item) => item.conversationId));
   const queryLower = state.conversationsQuery.trim().toLowerCase();
@@ -429,6 +450,7 @@ export function renderRail(
                 entry.conversationId === state.activeConversationId,
                 'task',
                 supportsPreferences,
+                supportsExports,
                 callbacks,
               ),
             ),
@@ -479,6 +501,7 @@ export function renderRail(
               entry.conversationId === state.activeConversationId,
               'conversation',
               supportsPreferences,
+              supportsExports,
               callbacks,
             ),
           ),

@@ -116,6 +116,7 @@ import {
   createPreferencesStore,
   initialPreferenceRevision,
   RevisionConflictError,
+  validateAndTrimTitle,
   type PreferencesStore,
 } from './preferences.js';
 import {
@@ -2216,7 +2217,13 @@ export async function createTildeEngine(
       }
 
       const now = nowIso();
-      const explicitInitialTitle = convOptions?.title?.trim();
+      let explicitInitialTitle: string | undefined;
+      if (
+        convOptions?.title !== undefined &&
+        (convOptions.title.trim().length > 0 || convOptions.title.includes('\0'))
+      ) {
+        explicitInitialTitle = validateAndTrimTitle(convOptions.title);
+      }
       const title = explicitInitialTitle || 'New conversation';
 
       const conversation = await activeHarness.createConversation(

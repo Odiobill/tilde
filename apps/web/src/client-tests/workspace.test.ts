@@ -1604,3 +1604,90 @@ it('Web Task Center remains visible on empty attention filter and composer Cance
   await new Promise((r) => setImmediate(r));
   assert.match(root.textContent, /Withdrew 2 queued/);
 });
+
+it('Web rail gates Export on workspace.exports, offers MD and JSON, and safely handles special anchorIds and plans.page errors', async () => {
+  const { renderRail } = await import('../client/views/rail.js');
+  const { createPagedThreadController } = await import('../client/pages.js');
+  const { createAppStore } = await import('../client/state.js');
+  const doc = createFakeDocument();
+
+  const exportedFormats: string[] = [];
+  const baseConv = {
+    id: '1',
+    title: 'Special chat',
+    status: 'idle' as const,
+    createdAt: '2026-12-20T00:00:00Z',
+    updatedAt: '2026-12-20T00:01:00Z',
+  };
+
+  // Without workspace.exports (even if workspace.preferences is set), Export buttons must be disabled!
+  const railNoExport = renderRail(
+    doc.asDocument(),
+    {
+      ...createAppStore().getState(),
+      capabilities: ['workspace.preferences'],
+      conversations: [baseConv],
+      railOpen: true,
+    },
+    {
+      onSelectConversation: () => {},
+      onNewConversation: () => {},
+      onClose: () => {},
+      onExportConversation: (_c, fmt) => exportedFormats.push(fmt),
+    },
+  ) as unknown as FakeElement;
+  const disabledExportBtn = railNoExport.querySelector('[data-action="export"]');
+  assert.ok(disabledExportBtn?.hasAttribute('disabled'), 'Export must be disabled without workspace.exports capability');
+
+  // With workspace.exports, both Markdown and JSON export buttons work!
+  const railWithExport = renderRail(
+    doc.asDocument(),
+    {
+      ...createAppStore().getState(),
+      capabilities: ['workspace.preferences', 'workspace.exports'],
+      conversations: [baseConv],
+      railOpen: true,
+    },
+    {
+      onSelectConversation: () => {},
+      onNewConversation: () => {},
+      onClose: () => {},
+      onExportConversation: (_c, fmt) => exportedFormats.push(fmt),
+    },
+  ) as unknown as FakeElement;
+  const mdBtn = railWithExport.querySelector('[data-action="export"]');
+  const jsonBtn = railWithExport.querySelector('[data-action="export-json"]');
+  assert.ok(mdBtn && !mdBtn.hasAttribute('disabled'));
+  assert.ok(jsonBtn && !jsonBtn.hasAttribute('disabled'));
+  click(mdBtn);
+  click(jsonBtn);
+  assert.deepEqual(exportedFormats, ['markdown', 'json']);
+
+  // Transient plans.page error must be surfaced in ThreadSnapshotPayload.plansError instead of silently swallowed!
+  let loadedPlansError: string | undefined;
+  const controller = createPagedThreadController({
+    transport: {
+      async call(method: string) {
+        if (method === 'messages.page') {
+          return { items: [], revision: 'e0', stamp: { epoch: 'ep', sequence: 1 } };
+        }
+        if (method === 'plans.page') {
+          throw new Error('temporary plans timeout');
+        }
+        return {};
+      },
+    } as unknown as import('../client/transport.js').TildeTransport,
+    getCapabilities: () => ({ historyPages: true, workspacePages: true, preferences: true, raw: ['history.pages'] }),
+    getConversationSummary: () => baseConv,
+    onSelectPending: () => {},
+    onThreadLoaded: (snap) => {
+      loadedPlansError = snap.plansError;
+    },
+    onEarlierLoaded: () => {},
+    onLoadingEarlierChange: () => {},
+    onEventReady: () => {},
+    onResyncNeeded: () => {},
+  });
+  await controller.openThread('1');
+  assert.match(loadedPlansError ?? '', /temporary plans timeout/);
+});

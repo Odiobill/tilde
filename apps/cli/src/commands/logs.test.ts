@@ -401,4 +401,46 @@ describe('tilde logs', () => {
       await cleanup();
     }
   });
+
+  it('streamConversationPages walks forward with pinned later cursors without unpinned final refetch', async () => {
+    const { streamConversationPages } = await import('../pages.js');
+    const seenCursors: Array<string | undefined> = [];
+    const client = {
+      async call(method: string, params?: { cursor?: string }) {
+        assert.equal(method, 'messages.page');
+        seenCursors.push(params?.cursor);
+        if (params?.cursor === undefined) {
+          return {
+            items: [{ id: 'm2', conversationId: '1', role: 'assistant', content: 'second', createdAt: '2026-12-20T01:01:00Z', revision: 'e2' }],
+            earlier: 'cur-older',
+            revision: 'e2',
+            stamp: { epoch: 'ep', sequence: 2 },
+          };
+        }
+        if (params.cursor === 'cur-older') {
+          return {
+            items: [{ id: 'm1', conversationId: '1', role: 'user', content: 'first', createdAt: '2026-12-20T01:00:00Z', revision: 'e1' }],
+            later: 'cur-pinned-later',
+            revision: 'e2',
+            stamp: { epoch: 'ep', sequence: 2 },
+          };
+        }
+        if (params.cursor === 'cur-pinned-later') {
+          return {
+            items: [{ id: 'm2', conversationId: '1', role: 'assistant', content: 'second', createdAt: '2026-12-20T01:01:00Z', revision: 'e2' }],
+            revision: 'e2',
+            stamp: { epoch: 'ep', sequence: 2 },
+          };
+        }
+        throw new Error(`Unexpected cursor: ${params.cursor}`);
+      },
+    } as unknown as import('../client.js').DaemonClient;
+
+    const emitted: string[] = [];
+    await streamConversationPages(client, '1', (page) => {
+      for (const m of page.items) emitted.push(m.id);
+    });
+    assert.deepEqual(emitted, ['m1', 'm2']);
+    assert.deepEqual(seenCursors, [undefined, 'cur-older', 'cur-pinned-later']);
+  });
 });

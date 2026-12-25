@@ -971,15 +971,24 @@ export class TildeTuiApp {
           }
           return rows;
         };
+        let plansError: string | undefined;
         const [msgPage, planRows] = await Promise.all([
           client.call('messages.page', {
             conversationId,
             ...(anchor !== undefined ? { anchor } : {}),
           }),
-          fetchAllPlans().catch(() => []),
+          fetchAllPlans().catch((err: unknown) => {
+            plansError = errorMessage(err);
+            return [];
+          }),
         ]);
         if (this.exiting || token !== this.loadToken || this.client !== client) {
           return false;
+        }
+        if (plansError && !this.reconnecting) {
+          this.footer.setNotice(
+            `Could not load pending plans (reopen chat to retry): ${plansError}`,
+          );
         }
         const messages = msgPage.items.map(messageRowToCliMessage);
         const pendingRows = planRows.filter(
@@ -1297,13 +1306,43 @@ export class TildeTuiApp {
               expectedRevision: task.revision,
             })
             .then(() => this.openTasksCenter())
-            .catch(() => undefined);
+            .catch((err) => {
+              if (!this.exiting && !this.reconnecting) {
+                this.footer.setNotice(`Could not close alert: ${errorMessage(err)}`);
+                this.requestRender();
+              }
+            });
         },
         onStopConversation: (convId) => {
           void client
             .call('conversations.cancel', { conversationId: convId })
-            .then(() => this.openTasksCenter())
-            .catch(() => undefined);
+            .then((res) => {
+              if (!this.exiting && !this.reconnecting) {
+                const notes: string[] = [];
+                if (res && typeof res.withdrawnQueued === 'number' && res.withdrawnQueued > 0) {
+                  notes.push(
+                    `Withdrew ${res.withdrawnQueued} queued message${res.withdrawnQueued === 1 ? '' : 's'}.`,
+                  );
+                }
+                if (
+                  res &&
+                  Array.isArray(res.detachedRunningPlans) &&
+                  res.detachedRunningPlans.length > 0
+                ) {
+                  notes.push('Detached elevated work continues until it finishes.');
+                }
+                if (notes.length > 0) {
+                  this.footer.setNotice(notes.join(' '));
+                }
+              }
+              return this.openTasksCenter();
+            })
+            .catch((err) => {
+              if (!this.exiting && !this.reconnecting) {
+                this.footer.setNotice(`Could not stop conversation: ${errorMessage(err)}`);
+                this.requestRender();
+              }
+            });
         },
         onClose: () => {
           this.closeSwitcher();
@@ -1511,7 +1550,14 @@ export class TildeTuiApp {
     }
     try {
       const fullPlan = await inspectPlan(client, convId, planId, rev);
-      if (this.exiting || this.client !== client) return;
+      if (
+        this.exiting ||
+        this.client !== client ||
+        this.state?.summary.id !== convId ||
+        this.planRevisions.get(planId) !== rev
+      ) {
+        return;
+      }
       this.reviewedPlanRevisions.set(planId, rev);
       this.planReviewBlocked.delete(planId);
       if (this.state && this.state.summary.id === fullPlan.conversationId) {
@@ -1527,7 +1573,14 @@ export class TildeTuiApp {
       }
       this.requestRender();
     } catch (err) {
-      if (this.exiting) return;
+      if (
+        this.exiting ||
+        this.client !== client ||
+        this.state?.summary.id !== convId ||
+        this.planRevisions.get(planId) !== rev
+      ) {
+        return;
+      }
       const reason = errorMessage(err);
       this.planReviewBlocked.set(planId, reason);
       const planView = this.view.getPlanView(planId);
