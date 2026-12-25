@@ -8,14 +8,14 @@ body:
     id: version
     attributes:
       label: Tilde version and installation path
-      placeholder: "0.2.1, ~/.local/bin/tilde on Arch x86_64"
+      placeholder: "0.3.0 candidate (or 0.2.1), ~/.local/bin/tilde on Arch x86_64"
     validations:
       required: true
   - type: textarea
     id: environment
     attributes:
       label: Environment
-      description: "Distribution, Node.js version, and compositor/session (or headless/SSH); no private account data."
+      description: "Distribution, Node.js version, compositor/session (or headless/SSH), and redacted `tilde doctor --json` summary; no private account data or credentials."
     validations:
       required: true
   - type: textarea

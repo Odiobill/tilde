@@ -59,15 +59,47 @@ test('mobile tour links the two high-resolution phone views to setup instruction
   }
 });
 
-test('stable installation instructions and release links match the package version', async () => {
-  const { version } = JSON.parse(await fs.readFile(new URL('../../package.json', base), 'utf8'));
-  for (const name of ['index.html', 'guide.html', '../../README.md', '../releases/' + version + '.md']) {
+test('stable installation instructions and release links match the published stable label', async () => {
+  const indexHtml = await fs.readFile(new URL('index.html', base), 'utf8');
+  const stableMatch = indexHtml.match(/Tilde (\d+\.\d+\.\d+) <span>Stable release<\/span>/);
+  assert.ok(stableMatch, 'index.html must declare the published stable release version');
+  const stableVersion = stableMatch[1];
+
+  for (const name of ['index.html', 'guide.html', '../../README.md', '../releases/' + stableVersion + '.md']) {
     const text = await fs.readFile(new URL(name, base), 'utf8');
-    assert.ok(text.includes('git clone -b v' + version + ' https://github.com/Odiobill/tilde.git'), name);
+    assert.ok(text.includes('git clone -b v' + stableVersion + ' https://github.com/Odiobill/tilde.git'), name);
     if (name === 'index.html') {
-      assert.ok(text.includes('Tilde ' + version + ' <span>Stable release</span>'));
-      assert.ok(text.includes('releases/tag/v' + version + '"'));
+      assert.ok(text.includes('Tilde ' + stableVersion + ' <span>Stable release</span>'));
+      assert.ok(text.includes('releases/tag/v' + stableVersion + '"'));
+      assert.doesNotMatch(text, /\b(candidate|unpublished)\b|· Preview/i);
     }
-    assert.doesNotMatch(text, /\b(candidate|unpublished)\b|· Preview/i);
   }
+});
+
+test('candidate package metadata aligns across root, workspaces, lockfile, and candidate notes', async () => {
+  const rootPkg = JSON.parse(await fs.readFile(new URL('../../package.json', base), 'utf8'));
+  const candidateVersion = rootPkg.version;
+  assert.match(candidateVersion, /^\d+\.\d+\.\d+/);
+
+  for (const rel of [
+    '../../packages/protocol/package.json',
+    '../../packages/linux/package.json',
+    '../../packages/core/package.json',
+    '../../apps/daemon/package.json',
+    '../../apps/cli/package.json',
+    '../../apps/web/package.json',
+  ]) {
+    const pkg = JSON.parse(await fs.readFile(new URL(rel, base), 'utf8'));
+    assert.equal(pkg.version, candidateVersion, `${rel} version must match root package.json`);
+  }
+
+  const lock = JSON.parse(await fs.readFile(new URL('../../package-lock.json', base), 'utf8'));
+  assert.equal(lock.version, candidateVersion);
+  assert.equal(lock.packages[''].version, candidateVersion);
+  for (const ws of ['packages/protocol', 'packages/linux', 'packages/core', 'apps/daemon', 'apps/cli', 'apps/web']) {
+    assert.equal(lock.packages[ws].version, candidateVersion, `lockfile ${ws} version must match`);
+  }
+
+  const notes = await fs.readFile(new URL(`../releases/${candidateVersion}.md`, base), 'utf8');
+  assert.ok(notes.includes(candidateVersion));
 });

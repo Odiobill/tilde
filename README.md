@@ -12,6 +12,8 @@ Tilde uses a pure-TypeScript background daemon (`tilde-agentd`) over a user-priv
 
 > **[Tilde 0.2.1 release notes](docs/releases/0.2.1.md)** · [Set up phone access](https://odiobill.github.io/tilde/guide.html#self-hosting) · [See the mobile interface](https://odiobill.github.io/tilde/#mobile)
 
+> **[Tilde 0.3.0 local candidate notes](docs/releases/0.3.0.md)** · Pending independent review and release authorization. Public stable installation commands below remain pinned to published `v0.2.1`.
+
 > **[Tilde 0.2.0 release notes](docs/releases/0.2.0.md)** · Upgrading from 0.1.x? Back up your configuration and state first. There is no automatic migration of earlier conversations or settings.
 
 ## Privacy and permissions
