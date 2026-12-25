@@ -1,5 +1,6 @@
-import type { ScheduleView, SchedulesListResult } from '@tilde/protocol';
+import type { ScheduleView, SchedulesListResult, SchedulesShowResult } from '@tilde/protocol';
 import { el } from '../dom.js';
+import { renderMarkdown } from '../markdown.js';
 
 export interface SchedulesViewCallbacks {
   onPause(scheduleId: string, expectedRevision: string): void;
@@ -169,5 +170,98 @@ export function renderSchedulesView(
           className: 'rail-empty',
           text: 'No scheduled reports yet. Create one via chat or tilde schedule create.',
         }),
+  );
+}
+
+/**
+ * Renders a full, dismissible, safe-Markdown scheduled report & evidence panel
+ * (zero innerHTML; uses `markdown.ts` safe DOM renderer).
+ */
+export function renderScheduleReportPanel(
+  doc: Document,
+  detail: SchedulesShowResult,
+  options: { onClose(): void },
+): HTMLElement {
+  const { view, occurrences, attempts } = detail;
+  const sched = view.schedule;
+  const latest = occurrences[0];
+
+  const bodyNodes: Array<Node | null> = [];
+  if (latest?.report) {
+    const mdWrap = el(doc, 'div', { className: 'schedule-report-markdown' });
+    mdWrap.appendChild(renderMarkdown(doc, latest.report.markdown));
+    bodyNodes.push(mdWrap);
+    if (latest.report.interpretation && !latest.report.markdown.includes(latest.report.interpretation)) {
+      bodyNodes.push(
+        el(doc, 'p', {
+          className: 'schedule-report-interpretation',
+          text: latest.report.interpretation,
+        }),
+      );
+    }
+  } else if (latest) {
+    bodyNodes.push(
+      el(doc, 'p', {
+        className: 'schedule-report-evidence',
+        text: `${latest.intendedDate} · ${latest.status}${latest.refusalReason ? ` — ${latest.refusalReason}` : ''}`,
+      }),
+    );
+  } else if (attempts[0]) {
+    bodyNodes.push(
+      el(doc, 'p', {
+        className: 'schedule-report-evidence',
+        text: `Last attempt (${attempts[0].observedAt}): ${attempts[0].outcome} — ${attempts[0].summary}`,
+      }),
+    );
+  } else {
+    bodyNodes.push(
+      el(doc, 'p', {
+        className: 'schedule-report-evidence',
+        text: view.status.detail ?? view.status.label,
+      }),
+    );
+  }
+
+  if (occurrences.length > 0) {
+    bodyNodes.push(
+      el(doc, 'h4', { className: 'rail-section-title', text: 'Recent occurrences' }),
+      el(
+        doc,
+        'ul',
+        { className: 'schedule-occurrences-list' },
+        ...occurrences.slice(0, 10).map((occ) =>
+          el(doc, 'li', {
+            className: 'schedule-occurrence-item',
+            text: `${occ.intendedDate} · ${occ.status}${occ.report ? ` — ${occ.report.summary}` : occ.refusalReason ? ` — ${occ.refusalReason}` : ''}`,
+          }),
+        ),
+      ),
+    );
+  }
+
+  return el(
+    doc,
+    'section',
+    {
+      className: 'schedule-report-panel',
+      attrs: { 'aria-label': `Scheduled report for ${sched.mountId}` },
+    },
+    el(
+      doc,
+      'div',
+      { className: 'schedule-report-header' },
+      el(doc, 'h3', {
+        className: 'rail-section-title',
+        text: `Report · ${sched.mountId} (${sched.zone})`,
+      }),
+      el(doc, 'button', {
+        className: 'btn btn-secondary task-row-btn',
+        attrs: { type: 'button' },
+        dataset: { action: 'close_schedule_report' },
+        text: 'Close',
+        on: { click: () => options.onClose() },
+      }),
+    ),
+    ...bodyNodes,
   );
 }

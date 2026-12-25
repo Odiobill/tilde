@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import {
   describeCadence,
@@ -7,6 +8,7 @@ import {
 } from '@tilde/core';
 import {
   createSystemCrontabRunner,
+  crontabReferencesBinding,
   guideCrontabInstall,
   readUserCrontab,
   renderCron,
@@ -45,10 +47,21 @@ export interface RunScheduleCommandOptions {
   now?: () => Date;
 }
 
-function resolveDefaultLauncher(ctx: CliContext): string {
-  const argv1 = process.argv[1];
-  if (argv1 && path.isAbsolute(argv1)) {
-    return path.posix.normalize(argv1);
+export function resolveDefaultLauncher(ctx: CliContext, entryPath?: string): string {
+  const entry = entryPath ?? process.argv[1];
+  if (entry && path.isAbsolute(entry)) {
+    const normalized = path.posix.normalize(entry);
+    const prefix = resolvePrefixFromLauncher(normalized);
+    const installedWrapper =
+      prefix === '/' ? '/bin/tilde' : path.posix.join(prefix, 'bin', 'tilde');
+    try {
+      if (fs.existsSync(installedWrapper)) {
+        return installedWrapper;
+      }
+    } catch {
+      // Fall through to normalized entry path.
+    }
+    return normalized;
   }
   const home = ctx.env.HOME && path.isAbsolute(ctx.env.HOME) ? ctx.env.HOME : '';
   return home ? path.posix.join(home, '.local', 'bin', 'tilde') : '/usr/local/bin/tilde';
@@ -417,14 +430,29 @@ export async function runScheduleCommand(
         expectedRevision: sched.revision,
       });
 
-      const targetBinding = removed.disarmedBinding ?? binding;
-      if (targetBinding && targetBinding.cronLine) {
+      const candidateBindings = [
+        ...(removed.disarmedBinding ? [removed.disarmedBinding] : []),
+        ...shown.bindings,
+      ];
+      const uniqueBindings = new Map<string, (typeof candidateBindings)[number]>();
+      for (const b of candidateBindings) {
+        if (!uniqueBindings.has(b.id)) {
+          uniqueBindings.set(b.id, b);
+        }
+      }
+
+      if (uniqueBindings.size > 0) {
         const runner = options?.cronRunner ?? createSystemCrontabRunner(ctx.env);
         const before = await readUserCrontab(runner);
-        const block = `# tilde schedule ${targetBinding.id}\n${targetBinding.cronLine}`;
-        if (before.includes(block)) {
+        const matchingBindings = [...uniqueBindings.values()].filter((b) =>
+          crontabReferencesBinding(before, b.id),
+        );
+        if (matchingBindings.length > 0) {
+          const blocksToRemove = matchingBindings.map((b) =>
+            b.cronLine ? `# tilde schedule ${b.id}\n${b.cronLine}` : `# tilde schedule ${b.id}`,
+          );
           ctx.stdout.write(
-            `\nOpening crontab -e. Remove ONLY these exact two lines:\n${block}\n`,
+            `\nOpening crontab -e. Remove ONLY the reviewed Tilde schedule entry/entries:\n${blocksToRemove.join('\n')}\n`,
           );
           const editRes = await runner.edit();
           if (editRes.exitCode !== 0) {
@@ -434,7 +462,12 @@ export async function runScheduleCommand(
             return ExitCode.Error;
           }
           const after = await readUserCrontab(runner);
-          verifyCronEntryRemoved(before, after, block);
+          for (const b of matchingBindings) {
+            const block = b.cronLine
+              ? `# tilde schedule ${b.id}\n${b.cronLine}`
+              : `# tilde schedule ${b.id}`;
+            verifyCronEntryRemoved(before, after, block, b.id);
+          }
         }
       }
 

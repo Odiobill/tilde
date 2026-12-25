@@ -252,7 +252,11 @@ export function parseTildeCronMarkers(crontabText: string): {
         if (!candidate.trim().startsWith('#')) {
           commandLine = candidate;
           commandLineNumber = j + 1;
-          markedCommandLineNumbers.add(j + 1);
+          // Only treat this line as accounted for by this marker if it invokes the SAME bindingId.
+          const cmdMatch = /\bschedule\s+run\s+([a-f0-9]{16,64})\b/.exec(candidate);
+          if (cmdMatch && cmdMatch[1] === bindingId) {
+            markedCommandLineNumbers.add(j + 1);
+          }
         }
         break;
       }
@@ -367,10 +371,31 @@ export function verifyUnrelatedCrontabPreserved(
   }
 }
 
+export function crontabReferencesBinding(crontabText: string, bindingId: string): boolean {
+  const validId = assertValidBindingId(bindingId);
+  const { markers, unmarkedScheduleRuns } = parseTildeCronMarkers(crontabText);
+  if (markers.some((m) => m.bindingId === validId)) {
+    return true;
+  }
+  if (unmarkedScheduleRuns.some((u) => u.bindingId === validId)) {
+    return true;
+  }
+  const activeLines = crontabText.replace(/\r\n/g, '\n').split('\n');
+  for (const line of activeLines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (new RegExp(`\\bschedule\\s+run\\s+${validId}\\b`).test(trimmed)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function verifyCronEntryRemoved(
   before: string,
   after: string,
   removedBlock: string,
+  bindingId?: string,
 ): void {
   const normBefore = before.replace(/\r\n/g, '\n');
   const normAfter = after.replace(/\r\n/g, '\n');
@@ -378,7 +403,16 @@ export function verifyCronEntryRemoved(
   if (normAfter.includes(normBlock)) {
     throw new UserCronError('ENTRY_MISMATCH', 'Target crontab entry is still present');
   }
-  // Verify removing only the target block from `before` yields `after`.
+  const derivedBindingId =
+    bindingId ??
+    (/^#\s*tilde schedule\s+([a-f0-9]{16,64})\b/m.exec(normBlock)?.[1] ?? undefined);
+  if (derivedBindingId && crontabReferencesBinding(normAfter, derivedBindingId)) {
+    throw new UserCronError(
+      'ENTRY_MISMATCH',
+      `Crontab still contains a marker or command referencing binding ${derivedBindingId}`,
+    );
+  }
+  // Verify removing only the target block from `before` yields `after` when block existed verbatim.
   const idx = normBefore.indexOf(normBlock);
   if (idx < 0) {
     return;

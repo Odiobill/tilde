@@ -11,7 +11,6 @@ import {
 import {
   assertAvailable,
   isMaintenanceError,
-  SCHEDULE_LATE_ALLOWANCE_MINUTES,
   type Destination,
   type DiskObservation,
   type ReportResult,
@@ -24,6 +23,7 @@ import {
   type SchedulesTriggerResult,
 } from '@tilde/protocol';
 import {
+  findMostRecentElapsedScheduledDate,
   formatLocalDate,
   intendedDate,
   occurrenceKey,
@@ -54,6 +54,8 @@ export interface CreateReportRunnerOptions {
   onOccurrenceUpdated?: (occurrence: ScheduleOccurrence, schedule: Schedule) => void;
   /** Test-only injection hook invoked immediately after recording dispatch_intent_at and before provider contact. */
   onAfterDispatchIntentBeforeContact?: (runId: string) => void | Promise<void>;
+  /** Test-only crash simulator: when true, leaves the in-flight row untouched to test reconcileOnStartup(). */
+  simulateCrashAfterDispatch?: boolean;
 }
 
 export interface ReportRunner {
@@ -147,44 +149,6 @@ function rowToAttempt(row: RawAttemptRow): ScheduleAttemptRecord {
 
 function defaultUid(): number {
   return typeof process.getuid === 'function' ? process.getuid() : -1;
-}
-
-function findMostRecentElapsedScheduledDate(schedule: Schedule, now: Date): string | undefined {
-  // Walk backwards minute-by-minute across the previous 8 days in coarse/exact steps
-  // to detect if a scheduled occurrence window completely elapsed before `now`.
-  const nowMs = now.getTime();
-  const baseMs = Math.floor(nowMs / 60_000) * 60_000;
-  // Start right past the late allowance window so an in-window occurrence is not labeled missed yet.
-  const cutoffMs = baseMs - (SCHEDULE_LATE_ALLOWANCE_MINUTES + 1) * 60_000;
-  const createdMs = schedule.createdAt ? Date.parse(schedule.createdAt) : 0;
-
-  // Check up to 7 days back, probing daily by computing intendedDate at the scheduled hour/minute.
-  // Since `intendedDate` validates real instants in `schedule.zone`, walk back in 1-hour increments
-  // around candidate dates (fast and DST-exact).
-  const oneDayMs = 86_400_000;
-  for (let dayBack = 0; dayBack <= 7; dayBack += 1) {
-    const probeBase = cutoffMs - dayBack * oneDayMs;
-    if (probeBase + oneDayMs < createdMs) {
-      break;
-    }
-    // Check 24 candidate hours on this day at `:schedule.minute`
-    for (let h = 23; h >= 0; h -= 1) {
-      const candidate = new Date(
-        Math.floor(probeBase / oneDayMs) * oneDayMs + h * 3_600_000 + schedule.minute * 60_000,
-      );
-      if (candidate.getTime() > cutoffMs) {
-        continue;
-      }
-      if (createdMs > 0 && candidate.getTime() < createdMs) {
-        continue;
-      }
-      const matched = intendedDate(schedule, candidate, { hostZone: schedule.zone });
-      if (matched) {
-        return matched;
-      }
-    }
-  }
-  return undefined;
 }
 
 export function createReportRunner(options: CreateReportRunnerOptions): ReportRunner {
@@ -479,13 +443,11 @@ export function createReportRunner(options: CreateReportRunnerOptions): ReportRu
           return;
         }
         if (dispatchedIntent) {
-          // Uncertain delivery after dispatch intent: leave as running if simulated crash,
-          // or settle to outcome_unknown so restart/retry NEVER replays paid work.
-          const msg = err instanceof Error ? err.message : String(err);
-          if (msg.includes('SIMULATED_CRASH')) {
-            // Preserve in-flight dispatched row so reconcileOnStartup() proves restart recovery!
+          // Only explicit test crash simulation leaves the row in-flight for restart recovery tests.
+          if (options.simulateCrashAfterDispatch) {
             return;
           }
+          const msg = err instanceof Error ? err.message : String(err);
           updateOccurrence(
             runId,
             {
@@ -573,6 +535,13 @@ export function createReportRunner(options: CreateReportRunnerOptions): ReportRu
         ...(binding ? { scheduleId: binding.scheduleId } : {}),
       });
     }
+    if (binding.installationId !== scheduleStore.installationId) {
+      return refuse(
+        'INSTALLATION_MISMATCH',
+        'Binding belongs to a different installation and cannot fire on this daemon',
+        { scheduleId: binding.scheduleId },
+      );
+    }
 
     const schedule = scheduleStore.get(binding.scheduleId);
     if (!schedule || schedule.status === 'removed') {
@@ -603,18 +572,21 @@ export function createReportRunner(options: CreateReportRunnerOptions): ReportRu
       );
     }
 
-    // Re-verify live user crontab entry before admission.
-    if (binding.launcherPath) {
-      try {
-        const crontabText = await readCrontabFn();
-        assertCronEntryMatches(crontabText, schedule, binding, binding.launcherPath);
-      } catch (err) {
-        return refuse(
-          'CRON_MISMATCH',
-          err instanceof Error ? err.message : 'Live user crontab entry does not match armed binding',
-          { scheduleId: schedule.id },
-        );
-      }
+    // Always re-verify live user crontab entry before admission.
+    if (!binding.launcherPath) {
+      return refuse('CRON_MISMATCH', 'Armed binding is missing verified launcher path', {
+        scheduleId: schedule.id,
+      });
+    }
+    try {
+      const crontabText = await readCrontabFn();
+      assertCronEntryMatches(crontabText, schedule, binding, binding.launcherPath);
+    } catch (err) {
+      return refuse(
+        'CRON_MISMATCH',
+        err instanceof Error ? err.message : 'Live user crontab entry does not match armed binding',
+        { scheduleId: schedule.id },
+      );
     }
 
     const intended = intendedDate(schedule, now, { hostZone });
@@ -926,8 +898,14 @@ export function createReportRunner(options: CreateReportRunnerOptions): ReportRu
         };
       }
 
-      // Check whether the most recently elapsed scheduled occurrence has any evidence.
-      const elapsedDate = findMostRecentElapsedScheduledDate(schedule, now);
+      // Check whether the most recently elapsed scheduled occurrence since armedAt has any evidence.
+      const activeBinding = scheduleStore.getActiveBinding(scheduleId);
+      const minInstantMs = activeBinding?.armedAt
+        ? Date.parse(activeBinding.armedAt)
+        : schedule.createdAt
+          ? Date.parse(schedule.createdAt)
+          : 0;
+      const elapsedDate = findMostRecentElapsedScheduledDate(schedule, now, minInstantMs);
       if (elapsedDate) {
         const matchingOcc = occurrences.find((o) => o.intendedDate === elapsedDate);
         if (matchingOcc) {

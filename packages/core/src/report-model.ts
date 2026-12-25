@@ -131,7 +131,7 @@ export async function interpretReport(
     if (suspiciousMain.length > 0) {
       throw new ReportModelError(
         'INJECTED_INSTRUCTION_BLOCKED',
-        `Blocked suspicious instruction pattern in skill "${bundle.name}": ${suspiciousMain.join(', ')}`,
+        `Blocked suspicious instruction pattern in skill "${bundle.name}": ${suspiciousMain.map((e) => e.message).join('; ')}`,
       );
     }
 
@@ -149,7 +149,7 @@ export async function interpretReport(
       if (suspiciousRef.length > 0) {
         throw new ReportModelError(
           'INJECTED_INSTRUCTION_BLOCKED',
-          `Blocked suspicious instruction pattern in reference "${ref.path}": ${suspiciousRef.join(', ')}`,
+          `Blocked suspicious instruction pattern in reference "${ref.path}": ${suspiciousRef.map((e) => e.message).join('; ')}`,
         );
       }
       skillSections.push(`### Reference: ${ref.path} (${ref.digest})`, ref.content);
@@ -231,6 +231,17 @@ export async function interpretReport(
         signal: combinedSignal,
       },
     );
+    const stopReason = (response as { stopReason?: string }).stopReason;
+    const respErrMsg = (response as { errorMessage?: string }).errorMessage;
+    if (stopReason === 'aborted') {
+      throw new ReportModelError('ABORTED', respErrMsg ?? 'Report interpretation aborted');
+    }
+    if (stopReason === 'error' || stopReason === 'pending' || stopReason === 'toolUse') {
+      throw new ReportModelError(
+        'MODEL_CALL_FAILED',
+        respErrMsg ?? `Provider returned non-completed stopReason "${stopReason}"`,
+      );
+    }
     let text = contentText(response.content).trim();
     if (deps.knownSecrets) {
       const secrets = await deps.knownSecrets();
@@ -240,6 +251,9 @@ export async function interpretReport(
     }
     return text;
   } catch (err) {
+    if (err instanceof ReportModelError) {
+      throw err;
+    }
     if (signal.aborted) {
       throw new ReportModelError('ABORTED', 'Report interpretation cancelled');
     }

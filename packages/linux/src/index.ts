@@ -123,6 +123,7 @@ export {
   assertValidBindingId,
   checkCrontabPolicy,
   createSystemCrontabRunner,
+  crontabReferencesBinding,
   formatCronWeekdays,
   guideCrontabInstall,
   parseTildeCronMarkers,

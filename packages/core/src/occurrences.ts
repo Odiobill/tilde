@@ -619,3 +619,57 @@ export function describeCadence(s: Pick<Schedule, 'hour' | 'minute' | 'weekdays'
   }
   return `Every ${sorted.map((d) => WEEKDAY_NAMES[d]).join(', ')} at ${timeStr}`;
 }
+
+/**
+ * Finds the most recent host-zone scheduled date (`YYYY-MM-DD`) whose full late-allowance
+ * window has elapsed at `now` and whose scheduled instant is at or after `minInstantMs`.
+ * Works accurately in all IANA zones, including non-hour offsets and DST transitions.
+ */
+export function findMostRecentElapsedScheduledDate(
+  s: Schedule,
+  now: Date,
+  minInstantMs = 0,
+): string | undefined {
+  if (!(now instanceof Date) || Number.isNaN(now.getTime())) {
+    return undefined;
+  }
+  const valid = assertUsableScheduleForCalendar(s, { hostZone: s.zone });
+  if (!valid) {
+    return undefined;
+  }
+  const { zone, weekdaySet } = valid;
+  const nowMinuteMs = Math.floor(now.getTime() / 60_000) * 60_000;
+  const cutoffMs = nowMinuteMs - (SCHEDULE_LATE_ALLOWANCE_MINUTES + 1) * 60_000;
+  const startParts = getLocalParts(now.getTime(), zone);
+  const baseCivilDateUtc = Date.UTC(startParts.year, startParts.month - 1, startParts.day);
+
+  for (let dayBack = 0; dayBack <= 14; dayBack += 1) {
+    const civilDate = new Date(baseCivilDateUtc - dayBack * 86_400_000);
+    const year = civilDate.getUTCFullYear();
+    const month = civilDate.getUTCMonth() + 1;
+    const day = civilDate.getUTCDate();
+    const weekday = civilDate.getUTCDay();
+    if (!weekdaySet.has(weekday)) {
+      continue;
+    }
+    const instantMs = resolveEarliestInstantForLocalTime(
+      year,
+      month,
+      day,
+      s.hour,
+      s.minute,
+      zone,
+    );
+    if (instantMs === undefined) {
+      continue;
+    }
+    if (instantMs > cutoffMs) {
+      continue;
+    }
+    if (minInstantMs > 0 && instantMs < minInstantMs) {
+      return undefined;
+    }
+    return formatYmd(year, month, day);
+  }
+  return undefined;
+}

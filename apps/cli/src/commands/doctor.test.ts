@@ -268,6 +268,37 @@ describe('tilde doctor', () => {
       assert.equal(parsed.schedules.cronAvailable, true);
       assert.ok(parsed.schedules.issues.some((i) => i.kind === 'edited'));
       assert.ok(parsed.schedules.issues.some((i) => i.kind === 'orphaned'));
+
+      // Review #14: when schedules.list is unavailable (e.g., older daemon), markers must be 'unverified', not 'orphaned'!
+      const olderFake = new FakeDaemonClient();
+      olderFake.respond('health', () => ({ ok: true as const, pid: 100, version: '0.2.1' }));
+      olderFake.respond('auth.detectPi', () => ({
+        found: false,
+        path: paths.defaultPiAuthPath,
+        providers: [],
+      }));
+      olderFake.respond('auth.listProviders', () => []);
+      olderFake.respond('config.get', () => ({}));
+      olderFake.respond('profile.refresh', () => SAMPLE_PROFILE);
+      olderFake.respond('schedules.list', () => {
+        throw new Error('Method not found: schedules.list');
+      });
+      const stdout2 = new PassThrough();
+      const getStdout2 = captureStream(stdout2);
+      const ctx2 = createCliContext({
+        env: { ...env, PATH: binDir, NO_COLOR: '1' },
+        paths,
+        stdout: stdout2,
+        stderr: new PassThrough(),
+        connect: async () => olderFake,
+      });
+      await runDoctor(ctx2, { kind: 'doctor', json: true });
+      const parsed2 = JSON.parse(getStdout2()) as {
+        schedules?: { issues: Array<{ kind: string }> };
+      };
+      assert.ok(parsed2.schedules);
+      assert.equal(parsed2.schedules.issues.some((i) => i.kind === 'orphaned'), false);
+      assert.ok(parsed2.schedules.issues.some((i) => i.kind === 'unverified'));
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }

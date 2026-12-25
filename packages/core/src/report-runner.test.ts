@@ -208,8 +208,9 @@ describe('report-runner (M4B.5)', () => {
           supportsNoRetry: true,
           uid: 1000,
           now: () => tuesdayNow,
+          simulateCrashAfterDispatch: true,
           onAfterDispatchIntentBeforeContact: () => {
-            throw new Error('SIMULATED_CRASH_AFTER_DISPATCH_INTENT');
+            throw new Error('simulated crash after dispatch intent');
           },
         });
         const crashedAdmission = await crashingRunner.admitReport(prep2.binding.id, tuesdayNow);
@@ -507,6 +508,185 @@ describe('report-runner (M4B.5)', () => {
       } finally {
         store2.dispose();
         ws2.close();
+      }
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('detects No run observed in non-hour offsets after armedAt, enforces arm/admit crontab+installation checks, preserves tasks on backfill reset, and never strands SIMULATED_CRASH errors (Review #5, #6, #7, #13, #15)', async () => {
+    const { createWorkspaceProjector } = await import('./projections.js');
+    const { createOpaqueTokenCodec } = await import('./content.js');
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'tilde-m4b5-revfix-'));
+    try {
+      const paths = resolveRuntimePaths({
+        HOME: tmpRoot,
+        XDG_DATA_HOME: path.join(tmpRoot, 'data'),
+        XDG_CONFIG_HOME: path.join(tmpRoot, 'config'),
+        XDG_RUNTIME_DIR: path.join(tmpRoot, 'run'),
+      });
+      const launcher = '/home/example/.local/bin/tilde';
+      // Created on Dec 20, armed on Dec 22 at 05:00Z (10:30 IST) -> Dec 21 & Dec 22 08:00 IST were BEFORE armedAt!
+      let currentNow = new Date('2026-12-20T00:00:00.000Z');
+      let liveCrontab = '';
+      const workspace = openWorkspace(paths);
+      const registry = createSkillRegistry({ workspace, paths });
+      const store = createScheduleStore({
+        workspace,
+        skillRegistry: registry,
+        dispatchEnabled: true,
+        getHostZone: () => 'Asia/Kolkata',
+        listMounts: async () => [{ mountPoint: '/mnt/backup', fsType: 'ext4' }],
+        verifyDestination: async (d) => d,
+        readCrontab: async () => liveCrontab,
+        now: () => currentNow,
+      });
+
+      const sched = await store.propose({
+        definition: {
+          zone: 'Asia/Kolkata',
+          hour: 8,
+          minute: 0,
+          weekdays: [0, 1, 2, 3, 4, 5, 6],
+          mountId: '/mnt/backup',
+          backupBytes: '1000',
+        },
+      });
+
+      // Review #7: arming without launcherPath or without live crontab match must fail closed!
+      const badPrep = await store.prepare({ id: sched.id });
+      await assert.rejects(
+        () => store.arm({ binding: badPrep.binding, revision: sched.revision }),
+        /CRON_VERIFICATION_FAILED|UNSAFE_LAUNCHER|Launcher path/,
+      );
+
+      // Arm on Dec 22 at 05:00Z (10:30 Asia/Kolkata)
+      currentNow = new Date('2026-12-22T05:00:00.000Z');
+      const prep = await store.prepare({ id: sched.id, launcherPath: launcher });
+      liveCrontab = `${renderCron(sched, prep.binding, launcher)}\n`;
+      await store.arm({
+        binding: prep.binding,
+        revision: sched.revision,
+        cronTableText: liveCrontab,
+        launcherPath: launcher,
+      });
+
+      const runner = createReportRunner({
+        workspace,
+        paths,
+        scheduleStore: store,
+        skillRegistry: registry,
+        getHostZone: () => 'Asia/Kolkata',
+        readCrontab: async () => liveCrontab,
+        collectDisk: async () => MOCK_OBS,
+        uid: 1000,
+        now: () => currentNow,
+      });
+
+      try {
+        // Review #15: Right after arming at 10:30 IST on Dec 22, must NOT falsely say "No run observed" for Dec 22 08:00 IST (before armedAt)!
+        const rightAfterArm = runner.deriveObservedStatus(sched.id, new Date('2026-12-22T05:05:00.000Z'));
+        assert.notEqual(rightAfterArm.state, 'no_run_observed');
+
+        // Review #5: On Dec 23 at 04:00Z (09:30 Asia/Kolkata = UTC+05:30), 08:00 IST (02:30Z) elapsed with no run!
+        const nextDayMorning = runner.deriveObservedStatus(sched.id, new Date('2026-12-23T04:00:00.000Z'));
+        assert.equal(nextDayMorning.state, 'no_run_observed');
+        assert.equal(nextDayMorning.intendedDate, '2026-12-23');
+
+        // Review #13: Admit a Dec 24 run (08:00 IST = 02:30Z), then run projector.backfill({ reset: true }) -> scheduled task must survive!
+        const dec24RunTime = new Date('2026-12-24T02:30:00.000Z');
+        currentNow = dec24RunTime;
+        const admitted = await runner.admitReport(prep.binding.id, dec24RunTime);
+        assert.equal(admitted.status, 'admitted');
+        await runner.whenIdle();
+
+        const projector = createWorkspaceProjector(workspace, createOpaqueTokenCodec('test-secret'));
+        await projector.backfill(async () => ({ items: [] }), { reset: true });
+        const tasksAfterReset = projector.pageTasks({ filter: 'all' }, { epoch: 'e', sequence: 1 });
+        assert.ok(
+          tasksAfterReset.items.some((t) => t.conversationId === `schedule:${sched.id}`),
+          'Scheduled report task must survive projection backfill reset',
+        );
+
+        // Review #7: A binding row with mismatched installation_id must be refused by admitReport!
+        workspace.transaction((db) => {
+          db.prepare(`UPDATE schedule_bindings SET installation_id = 'inst-other' WHERE id = ?`).run(
+            prep.binding.id,
+          );
+        });
+        const wrongInst = await runner.admitReport(
+          prep.binding.id,
+          new Date('2026-12-25T02:30:00.000Z'),
+        );
+        assert.equal(wrongInst.status, 'refused');
+        assert.equal(wrongInst.code, 'INSTALLATION_MISMATCH');
+
+        // Review #6: A real provider error whose text happens to contain "SIMULATED_CRASH" must settle to outcome_unknown, NOT remain 'running'!
+        workspace.transaction((db) => {
+          db.prepare(`UPDATE schedule_bindings SET installation_id = ? WHERE id = ?`).run(
+            store.installationId,
+            prep.binding.id,
+          );
+        });
+        const interpSched = await store.propose({
+          definition: {
+            zone: 'Asia/Kolkata',
+            hour: 9,
+            minute: 0,
+            weekdays: [5],
+            mountId: '/mnt/backup',
+            backupBytes: '1000',
+            interpretation: {
+              destination: { providerId: 'faux', modelId: 'faux-m', endpointId: 'ep:1' },
+              consent: true,
+              referenceIds: [],
+              budgets: { maxInputBytes: 32_768, maxOutputTokens: 1_024, timeoutMs: 30_000 },
+            },
+          },
+        });
+        const prepI = await store.prepare({ id: interpSched.id, launcherPath: launcher });
+        liveCrontab += `${renderCron(interpSched, prepI.binding, launcher)}\n`;
+        await store.arm({
+          binding: prepI.binding,
+          revision: interpSched.revision,
+          cronTableText: liveCrontab,
+          launcherPath: launcher,
+        });
+        const faux = fauxProvider({
+          provider: 'faux',
+          models: [{ id: 'faux-m', name: 'Faux' }],
+        });
+        faux.setResponses([
+          () => {
+            throw new Error('upstream gateway SIMULATED_CRASH text');
+          },
+        ]);
+        const models = createModels();
+        models.setProvider(faux.provider);
+        const runner2 = createReportRunner({
+          workspace,
+          paths,
+          scheduleStore: store,
+          skillRegistry: registry,
+          getHostZone: () => 'Asia/Kolkata',
+          readCrontab: async () => liveCrontab,
+          collectDisk: async () => MOCK_OBS,
+          verifyDestination: async (d) => d,
+          modelsFactory: async () => models,
+          uid: 1000,
+          now: () => new Date('2026-12-25T03:30:00.000Z'), // Fri 09:00 IST
+        });
+        const admI = await runner2.admitReport(prepI.binding.id, new Date('2026-12-25T03:30:00.000Z'));
+        assert.equal(admI.status, 'admitted');
+        await runner2.whenIdle();
+        assert.equal(
+          runner2.getOccurrence(admI.runId!)?.status,
+          'outcome_unknown',
+          'Real error containing SIMULATED_CRASH must settle to outcome_unknown, not strand running',
+        );
+      } finally {
+        store.dispose();
+        workspace.close();
       }
     } finally {
       await fs.rm(tmpRoot, { recursive: true, force: true });

@@ -9,6 +9,7 @@ import type {
   MemoryRevisionMeta,
   PiAuthStatus,
   SchedulesListResult,
+  SchedulesShowResult,
   SkillOffer,
   SkillRef,
   SkillsShowResult,
@@ -50,6 +51,7 @@ import {
 import { resolveWebElevationMode } from './views/plan-card.js';
 import { renderRail } from './views/rail.js';
 import { renderTasksView, type TaskCenterFilter } from './views/tasks.js';
+import { renderScheduleReportPanel } from './views/schedules.js';
 import {
   renderContextReviewModal,
   type ContextReviewModel,
@@ -635,7 +637,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
   const planReviewBlocked = new Map<string, string>();
   let taskCenterRows: TaskRow[] = [];
   let schedulesData: SchedulesListResult | undefined;
-  let scheduleReportBanner: string | undefined;
+  let activeScheduleReport: SchedulesShowResult | undefined;
   let taskCenterFilter: TaskCenterFilter = 'all';
   let taskCenterRefreshTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -2316,6 +2318,22 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
             void refreshTaskCenter();
           },
           onOpenTask: (task) => {
+            if (task.conversationId.startsWith('schedule:')) {
+              const scheduleId = task.conversationId.slice('schedule:'.length);
+              void transport
+                .call('schedules.show', { id: scheduleId })
+                .then((detail) => {
+                  if (destroyed) return;
+                  activeScheduleReport = detail;
+                  renderWorkspaceSlot(store.getState());
+                })
+                .catch((err) => {
+                  if (!destroyed) {
+                    store.dispatch({ type: 'run_error_set', error: errorMessage(err) });
+                  }
+                });
+              return;
+            }
             store.dispatch({ type: 'rail_set', open: false });
             if (task.activePlanId) {
               expandedPlanIds.add(task.activePlanId);
@@ -2359,10 +2377,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
                       .call('schedules.show', { id: scheduleId })
                       .then((detail) => {
                         if (destroyed) return;
-                        const latest = detail.occurrences[0];
-                        scheduleReportBanner = latest?.report
-                          ? latest.report.summary
-                          : latest?.refusalReason ?? detail.view.status.label;
+                        activeScheduleReport = detail;
                         renderWorkspaceSlot(store.getState());
                       })
                       .catch(() => undefined);
@@ -2375,11 +2390,13 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
             : {}),
         }),
       );
-      if (scheduleReportBanner) {
+      if (activeScheduleReport) {
         railEl.appendChild(
-          el(doc, 'p', {
-            className: 'schedule-report-banner',
-            text: scheduleReportBanner,
+          renderScheduleReportPanel(doc, activeScheduleReport, {
+            onClose: () => {
+              activeScheduleReport = undefined;
+              renderWorkspaceSlot(store.getState());
+            },
           }),
         );
       }

@@ -559,5 +559,17 @@ describe('checkSnapshot and restoreSnapshot', () => {
     assert.notEqual(sRow.revision, 'sched:sched-1:2:aaaa');
     assert.equal(bCount.c, 0);
     assert.equal(oCount.c, 1);
+
+    // Review #4: rollback mode must preserve armed schedule_bindings intact!
+    const rollbackSnap = path.join(srcRoot, 'sched-rollback');
+    await captureSnapshot(srcPaths, rollbackSnap, 'rollback');
+    const rollbackSnapDb = new DatabaseSync(path.join(rollbackSnap, 'data', 'workspace.sqlite'), {
+      readOnly: true,
+    });
+    const rollbackBindings = rollbackSnapDb
+      .prepare('SELECT COUNT(*) as c FROM schedule_bindings')
+      .get() as { c: number };
+    rollbackSnapDb.close();
+    assert.equal(rollbackBindings.c, 1, 'rollback snapshot must preserve schedule_bindings');
   });
 });

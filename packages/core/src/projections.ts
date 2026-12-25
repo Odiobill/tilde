@@ -830,7 +830,9 @@ export function createWorkspaceProjector(
 
       if (options?.reset) {
         workspace.transaction((db) => {
-          db.exec('DELETE FROM conversation_projections; DELETE FROM task_projections;');
+          db.exec(
+            `DELETE FROM conversation_projections; DELETE FROM task_projections WHERE conversation_id NOT LIKE 'schedule:%';`,
+          );
           db.prepare(
             'INSERT OR REPLACE INTO backfill_checkpoints (name, cursor, status, updated_at) VALUES (?, ?, ?, ?)',
           ).run(PROJECTION_CHECKPOINT_NAME, null, 'in_progress', new Date().toISOString());

@@ -217,6 +217,30 @@ describe('schedule-runtime (M4B.4)', () => {
       const installPaths = resolveScheduleInstallPaths(prefixDir);
       const diagnostics = await readScheduleDiagnostics(installPaths.diagnosticsPath, uid);
       assert.ok(diagnostics.some((d) => d.code === 'INSTALLATION_MISMATCH'));
+
+      // Review #8: missing installationId in health must fail closed too!
+      let triggerCalledWhenMissing = false;
+      const missingInstCode = await runBinding(bindingId, {
+        prefixDir,
+        uid,
+        env: {},
+        connectSocket: async (): Promise<DaemonClient> => ({
+          async call<M extends TildeRpcMethod>(
+            method: M,
+          ): Promise<TildeRpcMethods[M]['result']> {
+            if (method === 'health') {
+              return { ok: true, pid: 999, version: '0.2.1' } as TildeRpcMethods[M]['result'];
+            }
+            triggerCalledWhenMissing = true;
+            return { status: 'admitted' } as TildeRpcMethods[M]['result'];
+          },
+          onEvent: () => () => undefined,
+          onClose: () => () => undefined,
+          close: () => undefined,
+        }),
+      });
+      assert.notEqual(missingInstCode, ExitCode.Ok);
+      assert.equal(triggerCalledWhenMissing, false);
     } finally {
       await fs.rm(tmpRoot, { recursive: true, force: true });
     }

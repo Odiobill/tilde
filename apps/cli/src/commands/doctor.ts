@@ -370,6 +370,22 @@ async function inspectUserCronSchedules(
     });
   }
 
+  if (!schedulesData) {
+    for (const m of parsed.markers) {
+      issues.push({
+        kind: 'unverified',
+        bindingId: m.bindingId,
+        detail: `Crontab marker for binding ${m.bindingId} could not be verified because daemon schedules.list is unavailable`,
+      });
+    }
+    return {
+      cronAvailable: true,
+      armedCount: 0,
+      issues,
+      note,
+    };
+  }
+
   for (const m of parsed.markers) {
     const matched = armedByBindingId.get(m.bindingId);
     if (!matched) {

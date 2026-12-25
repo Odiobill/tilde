@@ -2972,6 +2972,7 @@ export async function createTildeEngine(
         skillRegistry,
         dispatchEnabled: options.scheduleDispatchEnabled ?? true,
         ...(options.scheduleHostZone ? { getHostZone: options.scheduleHostZone } : {}),
+        ...(options.scheduleReadCrontab ? { readCrontab: options.scheduleReadCrontab } : {}),
         ...(options.scheduleNow ? { now: options.scheduleNow } : {}),
         verifyDestination: verifyScheduleDestination,
       });

@@ -354,7 +354,7 @@ export async function runBinding(
       await recordDiagnostic('DAEMON_OFFLINE', 'daemon_unhealthy');
       return ExitCode.DaemonUnavailable;
     }
-    if (health.installationId && health.installationId !== meta.installationId) {
+    if (!health.installationId || health.installationId !== meta.installationId) {
       await recordDiagnostic('INSTALLATION_MISMATCH', 'installation_id_mismatch');
       return ExitCode.Error;
     }

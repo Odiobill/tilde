@@ -200,4 +200,32 @@ describe('user-cron (M4B.3)', () => {
     );
     assert.equal(armed, false);
   });
+
+  it('detects duplicate schedule run hidden under another marker and rejects partial removal (Review #10 & #11)', async () => {
+    const { verifyCronEntryRemoved } = await import('./user-cron.js');
+    const schedule = makeSchedule();
+    const binding = makeBinding();
+    const launcher = '/home/example/.local/bin/tilde';
+    const validBlock = renderCron(schedule, binding, launcher);
+
+    // Review #10: duplicate command for binding.id placed under a DIFFERENT marker id must be rejected!
+    const hiddenDuplicateTable = [
+      validBlock,
+      '# tilde schedule ffffffffffffffffffffffffffffffff',
+      `0 9 * * 1 '${launcher}' schedule run ${binding.id}`,
+      '',
+    ].join('\n');
+    assert.throws(
+      () => assertCronEntryMatches(hiddenDuplicateTable, schedule, binding, launcher),
+      (err: unknown) => err instanceof UserCronError && err.code === 'DUPLICATE_COMMAND',
+    );
+
+    // Review #11: removing only the command line and leaving the marker line must fail!
+    const before = `# keep\n${validBlock}\n`;
+    const leftoverMarker = `# keep\n# tilde schedule ${binding.id}\n`;
+    assert.throws(
+      () => verifyCronEntryRemoved(before, leftoverMarker, validBlock),
+      (err: unknown) => err instanceof UserCronError && err.code === 'ENTRY_MISMATCH',
+    );
+  });
 });

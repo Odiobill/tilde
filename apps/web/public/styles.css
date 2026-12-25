@@ -2202,3 +2202,36 @@ dialog.panel::backdrop { background-color: rgba(0, 0, 0, 0.48); }
   gap: 6px;
   margin-top: 4px;
 }
+
+.schedule-report-panel {
+  margin-top: 12px;
+  padding: 12px;
+  background: var(--color-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.schedule-report-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.schedule-report-markdown,
+.schedule-report-interpretation,
+.schedule-report-evidence {
+  font-size: 0.82rem;
+  color: var(--color-ink);
+  margin: 0;
+}
+
+.schedule-occurrences-list {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 0.78rem;
+  color: var(--color-muted);
+}

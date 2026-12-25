@@ -73,6 +73,7 @@ export interface CreateScheduleStoreOptions {
     destination: Destination,
     options?: { allowResolve?: boolean },
   ) => Promise<Destination>;
+  readCrontab?: () => Promise<string>;
   dispatchEnabled?: boolean;
   now?: () => Date;
 }
@@ -556,8 +557,11 @@ export function createScheduleStore(options: CreateScheduleStoreOptions): Schedu
           `Binding installation "${binding.installationId}" does not match recorded installation`,
         );
       }
-      if (bindingRow.state === 'removed') {
-        throw new ScheduleError('BINDING_MISMATCH', `Binding "${binding.id}" was already removed`);
+      if (bindingRow.state !== 'prepared') {
+        throw new ScheduleError(
+          'BINDING_MISMATCH',
+          `Binding "${binding.id}" is in state "${bindingRow.state}" and cannot be armed (expected "prepared")`,
+        );
       }
 
       const schedule = rowToSchedule(scheduleRow);
@@ -573,23 +577,38 @@ export function createScheduleStore(options: CreateScheduleStoreOptions): Schedu
 
       const effectiveLauncher =
         params.launcherPath ?? binding.launcherPath ?? bindingRow.launcher_path ?? undefined;
-      let verifiedCronLine = bindingRow.cron_line ?? undefined;
-      if (params.cronTableText !== undefined) {
-        if (!effectiveLauncher) {
+      if (!effectiveLauncher) {
+        throw new ScheduleError(
+          'CRON_VERIFICATION_FAILED',
+          'Launcher path is required when verifying and arming a cron binding',
+        );
+      }
+      let cronText = params.cronTableText;
+      if (cronText === undefined && options.readCrontab) {
+        try {
+          cronText = await options.readCrontab();
+        } catch (err) {
           throw new ScheduleError(
             'CRON_VERIFICATION_FAILED',
-            'Launcher path is required when verifying crontab contents',
+            err instanceof Error ? err.message : 'Unable to read live user crontab before arming',
           );
         }
-        try {
-          assertCronEntryMatches(params.cronTableText, schedule, binding, effectiveLauncher);
-          verifiedCronLine = renderCronLine(schedule, binding, effectiveLauncher);
-        } catch (err) {
-          if (err instanceof UserCronError) {
-            throw new ScheduleError('CRON_VERIFICATION_FAILED', err.message);
-          }
-          throw err;
+      }
+      if (cronText === undefined) {
+        throw new ScheduleError(
+          'CRON_VERIFICATION_FAILED',
+          'Verified user crontab contents are required before arming',
+        );
+      }
+      let verifiedCronLine: string;
+      try {
+        assertCronEntryMatches(cronText, schedule, binding, effectiveLauncher);
+        verifiedCronLine = renderCronLine(schedule, binding, effectiveLauncher);
+      } catch (err) {
+        if (err instanceof UserCronError) {
+          throw new ScheduleError('CRON_VERIFICATION_FAILED', err.message);
         }
+        throw err;
       }
 
       const nowIso = nowFn().toISOString();

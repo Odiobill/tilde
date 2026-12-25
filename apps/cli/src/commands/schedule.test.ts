@@ -295,4 +295,88 @@ describe('CLI schedule command (M4B.3)', () => {
     assert.ok(calls.some((c) => c.method === 'schedules.remove'));
     assert.match(getStdout(), /removed/i);
   });
+
+  it('resolves installed <prefix>/bin/tilde wrapper instead of dist/main.js and enforces full cron cleanup on remove (Review #1 & #11)', async () => {
+    const { resolveDefaultLauncher } = await import('./schedule.js');
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'tilde-rev1-launcher-'));
+    try {
+      const prefix = path.join(tmpRoot, 'prefix');
+      const binWrapper = path.join(prefix, 'bin', 'tilde');
+      const distMain = path.join(prefix, 'lib', 'tilde', 'apps', 'cli', 'dist', 'main.js');
+      await fs.mkdir(path.dirname(binWrapper), { recursive: true });
+      await fs.mkdir(path.dirname(distMain), { recursive: true });
+      await fs.writeFile(binWrapper, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      await fs.writeFile(distMain, '#!/usr/bin/env node\n', { mode: 0o755 });
+
+      const { ctx } = makeTestContext({ isTTY: true, handler: async () => ({ ok: true }) });
+      const resolved = resolveDefaultLauncher(ctx, distMain);
+      assert.equal(resolved, binWrapper);
+
+      // Review #11: remove must still open crontab -e when an edited command line exists for the binding,
+      // and must fail if a leftover marker line remains after editing.
+      const uid = typeof process.getuid === 'function' ? process.getuid() : 1000;
+      const binding: Binding = {
+        id: '7b62e901d4ab42669dd6d6212e3b92ce',
+        scheduleId: 'sched-rm2',
+        revision: 'sched:sched-rm2:2:abcd',
+        installationId: 'inst-1',
+        launcherPath: binWrapper,
+        cronLine: `0 8 * * 1 '${binWrapper}' schedule run 7b62e901d4ab42669dd6d6212e3b92ce`,
+        state: 'armed',
+      };
+      const schedule: Schedule = {
+        id: 'sched-rm2',
+        revision: 'sched:sched-rm2:2:abcd',
+        zone: 'Europe/Rome',
+        hour: 8,
+        minute: 0,
+        weekdays: [1],
+        mountId: '/mnt/backup',
+        backupBytes: '1000',
+        status: 'armed',
+      };
+      // Edited command line in crontab (does not match exact two-line block!)
+      let table = `# keep\n# tilde schedule ${binding.id}\n0 9 * * 1 '${binWrapper}' schedule run ${binding.id} --edited\n`;
+      let editOpened = 0;
+
+      const { ctx: rmCtx } = makeTestContext({
+        isTTY: true,
+        stdinLines: ['y'],
+        handler: async (method) => {
+          if (method === 'schedules.show') {
+            return {
+              view: { schedule, status: { state: 'scheduled', label: 'Scheduled' }, activeBinding: binding },
+              occurrences: [],
+              attempts: [],
+              bindings: [binding],
+            };
+          }
+          if (method === 'schedules.remove') {
+            return { ok: true, schedule: { ...schedule, status: 'removed' }, disarmedBinding: binding };
+          }
+          return { ok: true };
+        },
+      });
+      const rmCmd = parseCli(['schedule', 'remove', 'sched-rm2']);
+      assert.equal(rmCmd.kind, 'schedule');
+      const code = await runScheduleCommand(rmCtx, rmCmd, {
+        uid,
+        cronRunner: {
+          async list() {
+            return { exitCode: 0, stdout: table, stderr: '' };
+          },
+          async edit() {
+            editOpened += 1;
+            // User deletes command line but accidentally leaves marker behind!
+            table = `# keep\n# tilde schedule ${binding.id}\n`;
+            return { exitCode: 0 };
+          },
+        },
+      });
+      assert.equal(editOpened, 1, 'remove must open crontab -e for edited/partial entries');
+      assert.notEqual(code, ExitCode.Ok, 'remove must fail if marker line remains');
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

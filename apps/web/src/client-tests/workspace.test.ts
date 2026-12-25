@@ -2934,3 +2934,179 @@ it('renders Tasks -> Schedules with host zone, limits, pause, and zero host cron
   assert.equal(pausedId, 'sched-mon');
   assert.equal(pausedRev, 'sched:sched-mon:2:bbbb');
 });
+
+it('opens full safe-Markdown schedule report panel when clicking scheduled task in Web Tasks without calling openThread (Review #3 & #12)', async () => {
+  const { mountTildeWebApp } = await import('../client/main.js');
+  const doc = createFakeDocument();
+  const head = doc.createElement('head');
+  Object.assign(doc, { head });
+  const root = doc.createElement('div');
+  root.id = 'app';
+  doc.body.appendChild(root);
+
+  const calledMethods: Array<{ method: string; params: unknown }> = [];
+  const transport = {
+    async session() {
+      return { mode: 'local' as const, phase: 'local' as const, stableUrl: false };
+    },
+    async sessionAction() {},
+    async devices() {
+      return { currentId: 'd1', devices: [] };
+    },
+    onEvent: () => () => {},
+    onStatus(cb: (s: string) => void) {
+      this.connect = async () => cb('connected');
+      return () => {};
+    },
+    async connect() {},
+    close() {},
+    setVisible() {},
+    async call(method: string, params?: Record<string, unknown>) {
+      calledMethods.push({ method, params });
+      if (method === 'health') {
+        return {
+          ok: true,
+          pid: 1,
+          version: '0.3.0',
+          epoch: 'ep-sched',
+          capabilities: ['history.pages', 'workspace.pages', 'workspace.tasks', 'schedules.dispatch'],
+        };
+      }
+      if (method === 'config.get') return { defaultProvider: 'p1', defaultModel: 'm1' };
+      if (method === 'auth.listProviders') {
+        return [{ providerId: 'p1', name: 'P1', kind: 'builtin', configured: true, models: ['m1'] }];
+      }
+      if (method === 'memory.get') return { content: '' };
+      if (method === 'events.subscribe') {
+        return { ok: true, subscribed: true, stamp: { epoch: 'ep-sched', sequence: 1 } };
+      }
+      if (method === 'conversations.page') {
+        return { items: [], revision: 'g1', stamp: { epoch: 'ep-sched', sequence: 1 } };
+      }
+      if (method === 'tasks.page') {
+        return {
+          items: [
+            {
+              taskKey: 'schedule:sched-mon:rep-1',
+              conversationId: 'schedule:sched-mon',
+              submissionId: 'rep-1',
+              title: 'Scheduled disk report (/mnt/backup · 2026-12-21)',
+              state: 'completed_with_warnings',
+              needsAttention: true,
+              planIds: [],
+              actions: [{ action: 'view_report', label: 'View report', enabled: true }],
+              updatedAt: '2026-12-21T07:00:01.000Z',
+              latestEvent: 'Insufficient space on /mnt/backup: short by 2.24 GiB.',
+            },
+          ],
+          revision: 'g1',
+          stamp: { epoch: 'ep-sched', sequence: 1 },
+        };
+      }
+      if (method === 'schedules.list') {
+        return { hostZone: 'Europe/Rome', items: [] };
+      }
+      if (method === 'schedules.show') {
+        return {
+          view: {
+            schedule: {
+              id: 'sched-mon',
+              revision: 'sched:sched-mon:1:aaaa',
+              zone: 'Europe/Rome',
+              hour: 8,
+              minute: 0,
+              weekdays: [1],
+              mountId: '/mnt/backup',
+              backupBytes: '10000000000',
+              status: 'armed',
+            },
+            status: { state: 'completed', label: 'Completed', intendedDate: '2026-12-21', runId: 'rep-1' },
+            hasReport: true,
+          },
+          occurrences: [
+            {
+              scheduleId: 'sched-mon',
+              intendedDate: '2026-12-21',
+              occurrenceKey: 'sched-mon:2026-12-21',
+              runId: 'rep-1',
+              requestId: 'schedreq:sched-mon:2026-12-21',
+              scheduleRevision: 'sched:sched-mon:1:aaaa',
+              zone: 'Europe/Rome',
+              status: 'completed',
+              modelDispatched: false,
+              report: {
+                kind: 'disk_headroom',
+                status: 'insufficient_space',
+                summary: 'Insufficient space on /mnt/backup: short by 2.24 GiB.',
+                markdown: '# Disk headroom report: /mnt/backup\n\n- **Shortfall:** 2400000000 bytes',
+                observation: {
+                  kind: 'disk_headroom',
+                  mountId: '/mnt/backup',
+                  fsType: 'ext4',
+                  totalBytes: '50000000000',
+                  availableBytes: '7600000000',
+                  expectedBackupBytes: '10000000000',
+                  fits: false,
+                  shortfallBytes: '2400000000',
+                  checkedAt: '2026-12-21T07:00:00.000Z',
+                },
+                interpretation: 'Consider pruning older snapshots interactively.',
+              },
+              updatedAt: '2026-12-21T07:00:01.000Z',
+            },
+          ],
+          attempts: [],
+          bindings: [],
+        };
+      }
+      return {};
+    },
+  };
+
+  const app = mountTildeWebApp({
+    doc: doc.asDocument(),
+    win: {
+      location: { origin: 'http://127.0.0.1:8787', href: 'http://127.0.0.1:8787/', hash: '' },
+      matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+      addEventListener() {},
+      removeEventListener() {},
+      localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    } as unknown as Window,
+    transport: transport as unknown as NonNullable<Parameters<typeof mountTildeWebApp>[0]>['transport'],
+  });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  const viewReportBtn = Array.from(root.querySelectorAll('button')).find(
+    (b) => b.dataset?.action === 'view_report',
+  );
+  assert.ok(viewReportBtn, 'Expected View report button on scheduled task');
+  viewReportBtn.dispatchEvent(new FakeEvent('click'));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  // Must call schedules.show and must NEVER call messages.page for schedule:sched-mon!
+  assert.ok(calledMethods.some((c) => c.method === 'schedules.show'));
+  assert.equal(
+    calledMethods.some(
+      (c) =>
+        (c.method === 'messages.page' || c.method === 'conversations.get') &&
+        (c.params as { conversationId?: string })?.conversationId === 'schedule:sched-mon',
+    ),
+    false,
+  );
+
+  // Full report panel must render full markdown/shortfall/interpretation and a close button!
+  const panel = root.querySelector('.schedule-report-panel');
+  assert.ok(panel, 'Expected full .schedule-report-panel');
+  assert.match(panel.textContent ?? '', /2400000000/);
+  assert.match(panel.textContent ?? '', /Consider pruning older snapshots/);
+  const closeBtn = Array.from(panel.querySelectorAll('button')).find(
+    (b) => b.dataset?.action === 'close_schedule_report',
+  );
+  assert.ok(closeBtn, 'Expected close button on schedule report panel');
+  closeBtn.dispatchEvent(new FakeEvent('click'));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(root.querySelector('.schedule-report-panel'), null);
+  app.destroy();
+});

@@ -522,8 +522,9 @@ export async function captureSnapshot(
       const destPath = path.join(stagingDir, item.root, item.relativePath);
       let { size, sha256 } = await copyFileNoFollow(item.srcPath, destPath, expectedUid);
       if (item.isSqlite) {
-        if (item.root === 'data' && item.relativePath === 'workspace.sqlite') {
+        if (mode === 'backup' && item.root === 'data' && item.relativePath === 'workspace.sqlite') {
           // Strip host-local cron bindings from backups while preserving definitions and history.
+          // Rollback snapshots preserve live bindings for same-installation recovery.
           const stagedDb = new DatabaseSync(destPath);
           try {
             const bindingsTable = stagedDb
