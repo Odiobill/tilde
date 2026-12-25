@@ -7,6 +7,7 @@ export {
   AuthManager,
   InvalidAuthFileError,
   createAuthManager,
+  detectSecretPatterns,
   redactSecrets,
   type AuthManagerOptions,
   type OAuthLoginSession,
@@ -169,10 +170,12 @@ export {
   scanSkills,
   validateExternalRootPath,
   validateSkillDocument,
+  writeSkillFileAtomically,
   type ParsedSkillDocument,
   type ScanSkillsOptions,
   type SkillFileAccessHook,
   type SkillFileErrorCode,
+  type WriteSkillFileResult,
 } from './skill-files.js';
 export {
   SkillApprovalError,
@@ -197,3 +200,12 @@ export {
   type OfferSkillOptions,
   type SkillProposalStore,
 } from './skill-proposals.js';
+export {
+  createSkillDraftCoordinator,
+  detectSuspiciousSkillInstructions,
+  renderSkillDraftMarkdown,
+  sanitizeSkillEvidenceText,
+  type CreateSkillDraftCoordinatorOptions,
+  type SanitizedEvidenceItem,
+  type SkillDraftCoordinator,
+} from './skill-draft.js';

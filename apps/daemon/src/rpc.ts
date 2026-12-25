@@ -1443,6 +1443,51 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
       }
       return await deps.engine.setSkillSuggestionsEnabled(enabled);
     },
+    'skills.draft': async (params, _sensitive, conn) => {
+      const obj = requiredParamsObject(params, 'skills.draft');
+      const submissionId = requireNonEmptyString(obj, 'submissionId', 'skills.draft');
+      const contextRevision = requireNonEmptyString(obj, 'contextRevision', 'skills.draft');
+      const rawIds = obj.evidenceIds;
+      if (
+        !Array.isArray(rawIds) ||
+        rawIds.some((item) => typeof item !== 'string' || item.trim().length === 0)
+      ) {
+        throw new InvalidRpcParamsError(
+          'skills.draft requires "evidenceIds" as an array of non-empty strings',
+        );
+      }
+      const consent = optionalBoolean(obj, 'consent', 'skills.draft');
+      return await deps.engine.draftSkill(conn.connectionId, {
+        submissionId,
+        evidenceIds: [...rawIds],
+        contextRevision,
+        ...(consent !== undefined ? { consent } : {}),
+      });
+    },
+    'skills.previewSave': async (params, sensitiveInputs, conn) => {
+      const obj = requiredParamsObject(params, 'skills.previewSave');
+      const reviewId = requireNonEmptyString(obj, 'reviewId', 'skills.previewSave');
+      const text = requireString(obj, 'text', 'skills.previewSave');
+      sensitiveInputs.push(reviewId);
+      return await deps.engine.previewSkillSave(conn.connectionId, { reviewId, text });
+    },
+    'skills.save': async (params, sensitiveInputs, conn) => {
+      const obj = requiredParamsObject(params, 'skills.save');
+      const reviewId = requireNonEmptyString(obj, 'reviewId', 'skills.save');
+      const expectedDigest = requireNonEmptyString(obj, 'expectedDigest', 'skills.save');
+      const text = requireString(obj, 'text', 'skills.save');
+      const enable = obj.enable;
+      if (typeof enable !== 'boolean') {
+        throw new InvalidRpcParamsError('skills.save requires boolean "enable"');
+      }
+      sensitiveInputs.push(reviewId);
+      return await deps.engine.saveSkill(conn.connectionId, {
+        reviewId,
+        expectedDigest,
+        text,
+        enable,
+      });
+    },
   };
 
   const methodHandlers = new Map<string, RpcMethodHandler>(Object.entries(handlers));
@@ -1649,6 +1694,7 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
           disposed = true;
           disposedConnections.add(connContext);
           modelReviews.destroyForConnection(connContext.connectionId);
+          deps.engine.disposeSkillDraftConnection?.(connContext.connectionId);
           unsubscribeEvents?.();
           unsubscribeEvents = undefined;
           const pendingOAuthIds = Array.from(connContext.oauthSessions);

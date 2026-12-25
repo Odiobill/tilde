@@ -333,6 +333,9 @@ export class TildeTuiApp {
   private tasks: TaskSummary[] = [];
   private allExpanded = false;
   private selectedSkill: { id: string; name: string; digest: string } | undefined;
+  private pendingSkillDraft:
+    | { reviewId: string; expectedDigest: string; text: string; name: string }
+    | undefined;
   private watermark: Stamp | undefined;
   private bufferOverflowed = false;
   private loadingEarlier = false;
@@ -693,6 +696,20 @@ export class TildeTuiApp {
     }
     if (text.startsWith('/skill dismiss ')) {
       await this.dismissSkillOffer(text.slice('/skill dismiss '.length).trim());
+      return;
+    }
+    if (text.startsWith('/skill draft ')) {
+      await this.draftSkillOffer(text.slice('/skill draft '.length).trim());
+      return;
+    }
+    if (text === '/skill save' || text === '/skill save enable') {
+      await this.savePendingSkillDraft(text === '/skill save enable');
+      return;
+    }
+    if (text === '/skill discard') {
+      this.pendingSkillDraft = undefined;
+      this.footer.setNotice('Discarded pending skill draft.');
+      this.requestRender();
       return;
     }
     if (text === '/skill' || text.startsWith('/skill ')) {
@@ -1585,6 +1602,73 @@ export class TildeTuiApp {
       this.requestRender();
     } catch (err) {
       this.footer.setNotice(`Could not update skill suggestions: ${errorMessage(err)}`);
+      this.requestRender();
+    }
+  }
+
+  private async draftSkillOffer(submissionId: string): Promise<void> {
+    const client = this.client;
+    if (!client || !submissionId || this.exiting || this.reconnecting) {
+      this.footer.setNotice('Specify a submission id to draft.');
+      this.requestRender();
+      return;
+    }
+    try {
+      const offersRes = await client.call('skills.offers', undefined);
+      const offer = offersRes.offers.find((o) => o.submissionId === submissionId);
+      if (!offer) {
+        this.footer.setNotice(`No eligible skill offer for ${submissionId}.`);
+        this.requestRender();
+        return;
+      }
+      const ctxView = await client.call('context.get', { conversationId: offer.conversationId });
+      const draft = await client.call('skills.draft', {
+        submissionId: offer.submissionId,
+        evidenceIds: offer.evidenceIds,
+        contextRevision: ctxView.revision,
+      });
+      const preview = await client.call('skills.previewSave', {
+        reviewId: draft.reviewId,
+        text: draft.text,
+      });
+      this.pendingSkillDraft = {
+        reviewId: draft.reviewId,
+        expectedDigest: preview.expectedDigest,
+        text: draft.text,
+        name: preview.name || draft.name,
+      };
+      this.footer.setNotice(
+        `Draft "${this.pendingSkillDraft.name}" ready (${preview.valid ? 'valid' : 'invalid'}) · /skill save · /skill save enable · /skill discard`,
+      );
+      this.requestRender();
+    } catch (err) {
+      this.footer.setNotice(`Could not draft skill: ${errorMessage(err)}`);
+      this.requestRender();
+    }
+  }
+
+  private async savePendingSkillDraft(enable: boolean): Promise<void> {
+    const client = this.client;
+    const pending = this.pendingSkillDraft;
+    if (!client || !pending || this.exiting || this.reconnecting) {
+      this.footer.setNotice('No pending skill draft. Use /skill draft <submissionId> first.');
+      this.requestRender();
+      return;
+    }
+    try {
+      const saved = await client.call('skills.save', {
+        reviewId: pending.reviewId,
+        expectedDigest: pending.expectedDigest,
+        text: pending.text,
+        enable,
+      });
+      this.pendingSkillDraft = undefined;
+      this.footer.setNotice(
+        `Saved skill "${saved.name}" (${saved.state}, ${saved.digest.slice(0, 19)}).`,
+      );
+      this.requestRender();
+    } catch (err) {
+      this.footer.setNotice(`Could not save skill draft: ${errorMessage(err)}`);
       this.requestRender();
     }
   }

@@ -52,15 +52,20 @@ import type {
   ModelSwitchPreviewResult,
 } from './context.js';
 import type {
+  SkillDraft,
   SkillRef,
   SkillView,
   SkillsAddRootParams,
   SkillsAddRootResult,
   SkillsDismissParams,
   SkillsDismissResult,
+  SkillsDraftParams,
   SkillsListParams,
   SkillsListResult,
   SkillsOffersResult,
+  SkillsPreviewSaveParams,
+  SkillsPreviewSaveResult,
+  SkillsSaveParams,
   SkillsSetEnabledParams,
   SkillsSetSuggestionsParams,
   SkillsSetSuggestionsResult,
@@ -360,6 +365,18 @@ export interface TildeRpcMethods {
     params: SkillsSetSuggestionsParams;
     result: SkillsSetSuggestionsResult;
   };
+  'skills.draft': {
+    params: SkillsDraftParams;
+    result: SkillDraft;
+  };
+  'skills.previewSave': {
+    params: SkillsPreviewSaveParams;
+    result: SkillsPreviewSaveResult;
+  };
+  'skills.save': {
+    params: SkillsSaveParams;
+    result: SkillView;
+  };
   'events.subscribe': {
     params: { conversationId?: string; since?: Stamp } | undefined;
     result: {
@@ -433,6 +450,9 @@ export const RPC_METHOD_EXPOSURE: Readonly<Record<TildeRpcMethod, RpcExposure>> 
   'skills.offers': 'browser',
   'skills.dismiss': 'browser',
   'skills.setSuggestions': 'browser',
+  'skills.draft': 'browser',
+  'skills.previewSave': 'browser',
+  'skills.save': 'browser',
   'events.subscribe': 'browser',
 });
 

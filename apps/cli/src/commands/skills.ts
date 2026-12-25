@@ -229,6 +229,66 @@ export async function runSkills(ctx: CliContext, cmd: SkillsCommand): Promise<nu
       return ExitCode.Ok;
     }
 
+    if (cmd.action === 'draft') {
+      const offersRes = await client.call('skills.offers', undefined);
+      const offer = offersRes.offers.find((o) => o.submissionId === cmd.target);
+      if (!offer) {
+        throw new Error(`No eligible skill offer found for submission "${cmd.target}".`);
+      }
+      const ctxView = await client.call('context.get', { conversationId: offer.conversationId });
+      const draft = await client.call('skills.draft', {
+        submissionId: offer.submissionId,
+        evidenceIds: offer.evidenceIds,
+        contextRevision: ctxView.revision,
+        ...(cmd.consent ? { consent: true } : {}),
+      });
+      const preview = await client.call('skills.previewSave', {
+        reviewId: draft.reviewId,
+        text: draft.text,
+      });
+
+      if (!cmd.save) {
+        if (cmd.json) {
+          ctx.stdout.write(`${JSON.stringify({ draft, preview }, null, 2)}\n`);
+        } else {
+          ctx.stdout.write(`${ctx.style.bold(draft.name)} (${preview.valid ? 'valid' : 'invalid'})\n`);
+          ctx.stdout.write(`Source: conversation #${draft.provenance.sourceConversationId} · ${draft.provenance.sourceSubmissionId}\n`);
+          ctx.stdout.write(`Usage: ${draft.usageNotice}\n`);
+          ctx.stdout.write(`Digest: ${preview.expectedDigest}\n`);
+          if (preview.diff) {
+            ctx.stdout.write(`\n--- Replacement diff ---\n${preview.diff}\n`);
+          }
+          ctx.stdout.write(`\n--- Draft SKILL.md ---\n${draft.text}\n`);
+          ctx.stdout.write(
+            `\nRe-run with --save to save disabled, or --save --enable to save and enable.\n`,
+          );
+        }
+        return preview.valid ? ExitCode.Ok : ExitCode.Error;
+      }
+
+      if (!preview.valid) {
+        for (const err of preview.errors) {
+          ctx.stderr.write(`${ctx.errStyle.accent('error:')} [${err.code}] ${err.message}\n`);
+        }
+        return ExitCode.Error;
+      }
+
+      const saved = await client.call('skills.save', {
+        reviewId: draft.reviewId,
+        expectedDigest: preview.expectedDigest,
+        text: draft.text,
+        enable: Boolean(cmd.enable),
+      });
+      if (cmd.json) {
+        ctx.stdout.write(`${JSON.stringify(saved, null, 2)}\n`);
+      } else {
+        ctx.stdout.write(
+          `Saved skill "${saved.name}" (${saved.state}, ${saved.digest.slice(0, 19)}).\n`,
+        );
+      }
+      return ExitCode.Ok;
+    }
+
     return ExitCode.Usage;
   } finally {
     await client.close();

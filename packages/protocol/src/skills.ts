@@ -1,3 +1,4 @@
+import type { Destination } from './context.js';
 import type { Revision } from './workspace.js';
 
 export const MAX_SKILL_MAIN_BYTES = 65_536;
@@ -170,4 +171,65 @@ export interface SkillsSetSuggestionsParams {
 
 export interface SkillsSetSuggestionsResult {
   suggestionsEnabled: boolean;
+}
+
+export interface SkillProvenance {
+  sourceConversationId: string;
+  sourceSubmissionId: string;
+  evidenceIds: string[];
+  draftedAt: string;
+}
+
+export interface SkillsDraftParams {
+  submissionId: string;
+  evidenceIds: string[];
+  contextRevision: Revision;
+  consent?: boolean;
+}
+
+export interface SkillDraft {
+  reviewId: string;
+  submissionId: string;
+  conversationId: string;
+  destination: Destination;
+  usageNotice: string;
+  sanitizedEvidence: Array<{ id: string; summary: string }>;
+  name: string;
+  description: string;
+  assumptions: string;
+  instructions: string;
+  checks: string;
+  text: string;
+  expectedDigest: string;
+  provenance: SkillProvenance;
+  valid: boolean;
+  errors: SkillError[];
+  warnings: SkillWarning[];
+  requiresConsent: boolean;
+  modelInvoked: boolean;
+  expiresAt: string;
+}
+
+export interface SkillsPreviewSaveParams {
+  reviewId: string;
+  text: string;
+}
+
+export interface SkillsPreviewSaveResult {
+  reviewId: string;
+  expectedDigest: string;
+  name: string;
+  valid: boolean;
+  errors: SkillError[];
+  warnings: SkillWarning[];
+  isReplacement: boolean;
+  existingDigest?: string;
+  diff?: string;
+}
+
+export interface SkillsSaveParams {
+  reviewId: string;
+  expectedDigest: string;
+  text: string;
+  enable: boolean;
 }

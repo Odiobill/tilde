@@ -85,13 +85,18 @@ import {
   type PlansPageParams,
   type RuntimePaths,
   type SkillBundle,
+  type SkillDraft,
   type SkillRef,
   type SkillView,
   type SkillsAddRootResult,
   type SkillsDismissResult,
+  type SkillsDraftParams,
   type SkillsListParams,
   type SkillsListResult,
   type SkillsOffersResult,
+  type SkillsPreviewSaveParams,
+  type SkillsPreviewSaveResult,
+  type SkillsSaveParams,
   type SkillsSetEnabledParams,
   type SkillsSetSuggestionsResult,
   type SkillsShowResult,
@@ -181,6 +186,10 @@ import {
   createSkillContext,
   type SkillContext,
 } from './skill-context.js';
+import {
+  createSkillDraftCoordinator,
+  type SkillDraftCoordinator,
+} from './skill-draft.js';
 import {
   createSkillProposalStore,
   type SkillProposalStore,
@@ -372,6 +381,13 @@ export interface TildeEngine {
   listSkillOffers(): Promise<SkillsOffersResult>;
   dismissSkillOffer(submissionId: string): Promise<SkillsDismissResult>;
   setSkillSuggestionsEnabled(enabled: boolean): Promise<SkillsSetSuggestionsResult>;
+  draftSkill(connectionId: string, params: SkillsDraftParams): Promise<SkillDraft>;
+  previewSkillSave(
+    connectionId: string,
+    params: SkillsPreviewSaveParams,
+  ): Promise<SkillsPreviewSaveResult>;
+  saveSkill(connectionId: string, params: SkillsSaveParams): Promise<SkillView>;
+  disposeSkillDraftConnection(connectionId: string): void;
   getSkillRegistry(): SkillRegistry;
   getSkillProposalStore(): SkillProposalStore;
   subscribe(listener: (event: DaemonEvent) => void): () => void;
@@ -801,6 +817,7 @@ export async function createTildeEngine(
   let skillRegistry: SkillRegistry | undefined;
   let skillContext: SkillContext | undefined;
   let skillProposals: SkillProposalStore | undefined;
+  let skillDrafts: SkillDraftCoordinator | undefined;
   const selectedSkillPromptCache = new Map<string, string>();
   let unsubConfigChange: (() => void) | undefined;
   let unsubAuthChange: (() => void) | undefined;
@@ -2691,6 +2708,12 @@ export async function createTildeEngine(
           });
         },
       });
+      skillDrafts = createSkillDraftCoordinator({
+        paths: options.paths,
+        registry: skillRegistry,
+        proposals: skillProposals,
+        contextStore,
+      });
       skillContext = createSkillContext({
         registry: skillRegistry,
         contextStore,
@@ -4578,6 +4601,28 @@ export async function createTildeEngine(
     async setSkillSuggestionsEnabled(enabled: boolean): Promise<SkillsSetSuggestionsResult> {
       assertStarted();
       return skillProposals!.setSuggestionsEnabled(enabled);
+    },
+
+    async draftSkill(connectionId: string, params: SkillsDraftParams): Promise<SkillDraft> {
+      assertStarted();
+      return await skillDrafts!.draft(connectionId, params);
+    },
+
+    async previewSkillSave(
+      connectionId: string,
+      params: SkillsPreviewSaveParams,
+    ): Promise<SkillsPreviewSaveResult> {
+      assertStarted();
+      return await skillDrafts!.previewSave(connectionId, params);
+    },
+
+    async saveSkill(connectionId: string, params: SkillsSaveParams): Promise<SkillView> {
+      assertStarted();
+      return await skillDrafts!.save(connectionId, params);
+    },
+
+    disposeSkillDraftConnection(connectionId: string): void {
+      skillDrafts?.disposeConnection(connectionId);
     },
 
     getSkillRegistry(): SkillRegistry {

@@ -49,9 +49,13 @@ export type CliCommand =
         | 'add-root'
         | 'offers'
         | 'dismiss'
-        | 'suggestions';
+        | 'suggestions'
+        | 'draft';
       target?: string;
       enabled?: boolean;
+      save?: boolean;
+      enable?: boolean;
+      consent?: boolean;
       json?: boolean;
     }
   | { kind: 'daemon'; action: 'start' | 'stop' | 'status' | 'foreground' }
@@ -88,6 +92,7 @@ const SKILLS_ACTIONS = new Set([
   'offers',
   'dismiss',
   'suggestions',
+  'draft',
 ]);
 const ALLOWED_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh']);
 const DAEMON_ACTIONS = new Set(['start', 'stop', 'status', 'foreground']);
@@ -703,6 +708,9 @@ function parseSkills(args: string[]): CliCommand {
   const { values, positionals } = runParseArgs(
     args,
     {
+      save: { type: 'boolean' },
+      enable: { type: 'boolean' },
+      consent: { type: 'boolean' },
       json: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
@@ -720,10 +728,11 @@ function parseSkills(args: string[]): CliCommand {
     | 'add-root'
     | 'offers'
     | 'dismiss'
-    | 'suggestions';
+    | 'suggestions'
+    | 'draft';
   if (!SKILLS_ACTIONS.has(action)) {
     throw new UsageError(
-      `Invalid skills action "${action}": expected list, show, validate, enable, disable, add-root, offers, dismiss, or suggestions`,
+      `Invalid skills action "${action}": expected list, show, validate, enable, disable, add-root, offers, dismiss, suggestions, or draft`,
     );
   }
   const rest = positionals.slice(1);
@@ -760,6 +769,17 @@ function parseSkills(args: string[]): CliCommand {
   }
   if (rest.length > 1) {
     throw new UsageError(`Unexpected argument "${rest[1]}" for skills ${action}`);
+  }
+  if (action === 'draft') {
+    return {
+      kind: 'skills',
+      action: 'draft',
+      target: rest[0]!,
+      save: Boolean(values.save || values.enable),
+      enable: Boolean(values.enable),
+      consent: Boolean(values.consent),
+      json: Boolean(values.json),
+    };
   }
   return {
     kind: 'skills',

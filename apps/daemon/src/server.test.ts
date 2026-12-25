@@ -2702,4 +2702,181 @@ describe('DaemonServer & tilde-agentd IPC', () => {
       await client2.close();
     }
   });
+
+  it('drafts, previews, saves, and enables disk-headroom on client 1 and invokes exact digest from client 2 (M4A.5)', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({
+      defaultProvider: 'local-prov',
+      defaultModel: 'local-prov-model',
+      customProviders: [
+        {
+          id: 'local-prov',
+          name: 'Local',
+          baseUrl: 'http://127.0.0.1:11434/v1',
+          api: 'openai-completions',
+          models: ['local-prov-model'],
+          keyless: true,
+        },
+      ],
+    });
+    const auth = createAuthManager({ paths, config, env: {} });
+    const memory = createMemoryStore(paths.memoryPath);
+
+    const seenSystemPrompts: string[] = [];
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      modelsFactory: async () =>
+        buildFauxModels('local-prov', (ctx) => {
+          seenSystemPrompts.push(JSON.stringify(ctx));
+          return fauxAssistantMessage('Disk headroom verified.');
+        }),
+    });
+    await engine.start();
+
+    const server = createDaemonServer({ paths, engine, config, auth, memory });
+    serversToStop.push(server);
+    await server.start();
+
+    const client1 = await connectRpcClient(paths.socketPath);
+    const client2 = await connectRpcClient(paths.socketPath);
+
+    try {
+      const conv = await client1.call<{ id: string }>('conversations.create', {
+        title: 'Backup disk headroom check',
+        providerId: 'local-prov',
+        modelId: 'local-prov-model',
+      });
+      const ctxView = await client1.call<{ revision: string }>('context.get', {
+        conversationId: conv.id,
+      });
+
+      // Seed a completed verified offer directly via the engine's proposal store for the conversation
+      const now = new Date().toISOString();
+      await engine.getSkillProposalStore().offerSkill(
+        {
+          taskKey: `${conv.id}:sub-synthetic-1`,
+          conversationId: conv.id,
+          submissionId: 'sub-synthetic-1',
+          title: 'Backup disk headroom check',
+          state: 'completed',
+          needsAttention: false,
+          planIds: [],
+          outcomeState: 'known',
+          revision: 'task:syn1',
+          actions: [],
+          updatedAt: now,
+          completedAt: now,
+        },
+        true,
+        { evidenceIds: ['act-df-1'] },
+      );
+
+      // Client 1 drafts -> edits -> previews -> saves & enables
+      const draft = await client1.call<{ reviewId: string; text: string }>('skills.draft', {
+        submissionId: 'sub-synthetic-1',
+        evidenceIds: ['act-df-1'],
+        contextRevision: ctxView.revision,
+      });
+
+      const finalText = [
+        '---',
+        'name: disk-headroom',
+        'description: Check whether the selected filesystem has room for a backup.',
+        '---',
+        '',
+        'DISK_HEADROOM_APPROVED_PROCEDURE_V1',
+        'Ask for the mount point and expected backup size.',
+      ].join('\n');
+
+      const preview = await client1.call<{ reviewId: string; expectedDigest: string; valid: boolean }>(
+        'skills.previewSave',
+        { reviewId: draft.reviewId, text: finalText },
+      );
+      assert.equal(preview.valid, true);
+
+      // Client 2 cannot hijack client 1's reviewId
+      await assert.rejects(
+        () =>
+          client2.call('skills.save', {
+            reviewId: draft.reviewId,
+            expectedDigest: preview.expectedDigest,
+            text: finalText,
+            enable: true,
+          }),
+        RpcError,
+      );
+
+      const saved = await client1.call<{ id: string; digest: string; enabled: boolean; state: string }>(
+        'skills.save',
+        {
+          reviewId: draft.reviewId,
+          expectedDigest: preview.expectedDigest,
+          text: finalText,
+          enable: true,
+        },
+      );
+      assert.equal(saved.enabled, true);
+      assert.equal(saved.state, 'enabled');
+
+      // Client 2 discovers and invokes the exact approved skill revision in a fresh chat
+      const listed2 = await client2.call<{ items: Array<{ id: string; digest: string; name: string; enabled: boolean }> }>(
+        'skills.list',
+        {},
+      );
+      const found2 = listed2.items.find((s) => s.name === 'disk-headroom')!;
+      assert.ok(found2);
+      assert.equal(found2.id, saved.id);
+      assert.equal(found2.digest, saved.digest);
+      assert.equal(found2.enabled, true);
+
+      const conv2 = await client2.call<{ id: string }>('conversations.create', {
+        title: 'Second device check',
+        providerId: 'local-prov',
+        modelId: 'local-prov-model',
+      });
+      const ctx2 = await client2.call<{ revision: string }>('context.get', {
+        conversationId: conv2.id,
+      });
+      await client2.call('events.subscribe', { conversationId: conv2.id });
+      const skillActivities: Array<{ digest?: string; name?: string }> = [];
+      const done2 = new Promise<void>((resolve, reject) => {
+        const unsub = engine.subscribe((ev) => {
+          if (ev.type === 'activity_completed' && ev.conversationId === conv2.id && ev.activity.skillInvocation) {
+            skillActivities.push({
+              name: ev.activity.skillInvocation.name,
+              digest: ev.activity.skillInvocation.digest,
+            });
+          }
+          if (ev.type === 'run_completed' && ev.conversationId === conv2.id) {
+            unsub();
+            resolve();
+          } else if (ev.type === 'run_failed' && ev.conversationId === conv2.id) {
+            unsub();
+            reject(new Error(ev.error));
+          }
+        });
+      });
+
+      await client2.call('conversations.send', {
+        conversationId: conv2.id,
+        content: 'Check /var for 25 GiB backup',
+        requestId: 'req-c2-skill',
+        contextRevision: ctx2.revision,
+        skill: { id: found2.id, digest: found2.digest },
+      });
+      await done2;
+
+      assert.ok(seenSystemPrompts.some((p) => p.includes('DISK_HEADROOM_APPROVED_PROCEDURE_V1')));
+      assert.deepEqual(skillActivities, [{ name: 'disk-headroom', digest: saved.digest }]);
+    } finally {
+      await client1.close();
+      await client2.close();
+      await engine.close();
+    }
+  });
 });

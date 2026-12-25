@@ -205,4 +205,104 @@ describe('tilde skills CLI', () => {
       await fs.rm(root, { recursive: true, force: true });
     }
   });
+
+  it('supports terminal draft, previewSave, and explicit save disabled/enabled (M4A.5)', async () => {
+    const { root, paths, env } = await makeTempPaths();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const getStdout = captureStream(stdout);
+    const calls: Array<{ method: string; params: unknown }> = [];
+
+    const makeFake = () => {
+      const fake = new FakeDaemonClient();
+      fake.respond('skills.offers', () => ({
+        suggestionsEnabled: true,
+        offers: [
+          {
+            submissionId: 'sub-12',
+            conversationId: '4',
+            sourceTitle: 'Disk check',
+            reason: 'Verified diagnostic check.',
+            evidenceIds: ['act-1'],
+            status: 'offered' as const,
+            createdAt: '2026-12-25T09:00:00.000Z',
+          },
+        ],
+      }));
+      fake.respond('context.get', () => ({
+        conversationId: '4',
+        revision: 'ctx:4:1',
+        destination: { providerId: 'local', modelId: 'qwen3:8b', endpointId: 'ep1' },
+        memory: true,
+        skills: true,
+      }));
+      fake.respond('skills.draft', (params) => {
+        calls.push({ method: 'skills.draft', params });
+        return {
+          reviewId: 'rev-1',
+          submissionId: 'sub-12',
+          conversationId: '4',
+          destination: { providerId: 'local', modelId: 'qwen3:8b', endpointId: 'ep1' },
+          usageNotice: 'No model request made yet.',
+          sanitizedEvidence: [{ id: 'act-1', summary: 'Checked mount space.' }],
+          name: 'disk-headroom',
+          description: 'Check disk room.',
+          assumptions: 'Linux host with df.',
+          instructions: 'Compare available space.',
+          checks: 'Verify exit code 0.',
+          text: '---\nname: disk-headroom\ndescription: Check disk room.\n---\n\nCompare available space.\n',
+          expectedDigest: 'sha256:draft1',
+          provenance: {
+            sourceConversationId: '4',
+            sourceSubmissionId: 'sub-12',
+            evidenceIds: ['act-1'],
+            draftedAt: '2026-12-25T09:00:00.000Z',
+          },
+          valid: true,
+          errors: [],
+          warnings: [],
+          requiresConsent: false,
+          modelInvoked: false,
+          expiresAt: '2026-12-25T09:30:00.000Z',
+        };
+      });
+      fake.respond('skills.previewSave', (params) => {
+        calls.push({ method: 'skills.previewSave', params });
+        return {
+          reviewId: 'rev-1',
+          expectedDigest: 'sha256:draft1',
+          name: 'disk-headroom',
+          valid: true,
+          errors: [],
+          warnings: [],
+          isReplacement: false,
+        };
+      });
+      fake.respond('skills.save', (params) => {
+        calls.push({ method: 'skills.save', params });
+        return makeSkillView({ enabled: false, state: 'disabled' });
+      });
+      return fake;
+    };
+
+    const ctx = createCliContext({
+      env: { ...env, NO_COLOR: '1' },
+      paths,
+      stdout,
+      stderr,
+      connect: async () => makeFake(),
+    });
+
+    try {
+      assert.equal(await runCli(['skills', 'draft', 'sub-12', '--save'], ctx), ExitCode.Ok);
+      assert.match(getStdout(), /disk-headroom/);
+      assert.deepEqual(
+        calls.map((c) => c.method),
+        ['skills.draft', 'skills.previewSave', 'skills.save'],
+      );
+      assert.equal((calls[2]!.params as { enable: boolean }).enable, false);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
 });

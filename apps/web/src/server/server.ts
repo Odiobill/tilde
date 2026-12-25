@@ -194,6 +194,15 @@ function collectSensitiveRpcInputs(method: TildeRpcMethod, params: unknown): {
   if (method === 'drafts.save' && typeof params.text === 'string' && params.text.length > 0) {
     return { credentials: [], messageOnly: [params.text] };
   }
+  if (method === 'skills.previewSave' || method === 'skills.save') {
+    const credentials =
+      typeof params.reviewId === 'string' && params.reviewId.length > 0
+        ? [params.reviewId]
+        : [];
+    const messageOnly =
+      typeof params.text === 'string' && params.text.length > 0 ? [params.text] : [];
+    return { credentials, messageOnly };
+  }
   return { credentials: [], messageOnly: [] };
 }
 

@@ -2267,3 +2267,194 @@ it('shows one quiet skill suggestion banner on skill_offer event and persists di
   assert.deepEqual(dismissed, ['sub-offer-1']);
   assert.equal(root.querySelectorAll('[data-skill-offer-id]').length, 0);
 });
+
+it('opens Web skill editor on Review draft, revalidates edits via previewSave, and distinguishes Discard vs Save disabled vs Save & enable (M4A.5)', async (t) => {
+  const { mountTildeWebApp } = await import('../client/main.js');
+  const mountDoc = createFakeDocument();
+  const root = mountDoc.createElement('div');
+  root.setAttribute('id', 'app');
+  mountDoc.body.appendChild(root);
+  const win = {
+    matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
+    location: { hash: '', host: '127.0.0.1:8787', origin: 'http://127.0.0.1:8787' },
+    localStorage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+  } as unknown as Window;
+
+  const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const transport = {
+    status: () => 'connected' as const,
+    onStatus: (fn: (s: 'connected') => void) => {
+      fn('connected');
+      return () => undefined;
+    },
+    onEvent: () => () => undefined,
+    session: async () => ({ mode: 'local', phase: 'local', stableUrl: false }),
+    sessionAction: async () => undefined,
+    devices: async () => ({ currentId: '', devices: [] }),
+    revokeDevice: async () => undefined,
+    connect: () => undefined,
+    close: () => undefined,
+    setVisible: () => undefined,
+    call: async (method: string, params: Record<string, unknown>) => {
+      rpcCalls.push({ method, params });
+      if (method === 'health') {
+        return {
+          ok: true,
+          pid: 1,
+          version: '0.3.0',
+          capabilities: ['workspace.pages', 'history.pages', 'context.policy', 'skills.local'],
+        };
+      }
+      if (method === 'events.subscribe') return { ok: true, subscribed: true };
+      if (method === 'config.get') return { defaultProvider: 'local', defaultModel: 'qwen3:8b' };
+      if (method === 'profile.get') {
+        return {
+          hostname: 'box',
+          distro: { id: 'debian', name: 'Debian', version: '12', prettyName: 'Debian 12' },
+          kernel: '6.1',
+          arch: 'x86_64',
+          initSystem: 'systemd',
+          systemdUserActive: false,
+          packageManagers: ['apt'],
+          session: { sessionType: 'tty' },
+          shell: '/bin/bash',
+          cpuModel: 'CPU',
+          cpuCores: 4,
+          memoryGb: 8,
+          gpus: [],
+          collectedAt: '2026-12-25T09:00:00.000Z',
+        };
+      }
+      if (method === 'auth.listProviders') {
+        return [{ providerId: 'local', name: 'Local', kind: 'custom', configured: true, models: ['qwen3:8b'] }];
+      }
+      if (method === 'auth.detectPi') return { found: false, providers: [] };
+      if (method === 'memory.get') return { content: '', revision: 'mem:0' };
+      if (method === 'conversations.page') return { items: [], revision: '1' };
+      if (method === 'tasks.page') return { items: [], revision: '1' };
+      if (method === 'skills.list') return { items: [], total: 0, roots: [] };
+      if (method === 'skills.offers') {
+        return {
+          suggestionsEnabled: true,
+          offers: [
+            {
+              submissionId: 'sub-edit-1',
+              conversationId: '20',
+              sourceTitle: 'Backup disk headroom',
+              reason: 'Verified diagnostic check succeeded.',
+              evidenceIds: ['act-1'],
+              status: 'offered',
+              createdAt: '2026-12-25T09:05:00.000Z',
+            },
+          ],
+        };
+      }
+      if (method === 'context.get') {
+        return {
+          conversationId: '20',
+          revision: 'ctx:20:1',
+          destination: { providerId: 'local', modelId: 'qwen3:8b', endpointId: 'ep1' },
+          memory: true,
+          skills: true,
+        };
+      }
+      if (method === 'skills.draft') {
+        return {
+          reviewId: 'rev-web-1',
+          submissionId: 'sub-edit-1',
+          conversationId: '20',
+          destination: { providerId: 'local', modelId: 'qwen3:8b', endpointId: 'ep1' },
+          usageNotice: 'Local sanitized draft.',
+          sanitizedEvidence: [{ id: 'act-1', summary: 'Checked filesystem space.' }],
+          name: 'disk-headroom',
+          description: 'Check disk headroom.',
+          assumptions: 'Linux host',
+          instructions: 'Compare available space.',
+          checks: 'Verify mount point.',
+          text: '---\nname: disk-headroom\ndescription: Check disk headroom.\n---\n\nCompare available space.\n',
+          expectedDigest: 'sha256:web1',
+          provenance: {
+            sourceConversationId: '20',
+            sourceSubmissionId: 'sub-edit-1',
+            evidenceIds: ['act-1'],
+            draftedAt: '2026-12-25T09:05:00.000Z',
+          },
+          valid: true,
+          errors: [],
+          warnings: [],
+          requiresConsent: false,
+          modelInvoked: false,
+          expiresAt: '2026-12-25T09:35:00.000Z',
+        };
+      }
+      if (method === 'skills.previewSave') {
+        return {
+          reviewId: 'rev-web-1',
+          expectedDigest: 'sha256:web2',
+          name: 'disk-headroom',
+          valid: true,
+          errors: [],
+          warnings: [],
+          isReplacement: false,
+        };
+      }
+      if (method === 'skills.save') {
+        return {
+          id: 'skill_web_1',
+          digest: 'sha256:web2',
+          name: 'disk-headroom',
+          description: 'Check disk headroom.',
+          source: 'tilde/disk-headroom',
+          sourceKind: 'tilde',
+          state: params.enable ? 'enabled' : 'disabled',
+          enabled: Boolean(params.enable),
+          revision: 'skill:skill_web_1:1',
+          references: [],
+          warnings: [],
+          errors: [],
+        };
+      }
+      return {};
+    },
+  };
+
+  const app = mountTildeWebApp({
+    doc: mountDoc.asDocument(),
+    win,
+    transport: transport as unknown as import('../client/transport.js').TildeTransport,
+  });
+  t.after(() => app.destroy());
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  const reviewBtn = root.querySelector('[data-action="review-skill-draft"]')!;
+  assert.ok(reviewBtn);
+  reviewBtn.dispatchEvent(new FakeEvent('click'));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  // Verify editor modal opened with all 3 distinct action buttons
+  assert.ok(root.querySelector('[data-action="skill-editor-discard"]'));
+  assert.ok(root.querySelector('[data-action="skill-editor-save-disabled"]'));
+  assert.ok(root.querySelector('[data-action="skill-editor-save-enable"]'));
+
+  // Edit instructions and revalidate
+  const instrInput = root.querySelector('[data-field="skill-draft-instructions"]')!;
+  instrInput.value = 'Ask for mount point and planned backup size.';
+  instrInput.dispatchEvent(new FakeEvent('input'));
+  root.querySelector('[data-action="skill-editor-revalidate"]')!.dispatchEvent(new FakeEvent('click'));
+  await new Promise((r) => setImmediate(r));
+
+  assert.ok(rpcCalls.some((c) => c.method === 'skills.previewSave'));
+
+  // Save disabled
+  root.querySelector('[data-action="skill-editor-save-disabled"]')!.dispatchEvent(new FakeEvent('click'));
+  await new Promise((r) => setImmediate(r));
+
+  const saveCall = rpcCalls.find((c) => c.method === 'skills.save');
+  assert.ok(saveCall);
+  assert.equal(saveCall.params.enable, false);
+  assert.equal(saveCall.params.expectedDigest, 'sha256:web2');
+});

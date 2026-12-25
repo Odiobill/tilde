@@ -58,6 +58,11 @@ import {
   type MemoryConflictState,
   type MemoryUpdateNotice,
 } from './views/memory.js';
+import {
+  composeSkillMarkdown,
+  renderSkillEditorModal,
+  type SkillEditorState,
+} from './views/skill-editor.js';
 import { renderSkillOfferBanner } from './views/skills.js';
 import { renderSettingsDrawer, type NotificationPermissionState } from './views/settings.js';
 
@@ -698,6 +703,9 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
   let skillsPreview: SkillsShowResult | undefined;
   let skillOffers: SkillOffer[] = [];
   let skillSuggestionsEnabled = true;
+  let skillEditorState: SkillEditorState | undefined;
+  const skillEditorSlot = el(doc, 'div', { className: 'slot-skill-editor' });
+  mountRoot.appendChild(skillEditorSlot);
   let contextReview: ContextReviewModel | undefined;
   const contextReviewSlot = el(doc, 'div', { className: 'slot-context-review' });
   mountRoot.appendChild(contextReviewSlot);
@@ -1407,6 +1415,157 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
           conversationId,
           error: errorMessage(err),
         });
+      }
+    }
+  };
+
+  const renderSkillEditorSlot = (): void => {
+    if (destroyed) return;
+    clearElement(skillEditorSlot);
+    if (!skillEditorState) return;
+    const current = skillEditorState;
+    skillEditorSlot.appendChild(
+      renderSkillEditorModal(doc, current, {
+        onFieldChange: (field, value) => {
+          if (!skillEditorState) return;
+          skillEditorState = {
+            ...skillEditorState,
+            [field]: value,
+            dirty: true,
+            errorMessage: undefined,
+          };
+        },
+        onConsentDraft: () => {
+          if (!skillEditorState) return;
+          const activeDraft = skillEditorState.draft;
+          void openSkillDraftReview(
+            {
+              submissionId: activeDraft.submissionId,
+              conversationId: activeDraft.conversationId,
+              sourceTitle: activeDraft.name,
+              reason: '',
+              evidenceIds: activeDraft.provenance.evidenceIds,
+              status: 'offered',
+              createdAt: activeDraft.provenance.draftedAt,
+            },
+            true,
+          );
+        },
+        onRevalidate: () => {
+          if (!skillEditorState) return;
+          const text = composeSkillMarkdown(skillEditorState);
+          skillEditorState = { ...skillEditorState, saving: true, errorMessage: undefined };
+          renderSkillEditorSlot();
+          void transport
+            .call('skills.previewSave', {
+              reviewId: skillEditorState.draft.reviewId,
+              text,
+            })
+            .then((preview) => {
+              if (destroyed || !skillEditorState) return;
+              skillEditorState = {
+                ...skillEditorState,
+                expectedDigest: preview.expectedDigest,
+                valid: preview.valid,
+                dirty: false,
+                isReplacement: preview.isReplacement,
+                diff: preview.diff,
+                errors: preview.errors,
+                warnings: preview.warnings,
+                saving: false,
+              };
+              renderSkillEditorSlot();
+            })
+            .catch((err: unknown) => {
+              if (destroyed || !skillEditorState) return;
+              skillEditorState = {
+                ...skillEditorState,
+                saving: false,
+                errorMessage: errorMessage(err),
+              };
+              renderSkillEditorSlot();
+            });
+        },
+        onSave: (enable) => {
+          if (!skillEditorState) return;
+          const text = composeSkillMarkdown(skillEditorState);
+          const { reviewId, submissionId } = skillEditorState.draft;
+          const expectedDigest = skillEditorState.expectedDigest;
+          skillEditorState = { ...skillEditorState, saving: true, errorMessage: undefined };
+          renderSkillEditorSlot();
+          void transport
+            .call('skills.save', {
+              reviewId,
+              expectedDigest,
+              text,
+              enable,
+            })
+            .then((saved) => {
+              if (destroyed) return;
+              skillEditorState = undefined;
+              skillOffers = skillOffers.filter((o) => o.submissionId !== submissionId);
+              const existingIdx = skillsItems.findIndex((s) => s.id === saved.id);
+              skillsItems =
+                existingIdx >= 0
+                  ? skillsItems.map((s) => (s.id === saved.id ? saved : s))
+                  : [...skillsItems, saved];
+              persistentComposerRef?.setEnabledSkills(skillsItems);
+              renderSkillEditorSlot();
+              renderWorkspaceSlot(store.getState());
+              if (store.getState().settingsOpen) {
+                renderSettingsSlot(store.getState());
+              }
+            })
+            .catch((err: unknown) => {
+              if (destroyed || !skillEditorState) return;
+              skillEditorState = {
+                ...skillEditorState,
+                saving: false,
+                errorMessage: errorMessage(err),
+              };
+              renderSkillEditorSlot();
+            });
+        },
+        onDiscard: () => {
+          skillEditorState = undefined;
+          renderSkillEditorSlot();
+        },
+      }),
+    );
+  };
+
+  const openSkillDraftReview = async (offer: SkillOffer, consent = false): Promise<void> => {
+    try {
+      const ctxView = await transport.call('context.get', {
+        conversationId: offer.conversationId,
+      });
+      if (destroyed) return;
+      const draft = await transport.call('skills.draft', {
+        submissionId: offer.submissionId,
+        evidenceIds: offer.evidenceIds,
+        contextRevision: ctxView.revision,
+        ...(consent ? { consent: true } : {}),
+      });
+      if (destroyed) return;
+      skillEditorState = {
+        draft,
+        name: draft.name,
+        description: draft.description,
+        assumptions: draft.assumptions,
+        instructions: draft.instructions,
+        checks: draft.checks,
+        expectedDigest: draft.expectedDigest,
+        valid: draft.valid,
+        dirty: false,
+        isReplacement: false,
+        errors: draft.errors,
+        warnings: draft.warnings,
+        saving: false,
+      };
+      renderSkillEditorSlot();
+    } catch (err) {
+      if (!destroyed) {
+        store.dispatch({ type: 'run_error_set', error: errorMessage(err) });
       }
     }
   };
@@ -2194,9 +2353,8 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
     if (visibleOffer) {
       bannerSlot.appendChild(
         renderSkillOfferBanner(doc, visibleOffer, {
-          onReviewDraft: () => {
-            section = 'Skills';
-            store.dispatch({ type: 'settings_set', open: true });
+          onReviewDraft: (offer) => {
+            void openSkillDraftReview(offer, false);
           },
           onDismiss: (submissionId) => {
             skillOffers = skillOffers.filter((o) => o.submissionId !== submissionId);

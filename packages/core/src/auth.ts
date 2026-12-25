@@ -95,6 +95,37 @@ export function redactSecrets(text: string, secrets: Iterable<string>): string {
   return text.replace(pattern, () => '[REDACTED]');
 }
 
+const SECRET_DETECTION_RULES: ReadonlyArray<{ label: string; pattern: RegExp }> = [
+  { label: 'API key', pattern: /\bsk-[A-Za-z0-9_-]{12,}\b/g },
+  { label: 'GitHub token', pattern: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g },
+  { label: 'Slack token', pattern: /\bxox[baprs]-[A-Za-z0-9-]{12,}\b/g },
+  { label: 'AWS access key', pattern: /\bAKIA[0-9A-Z]{16}\b/g },
+  { label: 'Bearer token', pattern: /\bBearer\s+[A-Za-z0-9._~+/-]{12,}=*\b/gi },
+  { label: 'Private key block', pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/g },
+  {
+    label: 'Credential assignment',
+    pattern: /\b(?:api[_-]?key|secret|password|passwd|access[_-]?token|refresh[_-]?token|auth[_-]?token)\s*[:=]\s*['"]?[A-Za-z0-9._~/+=-]{8,}['"]?/gi,
+  },
+];
+
+/**
+ * Scans text for embedded API keys, bearer tokens, private keys, and credential assignments.
+ * Returns human-readable category labels (never echoing the detected secret value).
+ */
+export function detectSecretPatterns(text: string): string[] {
+  if (!text) {
+    return [];
+  }
+  const found: string[] = [];
+  for (const rule of SECRET_DETECTION_RULES) {
+    rule.pattern.lastIndex = 0;
+    if (rule.pattern.test(text)) {
+      found.push(rule.label);
+    }
+  }
+  return found;
+}
+
 function expandHomePath(filePath: string, homeDir: string): string {
   if (filePath === '~') {
     return homeDir;
