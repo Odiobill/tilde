@@ -11,6 +11,7 @@ export interface RuntimePaths {
   runsDir: string;
   configDir: string;
   configPath: string;
+  skillsDir: string;
   workspaceManifestPath: string;
   defaultPiAuthPath: string;
   socketDir: string;
@@ -73,6 +74,7 @@ export function resolveRuntimePaths(
     runsDir: path.join(dataDir, 'runs'),
     configDir,
     configPath: path.join(configDir, 'config.json'),
+    skillsDir: path.join(configDir, 'skills'),
     workspaceManifestPath: path.join(configDir, 'workspace-manifest.json'),
     defaultPiAuthPath: path.join(homeDir, '.pi', 'agent', 'auth.json'),
     socketDir,

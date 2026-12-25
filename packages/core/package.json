@@ -25,6 +25,7 @@
     "@earendil-works/pi-durable": "^1.10.0",
     "@tilde/linux": "*",
     "@tilde/protocol": "*",
-    "typebox": "^1.4.10"
+    "typebox": "^1.4.10",
+    "yaml": "2.9.1"
   }
 }

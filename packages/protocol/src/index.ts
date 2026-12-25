@@ -124,6 +124,25 @@ export {
   type WorkspaceMigrationPhase,
   type WorkspaceStatusInfo,
 } from './workspace.js';
+export {
+  MAX_SKILL_CATALOG_BYTES,
+  MAX_SKILL_DEPTH,
+  MAX_SKILL_DESCRIPTION_LENGTH,
+  MAX_SKILL_FILES,
+  MAX_SKILL_LOADS_PER_TURN,
+  MAX_SKILL_MAIN_BYTES,
+  MAX_SKILL_NAME_LENGTH,
+  MAX_SKILL_REFERENCES_BYTES,
+  type SkillBundle,
+  type SkillError,
+  type SkillRef,
+  type SkillReferenceFile,
+  type SkillReferenceSummary,
+  type SkillSourceKind,
+  type SkillState,
+  type SkillView,
+  type SkillWarning,
+} from './skills.js';
 export type {
   ActivityItem,
   ConnectionEvent,

@@ -157,3 +157,19 @@ export {
   type SubmissionCoordinator,
   type SubmissionLookupResult,
 } from './submissions.js';
+export {
+  SkillFileError,
+  computeSkillDigest,
+  computeSkillId,
+  isSafeReferenceRelativePath,
+  isValidSkillName,
+  readSkill,
+  readSkillForInspection,
+  scanSkills,
+  validateExternalRootPath,
+  validateSkillDocument,
+  type ParsedSkillDocument,
+  type ScanSkillsOptions,
+  type SkillFileAccessHook,
+  type SkillFileErrorCode,
+} from './skill-files.js';

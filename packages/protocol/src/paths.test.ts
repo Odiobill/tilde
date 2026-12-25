@@ -42,6 +42,7 @@ describe('resolveRuntimePaths', () => {
       runsDir: '/var/lib/custom-data/tilde/runs',
       configDir: '/etc/custom-config/tilde',
       configPath: '/etc/custom-config/tilde/config.json',
+      skillsDir: '/etc/custom-config/tilde/skills',
       workspaceManifestPath: '/etc/custom-config/tilde/workspace-manifest.json',
       defaultPiAuthPath: '/home/tester/.pi/agent/auth.json',
       socketDir: '/run/user/1234/tilde',
