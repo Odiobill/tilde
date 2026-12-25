@@ -311,6 +311,10 @@ export interface TildeEngine {
     params: ExportsPageParams,
     options?: { maxChunkBytes?: number },
   ): Promise<ExportsPageResult>;
+  /**
+   * @deprecated Legacy ungated send helper retained only for internal unit tests.
+   * Use `admitSend()` with a reviewed `contextRevision` and `requestId`.
+   */
   sendMessage(
     conversationId: string,
     content: string,
@@ -2064,6 +2068,7 @@ export async function createTildeEngine(
         if (ensured.revision !== params.expectedRevision) {
           throw new ContextRevisionConflictError(
             `Expected context revision "${params.expectedRevision}" does not match current "${ensured.revision}"`,
+            ensured.revision,
           );
         }
 
@@ -2084,36 +2089,35 @@ export async function createTildeEngine(
           );
         }
 
-        // Compute bounded history revision and disclosure categories.
-        let lastEntryId = 0;
+        // Compute O(1)-bounded history revision and disclosure categories using a single descending page.
+        const page = await activeHarness.commit(
+          async (tx) =>
+            await tx.scanEntries(
+              { conversationId: piId, order: 'descending' },
+              SCAN_PAGE_SIZE,
+              undefined,
+            ),
+          BACKGROUND_CONTEXT,
+        );
+        const lastEntryId =
+          page.items.length > 0 && Number.isFinite(Number(page.items[0]!.id))
+            ? Number(page.items[0]!.id)
+            : 0;
         let messageCount = 0;
         let hasToolResults = false;
-        let cursor: Record<string, never> | undefined;
-        do {
-          const page = await activeHarness.commit(
-            async (tx) =>
-              await tx.scanEntries(
-                { conversationId: piId, order: 'ascending' },
-                SCAN_PAGE_SIZE,
-                cursor,
-              ),
-            BACKGROUND_CONTEXT,
-          );
-          for (const entry of page.items) {
-            const numId = Number(entry.id);
-            if (Number.isFinite(numId) && numId > lastEntryId) {
-              lastEntryId = numId;
-            }
-            if (entry.kind === UserEntry.kind || entry.kind === AssistantEntry.kind) {
-              messageCount += 1;
-            } else if (entry.kind === ToolResultEntry.kind) {
-              hasToolResults = true;
-            }
+        for (const entry of page.items) {
+          if (entry.kind === UserEntry.kind || entry.kind === AssistantEntry.kind) {
+            messageCount += 1;
+          } else if (entry.kind === ToolResultEntry.kind) {
+            hasToolResults = true;
           }
-          cursor = page.next as Record<string, never> | undefined;
-        } while (cursor !== undefined);
+        }
+        // If history spans beyond the bounded page, conservatively disclose tool_results rather than scanning all entries.
+        if (page.next !== undefined) {
+          hasToolResults = true;
+        }
 
-        const historyRevision = `hist:${params.conversationId}:${lastEntryId}:${messageCount}`;
+        const historyRevision = `hist:${params.conversationId}:${lastEntryId}`;
 
         const categories: ModelSwitchDisclosureCategory[] = ['machine_profile'];
         if (messageCount > 0) {
@@ -2191,32 +2195,21 @@ export async function createTildeEngine(
           );
         }
 
-        // Recompute history revision under serialization to catch any concurrent message arrival.
-        let lastEntryId = 0;
-        let messageCount = 0;
-        let cursor: Record<string, never> | undefined;
-        do {
-          const page = await activeHarness.commit(
-            async (tx) =>
-              await tx.scanEntries(
-                { conversationId: piId, order: 'ascending' },
-                SCAN_PAGE_SIZE,
-                cursor,
-              ),
-            BACKGROUND_CONTEXT,
-          );
-          for (const entry of page.items) {
-            const numId = Number(entry.id);
-            if (Number.isFinite(numId) && numId > lastEntryId) {
-              lastEntryId = numId;
-            }
-            if (entry.kind === UserEntry.kind || entry.kind === AssistantEntry.kind) {
-              messageCount += 1;
-            }
-          }
-          cursor = page.next as Record<string, never> | undefined;
-        } while (cursor !== undefined);
-        const liveHistoryRevision = `hist:${input.conversationId}:${lastEntryId}:${messageCount}`;
+        // Recompute latest entry ID in O(1) under serialization to catch any concurrent message arrival.
+        const latestPage = await activeHarness.commit(
+          async (tx) =>
+            await tx.scanEntries(
+              { conversationId: piId, order: 'descending' },
+              1,
+              undefined,
+            ),
+          BACKGROUND_CONTEXT,
+        );
+        const lastEntryId =
+          latestPage.items.length > 0 && Number.isFinite(Number(latestPage.items[0]!.id))
+            ? Number(latestPage.items[0]!.id)
+            : 0;
+        const liveHistoryRevision = `hist:${input.conversationId}:${lastEntryId}`;
         if (liveHistoryRevision !== input.historyRevision) {
           throw new ConfirmationRequiredError(
             'Conversation history changed since switch preview; review again before committing',
@@ -3766,6 +3759,7 @@ export async function createTildeEngine(
         ) {
           throw new ContextRevisionConflictError(
             `Expected context revision "${sendOptions.contextRevision}" does not match current "${currentContextRevision}"`,
+            currentContextRevision,
           );
         }
 

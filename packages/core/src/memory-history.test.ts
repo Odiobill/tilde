@@ -279,4 +279,31 @@ describe('MemoryJournal (M3.1)', () => {
       workspace.close();
     }
   });
+
+  it('prunes contiguous history without leaving gaps behind oversized entries (M3 minor #1)', async () => {
+    const { paths } = await makeFixture();
+    const workspace = openWorkspace(paths);
+    const memory = createMemoryStore(paths.memoryPath);
+    const journal = createMemoryJournal({
+      workspace,
+      memory,
+      maxHistoryCount: 20,
+      maxHistoryBytes: 100,
+    });
+    try {
+      const init = await journal.readNotes();
+      const rev1 = await journal.writeNotes('small-1\n', init.revision, 'user');
+      const rev2 = await journal.writeNotes('small-2\n', rev1, 'user');
+      // Larger than remaining budget (80 B + 40 B > 100 B), then a newer small write (20 B).
+      const rev3 = await journal.writeNotes('x'.repeat(90), rev2, 'user');
+      const rev4 = await journal.writeNotes('newest-small\n', rev3, 'user');
+
+      const history = await journal.listHistory();
+      const revs = history.map((h) => h.revision);
+      // rev4 fits (13 B); rev3 (90 B) exceeds 100 B budget, so pruning must stop and drop rev3 AND older rev2/rev1 (no gap!).
+      assert.deepEqual(revs, [rev4]);
+    } finally {
+      workspace.close();
+    }
+  });
 });

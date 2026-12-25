@@ -105,10 +105,13 @@ export async function runMemory(
     }
 
     if (cmd.action === 'clear') {
-      const current = await client.call('memory.get', undefined);
+      const expectedRevision =
+        cmd.expectedRevision ??
+        (await client.call('memory.get', undefined)).revision ??
+        'mem:legacy:0';
       const res = await client.call('memory.set', {
         content: '',
-        expectedRevision: current.revision ?? 'mem:legacy:0',
+        expectedRevision,
       });
       ctx.stdout.write(
         `${ctx.style.sage('✓')} Cleared current memory.md (${res.revision}). Retained history remains available for undo; existing backups are unchanged.\n`,
@@ -117,10 +120,13 @@ export async function runMemory(
     }
 
     if (cmd.action === 'undo') {
-      const current = await client.call('memory.get', undefined);
+      const expectedRevision =
+        cmd.expectedRevision ??
+        (await client.call('memory.get', undefined)).revision ??
+        'mem:legacy:0';
       const res = await client.call('memory.undo', {
         targetRevision: cmd.revision!,
-        expectedRevision: current.revision ?? 'mem:legacy:0',
+        expectedRevision,
       });
       ctx.stdout.write(
         `${ctx.style.sage('✓')} Restored memory.md to revision ${cmd.revision} as new revision ${res.revision}.\n`,

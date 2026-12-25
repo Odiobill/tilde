@@ -132,9 +132,15 @@ function validateProfileInput(profile: ModelProfileInput): {
     );
   }
   const name = profile.name.trim();
-  if (name.length === 0 || name.length > MAX_PROFILE_NAME_CHARS || name.includes('\0')) {
+  if (
+    name.length === 0 ||
+    name.length > MAX_PROFILE_NAME_CHARS ||
+    // Reject ASCII control characters (including NUL, CR, LF, ESC/ANSI) and DEL.
+    // eslint-disable-next-line no-control-regex
+    /[\x00-\x1f\x7f]/.test(name)
+  ) {
     throw new InvalidModelProfileError(
-      `Model profile name must be 1-${MAX_PROFILE_NAME_CHARS} printable characters`,
+      `Model profile name must be 1-${MAX_PROFILE_NAME_CHARS} printable single-line characters`,
     );
   }
   const providerId = profile.providerId.trim();

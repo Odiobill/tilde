@@ -76,7 +76,7 @@ export class MemoryOverlay implements Component {
     }
     if (input === 'u' && revisions.length > 0) {
       const selected = revisions[this.selectedIndex];
-      if (selected && this.data.memory.revision) {
+      if (selected && !selected.isCurrent && this.data.memory.revision) {
         this.callbacks.onUndo(selected.revision, this.data.memory.revision);
       }
       return;
@@ -160,7 +160,14 @@ export class MemoryOverlay implements Component {
     if (this.data.revisions.length === 0) {
       lines.push(clampToWidth(t.fg.muted('  (no retained revisions)'), width));
     } else {
-      for (let i = 0; i < Math.min(this.data.revisions.length, 8); i++) {
+      const windowSize = 8;
+      const total = this.data.revisions.length;
+      const start = Math.max(
+        0,
+        Math.min(this.selectedIndex - windowSize + 1, total - windowSize),
+      );
+      const end = Math.min(total, start + windowSize);
+      for (let i = start; i < end; i++) {
         const rev = this.data.revisions[i]!;
         const cursor = i === this.selectedIndex ? t.fg.accent('▸') : ' ';
         const currentTag = rev.isCurrent ? ' [current]' : '';
@@ -169,6 +176,11 @@ export class MemoryOverlay implements Component {
             `${cursor} ${rev.revision} · ${rev.origin} · ${rev.observedAt} (${rev.byteLength} B)${currentTag}`,
             width,
           ),
+        );
+      }
+      if (total > windowSize) {
+        lines.push(
+          clampToWidth(t.fg.muted(`  Showing ${start + 1}–${end} of ${total} revisions`), width),
         );
       }
     }

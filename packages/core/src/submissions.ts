@@ -22,10 +22,14 @@ export class RequestUncertainError extends Error {
 
 export class ContextRevisionConflictError extends Error {
   readonly code = 'REVISION_CONFLICT';
+  readonly currentRevision?: Revision;
 
-  constructor(message: string) {
+  constructor(message: string, currentRevision?: Revision) {
     super(`REVISION_CONFLICT: ${message}`);
     this.name = 'ContextRevisionConflictError';
+    if (currentRevision !== undefined) {
+      this.currentRevision = currentRevision;
+    }
   }
 }
 

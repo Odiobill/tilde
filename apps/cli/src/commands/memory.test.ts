@@ -349,4 +349,48 @@ describe('tilde memory', () => {
       await cleanup();
     }
   });
+
+  it('passes explicit --expected-revision on memory clear and undo without re-reading current revision (M3 minor #8)', async () => {
+    const seenClear: string[] = [];
+    const seenUndo: Array<{ targetRevision: string; expectedRevision: string }> = [];
+    let getCalls = 0;
+
+    const makeFake = () => {
+      const fake = new FakeDaemonClient();
+      fake.respond('memory.get', () => {
+        getCalls += 1;
+        return { content: 'newer text\n', revision: 'mem:99:newer' };
+      });
+      fake.respond('memory.set', (params) => {
+        seenClear.push(params.expectedRevision);
+        return { ok: true as const, revision: 'mem:10:cleared' };
+      });
+      fake.respond('memory.undo', (params) => {
+        seenUndo.push({
+          targetRevision: params.targetRevision,
+          expectedRevision: params.expectedRevision,
+        });
+        return { ok: true as const, revision: 'mem:11:undone', content: 'old\n' };
+      });
+      return fake;
+    };
+
+    const { ctx, cleanup } = await makeCtx(makeFake());
+    ctx.connect = async () => makeFake();
+    try {
+      assert.equal(
+        await runCli(['memory', 'clear', '--expected-revision', 'mem:4:pinned'], ctx),
+        ExitCode.Ok,
+      );
+      assert.equal(
+        await runCli(['memory', 'undo', 'mem:2:old', '--expected-revision', 'mem:10:cleared'], ctx),
+        ExitCode.Ok,
+      );
+      assert.equal(getCalls, 0);
+      assert.deepEqual(seenClear, ['mem:4:pinned']);
+      assert.deepEqual(seenUndo, [{ targetRevision: 'mem:2:old', expectedRevision: 'mem:10:cleared' }]);
+    } finally {
+      await cleanup();
+    }
+  });
 });

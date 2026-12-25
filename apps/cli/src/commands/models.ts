@@ -43,6 +43,16 @@ export async function runModels(
       const existing = await client.call('models.profiles', {});
       const match = existing.find((p) => p.id === cmd.profileId);
       const expectedRevision = match?.revision ?? `profile:${cmd.profileId}:0`;
+      const effortValue: ReasoningEffort | null | undefined = cmd.clearEffort
+        ? null
+        : cmd.effort !== undefined
+          ? (cmd.effort as ReasoningEffort)
+          : match?.effort;
+      const memoryDefaultValue: boolean | null | undefined = cmd.clearMemoryDefault
+        ? null
+        : cmd.memoryDefault !== undefined
+          ? cmd.memoryDefault
+          : match?.memoryDefault;
       const saved = await client.call('models.saveProfile', {
         expectedRevision,
         profile: {
@@ -50,8 +60,8 @@ export async function runModels(
           name: cmd.name ?? match?.name ?? cmd.profileId!,
           providerId: cmd.providerId!,
           modelId: cmd.modelId!,
-          ...(cmd.effort !== undefined ? { effort: cmd.effort as ReasoningEffort } : {}),
-          ...(cmd.memoryDefault !== undefined ? { memoryDefault: cmd.memoryDefault } : {}),
+          ...(effortValue !== undefined ? { effort: effortValue } : {}),
+          ...(memoryDefaultValue !== undefined ? { memoryDefault: memoryDefaultValue } : {}),
         },
       });
       if (cmd.json) {

@@ -10,6 +10,7 @@ import type {
 } from '@tilde/protocol';
 import { ActivityDisclosure } from './activity-view.js';
 import { ConversationView } from './conversation-view.js';
+import { MemoryOverlay } from './memory.js';
 import { PlanCheckView } from './plan-check-view.js';
 import { initConversationState, type ActivityState } from './state.js';
 import { buildSwitcherItems, createSwitcher } from './switcher.js';
@@ -815,5 +816,46 @@ describe('switcher', () => {
     assert.deepEqual(ackedIds, []);
     assert.deepEqual(stoppedIds, []);
     assert.match(stripLines(unsortedOverlay.render(80)), /Already finished|No alert/i);
+  });
+
+  it('MemoryOverlay scrolls visible revision window past index 7 and ignores undo on isCurrent (M3 minor #6)', () => {
+    const theme = createTuiTheme('dark', 'none');
+    const undone: string[] = [];
+    const revisions = Array.from({ length: 12 }, (_, idx) => ({
+      revision: `mem:${12 - idx}:hash${12 - idx}`,
+      observedAt: `2026-12-25T08:${String(12 - idx).padStart(2, '0')}:00Z`,
+      origin: 'user' as const,
+      byteLength: 10 + idx,
+      sha256: `${idx}`.repeat(64).slice(0, 64),
+      isCurrent: idx === 0,
+    }));
+    const overlay = new MemoryOverlay(
+      {
+        memory: { content: 'notes\n', revision: revisions[0]!.revision, byteLength: 6 },
+        revisions,
+      },
+      theme,
+      {
+        onUndo: (target) => undone.push(target),
+        onClearCurrent: () => {},
+        onRefreshProfile: () => {},
+        onClose: () => {},
+      },
+    );
+
+    // Index 0 isCurrent -> pressing 'u' must be ignored.
+    overlay.handleInput('u');
+    assert.deepEqual(undone, []);
+
+    // Move down 10 times to index 10 (mem:2:hash2) -> must be rendered with cursor '▸'.
+    for (let i = 0; i < 10; i++) {
+      overlay.handleInput('j');
+    }
+    const rendered = stripLines(overlay.render(100));
+    assert.ok(rendered.includes('▸ mem:2:hash2'), `Expected scrolled selection in:\n${rendered}`);
+
+    // Pressing 'u' on non-current revision invokes onUndo.
+    overlay.handleInput('u');
+    assert.deepEqual(undone, ['mem:2:hash2']);
   });
 });

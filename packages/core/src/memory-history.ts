@@ -220,13 +220,15 @@ export function createMemoryJournal(options: MemoryJournalOptions): MemoryJourna
 
     let keptCount = 0;
     let keptBytes = 0;
+    let stopRetaining = false;
     const toDelete: number[] = [];
 
     for (const row of rows) {
-      if (keptCount < maxHistoryCount && keptBytes + row.byte_length <= maxHistoryBytes) {
+      if (!stopRetaining && keptCount < maxHistoryCount && keptBytes + row.byte_length <= maxHistoryBytes) {
         keptCount += 1;
         keptBytes += row.byte_length;
       } else {
+        stopRetaining = true;
         toDelete.push(row.seq);
       }
     }
@@ -375,7 +377,7 @@ export function createMemoryJournal(options: MemoryJournalOptions): MemoryJourna
       // 1. First-time initialization of journal state.
       if (!state || !state.current_revision || !state.current_sha256) {
         const nextSeq = (state?.rev_seq ?? 0) + 1;
-        const origin: NoteOrigin = disk.exists && disk.byteLength > 0 ? 'import' : 'import';
+        const origin: NoteOrigin = 'import';
         const rev = makeRevisionId(nextSeq, disk.sha256);
         const recordInHistory = disk.exists && disk.byteLength > 0;
         insertRevisionAndSetCurrentTx(db, {

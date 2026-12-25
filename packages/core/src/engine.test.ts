@@ -2500,4 +2500,97 @@ describe('TildeEngine', () => {
     // And checking current ctx2 passes while endpoint is unchanged.
     await engine2.assertDispatchContext(conv.id, ctx2.revision);
   });
+
+  it('includes currentRevision on ContextRevisionConflictError and bounds switch scans (M3 minors #4 & #5)', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({
+      defaultProvider: 'prov-a',
+      defaultModel: 'prov-a-model',
+      customProviders: [
+        {
+          id: 'prov-a',
+          name: 'Prov A',
+          baseUrl: 'http://127.0.0.1:11434/v1',
+          api: 'openai-completions',
+          models: ['prov-a-model'],
+          keyless: true,
+        },
+        {
+          id: 'prov-b',
+          name: 'Prov B',
+          baseUrl: 'http://127.0.0.1:11435/v1',
+          api: 'openai-completions',
+          models: ['prov-b-model'],
+          keyless: true,
+        },
+      ],
+    });
+    const auth = createAuthManager({ paths, config, env: {} });
+    const memory = createMemoryStore(paths.memoryPath);
+
+    const backing = new MemoryStorage();
+    const scanLog: Array<{ order?: string; limit: number }> = [];
+    const origScan = backing.scanEntries.bind(backing);
+    backing.scanEntries = async (query, limit, cursor, ctx) => {
+      scanLog.push({ order: query.order, limit });
+      return await origScan(query, limit, cursor, ctx);
+    };
+
+    const modelsA = buildFauxModels('prov-a', () => fauxAssistantMessage('reply-a'));
+    const modelsB = buildFauxModels('prov-b', () => fauxAssistantMessage('reply-b'));
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      storage: backing,
+      modelsFactory: async (p) => (p === 'prov-b' ? modelsB : modelsA),
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    const conv = await engine.createConversation({
+      title: 'Bounded Switch Scan',
+      providerId: 'prov-a',
+      modelId: 'prov-a-model',
+    });
+    const ctx0 = await engine.getContext(conv.id);
+
+    // Minor #4: stale previewModelSwitch error carries currentRevision.
+    let staleErr: { code?: string; currentRevision?: string } = {};
+    try {
+      await engine.previewModelSwitch({
+        conversationId: conv.id,
+        expectedRevision: 'ctx:stale:0',
+        destination: { providerId: 'prov-b', modelId: 'prov-b-model' },
+      });
+    } catch (err) {
+      staleErr = err as { code?: string; currentRevision?: string };
+    }
+    assert.equal(staleErr.code, 'REVISION_CONFLICT');
+    assert.equal(staleErr.currentRevision, ctx0.revision);
+
+    // Minor #5: previewModelSwitch uses a single bounded descending scan and commitModelSwitch uses O(1) limit:1 descending scan.
+    scanLog.length = 0;
+    const preview = await engine.previewModelSwitch({
+      conversationId: conv.id,
+      expectedRevision: ctx0.revision,
+      destination: { providerId: 'prov-b', modelId: 'prov-b-model' },
+    });
+    assert.equal(scanLog.length, 1);
+    assert.equal(scanLog[0]!.order, 'descending');
+
+    scanLog.length = 0;
+    await engine.commitModelSwitch({
+      conversationId: conv.id,
+      expectedRevision: ctx0.revision,
+      historyRevision: preview.historyRevision,
+      to: preview.to,
+    });
+    assert.equal(scanLog.length, 1);
+    assert.equal(scanLog[0]!.order, 'descending');
+    assert.equal(scanLog[0]!.limit, 1);
+  });
 });

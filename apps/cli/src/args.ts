@@ -15,6 +15,7 @@ export type CliCommand =
       kind: 'memory';
       action: 'print' | 'edit' | 'path' | 'history' | 'show' | 'clear' | 'undo';
       revision?: string;
+      expectedRevision?: string;
       json?: boolean;
     }
   | {
@@ -25,7 +26,9 @@ export type CliCommand =
       providerId?: string;
       modelId?: string;
       effort?: 'low' | 'medium' | 'high' | 'xhigh';
+      clearEffort?: boolean;
       memoryDefault?: boolean;
+      clearMemoryDefault?: boolean;
       json?: boolean;
     }
   | { kind: 'daemon'; action: 'start' | 'stop' | 'status' | 'foreground' }
@@ -302,6 +305,7 @@ function parseMemory(args: string[]): CliCommand {
   const { values, positionals } = runParseArgs(
     args,
     {
+      'expected-revision': { type: 'string' },
       json: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
@@ -316,6 +320,16 @@ function parseMemory(args: string[]): CliCommand {
       `Unknown memory action "${action}": expected print, edit, path, history, show, clear, or undo`,
     );
   }
+  let expectedRevision: string | undefined;
+  if (values['expected-revision'] !== undefined) {
+    if (action !== 'clear' && action !== 'undo') {
+      throw new UsageError(`--expected-revision is only valid with memory clear or memory undo`);
+    }
+    if (values['expected-revision'].trim().length === 0) {
+      throw new UsageError(`memory ${action} --expected-revision requires a non-empty revision id`);
+    }
+    expectedRevision = values['expected-revision'].trim();
+  }
   if (action === 'show' || action === 'undo') {
     if (positionals.length < 2 || positionals[1].trim().length === 0) {
       throw new UsageError(`memory ${action} requires a revision id`);
@@ -327,6 +341,7 @@ function parseMemory(args: string[]): CliCommand {
       kind: 'memory',
       action,
       revision: positionals[1].trim(),
+      ...(expectedRevision !== undefined ? { expectedRevision } : {}),
       ...(values.json ? { json: true } : {}),
     };
   }
@@ -336,6 +351,7 @@ function parseMemory(args: string[]): CliCommand {
   return {
     kind: 'memory',
     action: action as 'print' | 'edit' | 'path' | 'history' | 'clear',
+    ...(expectedRevision !== undefined ? { expectedRevision } : {}),
     ...(values.json ? { json: true } : {}),
   };
 }
@@ -348,7 +364,9 @@ function parseModels(args: string[]): CliCommand {
       provider: { type: 'string', short: 'p' },
       model: { type: 'string', short: 'm' },
       effort: { type: 'string' },
+      'clear-effort': { type: 'boolean' },
       'memory-default': { type: 'string' },
+      'clear-memory-default': { type: 'boolean' },
       json: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
@@ -367,6 +385,9 @@ function parseModels(args: string[]): CliCommand {
     if (positionals.length < 2 || positionals[1].trim().length === 0) {
       throw new UsageError('models check requires a provider id');
     }
+    if (positionals.length > 2) {
+      throw new UsageError(`Unexpected argument "${positionals[2]}" for models check`);
+    }
     return {
       kind: 'models',
       action: 'check',
@@ -378,22 +399,39 @@ function parseModels(args: string[]): CliCommand {
     if (positionals.length < 3) {
       throw new UsageError(`models ${action} requires <provider> <model>`);
     }
+    if (positionals.length > 3) {
+      throw new UsageError(`Unexpected argument "${positionals[3]}" for models ${action}`);
+    }
+    const providerId = positionals[1].trim();
+    const modelId = positionals[2].trim();
+    if (providerId.length === 0 || modelId.length === 0) {
+      throw new UsageError(`models ${action} requires non-empty <provider> and <model>`);
+    }
     return {
       kind: 'models',
       action,
-      providerId: positionals[1].trim(),
-      modelId: positionals[2].trim(),
+      providerId,
+      modelId,
     };
   }
   if (action === 'save') {
     if (positionals.length < 2 || positionals[1].trim().length === 0) {
       throw new UsageError('models save requires a profile id');
     }
+    if (positionals.length > 2) {
+      throw new UsageError(`Unexpected argument "${positionals[2]}" for models save`);
+    }
     if (!values.provider || values.provider.trim().length === 0) {
       throw new UsageError('models save requires --provider <id>');
     }
     if (!values.model || values.model.trim().length === 0) {
       throw new UsageError('models save requires --model <id>');
+    }
+    if (values.effort !== undefined && values['clear-effort']) {
+      throw new UsageError('Cannot combine --effort with --clear-effort');
+    }
+    if (values['memory-default'] !== undefined && values['clear-memory-default']) {
+      throw new UsageError('Cannot combine --memory-default with --clear-memory-default');
     }
     let effort: 'low' | 'medium' | 'high' | 'xhigh' | undefined;
     if (values.effort !== undefined) {
@@ -420,9 +458,14 @@ function parseModels(args: string[]): CliCommand {
       providerId: values.provider.trim(),
       modelId: values.model.trim(),
       ...(effort !== undefined ? { effort } : {}),
+      ...(values['clear-effort'] ? { clearEffort: true } : {}),
       ...(memoryDefault !== undefined ? { memoryDefault } : {}),
+      ...(values['clear-memory-default'] ? { clearMemoryDefault: true } : {}),
       ...(values.json ? { json: true } : {}),
     };
+  }
+  if (positionals.length > 1) {
+    throw new UsageError(`Unexpected argument "${positionals[1]}" for models ${action}`);
   }
   return {
     kind: 'models',
@@ -776,12 +819,12 @@ const TOPIC_HELP: Record<string, string> = {
     '  -h, --help               Show this help',
   ].join('\n'),
   memory: [
-    'Usage: tilde memory [print|edit|path|history|show <rev>|clear|undo <rev>]',
+    'Usage: tilde memory [print|edit|path|history|show <rev>|clear [--expected-revision <rev>]|undo <rev> [--expected-revision <rev>]]',
     '',
     'View, edit, inspect revision history, clear, or undo persistent Tilde machine memory (defaults to print).',
   ].join('\n'),
   models: [
-    'Usage: tilde models [list|profiles|save <id> --provider <p> --model <m>|favorite <p> <m>|unfavorite <p> <m>|check <p>]',
+    'Usage: tilde models [list|profiles|save <id> --provider <p> --model <m> [--effort <lvl>|--clear-effort] [--memory-default on|off|--clear-memory-default]|favorite <p> <m>|unfavorite <p> <m>|check <p>]',
     '',
     'Inspect configured providers, manage reusable model profiles and favorites, or run a user-initiated provider check.',
   ].join('\n'),

@@ -476,4 +476,29 @@ describe('Model profiles and favorites (M3.5)', () => {
     assert.equal(reasonConv.modelId, 'reason-1');
     assert.equal(plainConv.modelId, 'plain-1');
   });
+
+  it('rejects control characters and ANSI escapes in model profile names (M3 minor #3)', async () => {
+    const { paths } = await makePaths();
+    const workspace = openWorkspace(paths);
+    const store = createModelProfileStore(workspace);
+    try {
+      for (const badName of ['Line1\nLine2', 'Carriage\rReturn', 'Red \x1b[31mANSI\x1b[0m']) {
+        assert.throws(
+          () =>
+            store.saveProfile({
+              profile: {
+                id: 'bad-name',
+                name: badName,
+                providerId: 'local',
+                modelId: 'qwen3:8b',
+              },
+              expectedRevision: initialModelProfileRevision('bad-name'),
+            }),
+          (err: unknown) => (err as { code?: string }).code === 'INVALID_MODEL_PROFILE',
+        );
+      }
+    } finally {
+      workspace.close();
+    }
+  });
 });
