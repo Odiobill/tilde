@@ -579,6 +579,16 @@ const MIGRATIONS: readonly MigrationDefinition[] = [
       `);
     },
   },
+  {
+    version: 10,
+    name: 'submission_skill_binding',
+    apply(db: DatabaseSync): void {
+      db.exec(`
+        ALTER TABLE submission_dispatch_context ADD COLUMN selected_skill_id TEXT;
+        ALTER TABLE submission_dispatch_context ADD COLUMN selected_skill_digest TEXT;
+      `);
+    },
+  },
 ];
 
 function readDbSchemaVersion(db: DatabaseSync): number {

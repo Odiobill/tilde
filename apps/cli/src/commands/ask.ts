@@ -4,6 +4,7 @@ import path from 'node:path';
 import {
   ensurePrivateDir,
   type DaemonEvent,
+  type SkillRef,
   type TildeEvent,
 } from '@tilde/protocol';
 import { UsageError, type CliCommand } from '../args.js';
@@ -283,6 +284,38 @@ export async function runAsk(
       contextRevision = ctxView.revision;
     }
 
+    let selectedSkill: SkillRef | undefined;
+    if (cmd.skill) {
+      const skills: Array<{ id: string; name: string; digest: string; state: string; enabled: boolean }> = [];
+      let cursor: string | undefined;
+      do {
+        const page = await client.call('skills.list', {
+          ...(cursor ? { cursor } : {}),
+          limit: 100,
+        });
+        skills.push(...page.items);
+        cursor = page.nextCursor;
+      } while (cursor);
+      const exactId = skills.find((s) => s.id === cmd.skill);
+      const byName = skills.filter((s) => s.name === cmd.skill);
+      const match = exactId ?? (byName.length === 1 ? byName[0] : undefined);
+      if (!match) {
+        const msg =
+          byName.length > 1
+            ? `Multiple skills named "${cmd.skill}" exist; specify the opaque skill id from 'tilde skills list'.`
+            : `Skill "${cmd.skill}" was not found. Run 'tilde skills list' to inspect available skills.`;
+        ctx.stderr.write(`${ctx.errStyle.accent('tilde:')} ${msg}\n`);
+        return ExitCode.Error;
+      }
+      if (!match.enabled || match.state !== 'enabled') {
+        ctx.stderr.write(
+          `${ctx.errStyle.accent('tilde:')} Skill "${match.name}" is ${match.state}; review and enable it with 'tilde skills enable ${match.name}' before use.\n`,
+        );
+        return ExitCode.Error;
+      }
+      selectedSkill = { id: match.id, digest: match.digest };
+    }
+
     if (cmd.background) {
       let submissionId: string;
       try {
@@ -291,6 +324,7 @@ export async function runAsk(
           content,
           ...(requestId !== undefined ? { requestId } : {}),
           ...(contextRevision !== undefined ? { contextRevision } : {}),
+          ...(selectedSkill !== undefined ? { skill: selectedSkill } : {}),
         });
         submissionId = res.submissionId;
       } catch (err) {
@@ -582,6 +616,7 @@ export async function runAsk(
         content,
         ...(requestId !== undefined ? { requestId } : {}),
         ...(contextRevision !== undefined ? { contextRevision } : {}),
+        ...(selectedSkill !== undefined ? { skill: selectedSkill } : {}),
       });
     } catch (err) {
       if (

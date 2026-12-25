@@ -3,7 +3,14 @@ import { parseArgs, type ParseArgsOptionsConfig } from 'node:util';
 
 export type CliCommand =
   | { kind: 'tui'; conversationId?: string; newConversation: boolean }
-  | { kind: 'ask'; prompt: string; background: boolean; newConversation: boolean; json: boolean }
+  | {
+      kind: 'ask';
+      prompt: string;
+      skill?: string;
+      background: boolean;
+      newConversation: boolean;
+      json: boolean;
+    }
   | { kind: 'tasks'; all: boolean; attention?: boolean; json: boolean }
   | { kind: 'attach'; conversationId: string }
   | { kind: 'logs'; conversationId: string; follow: boolean; json: boolean }
@@ -150,6 +157,7 @@ function parseAsk(args: string[]): CliCommand {
       bg: { type: 'boolean' },
       background: { type: 'boolean' },
       new: { type: 'boolean', short: 'n' },
+      skill: { type: 'string' },
       json: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
@@ -158,9 +166,14 @@ function parseAsk(args: string[]): CliCommand {
   if (values.help) {
     return { kind: 'help', topic: 'ask' };
   }
+  const skill = typeof values.skill === 'string' ? values.skill.trim() : undefined;
+  if (values.skill !== undefined && (!skill || skill.length === 0)) {
+    throw new UsageError('--skill requires a non-empty skill name or id');
+  }
   return {
     kind: 'ask',
     prompt: positionals.join(' '),
+    ...(skill ? { skill } : {}),
     background: Boolean(values.bg || values.background),
     newConversation: Boolean(values.new),
     json: Boolean(values.json),

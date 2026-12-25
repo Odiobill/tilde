@@ -1986,3 +1986,168 @@ it('preserves local contextRevision on draft conflict mine/copy and supports Sta
   assert.equal(createdPayloads[0]!.providerId, 'local');
   assert.equal(createdPayloads[0]!.modelId, 'qwen3:8b');
 });
+
+it('Web composer lets the owner choose an enabled skill and sends its exact digest (M4A.3)', async (t) => {
+  const { mountTildeWebApp } = await import('../client/main.js');
+  const mountDoc = createFakeDocument();
+  const root = mountDoc.createElement('div');
+  root.setAttribute('id', 'app');
+  mountDoc.body.appendChild(root);
+  const win = {
+    matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
+    location: { hash: '', host: '127.0.0.1:8787', origin: 'http://127.0.0.1:8787' },
+    localStorage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+  } as unknown as Window;
+
+  const sentPayloads: Array<Record<string, unknown>> = [];
+  const transport = {
+    status: () => 'connected' as const,
+    onStatus: (fn: (s: 'connected') => void) => {
+      fn('connected');
+      return () => undefined;
+    },
+    onEvent: () => () => undefined,
+    session: async () => ({ mode: 'local', phase: 'local', stableUrl: false }),
+    sessionAction: async () => undefined,
+    devices: async () => ({ currentId: '', devices: [] }),
+    revokeDevice: async () => undefined,
+    connect: () => undefined,
+    close: () => undefined,
+    setVisible: () => undefined,
+    call: async (method: string, params: Record<string, unknown>) => {
+      if (method === 'health') {
+        return {
+          ok: true,
+          pid: 1,
+          version: '0.3.0',
+          capabilities: [
+            'workspace.pages',
+            'history.pages',
+            'context.policy',
+            'send.context_gate',
+            'skills.local',
+          ],
+        };
+      }
+      if (method === 'events.subscribe') return { ok: true, subscribed: true };
+      if (method === 'config.get') return { defaultProvider: 'local', defaultModel: 'qwen3:8b' };
+      if (method === 'profile.get') {
+        return {
+          hostname: 'box',
+          distro: { id: 'debian', name: 'Debian', version: '12', prettyName: 'Debian 12' },
+          kernel: '6.1',
+          arch: 'x86_64',
+          initSystem: 'systemd',
+          systemdUserActive: false,
+          packageManagers: ['apt'],
+          session: { sessionType: 'tty' },
+          shell: '/bin/bash',
+          cpuModel: 'CPU',
+          cpuCores: 4,
+          memoryGb: 8,
+          gpus: [],
+          collectedAt: '2026-12-25T09:00:00.000Z',
+        };
+      }
+      if (method === 'auth.listProviders') {
+        return [
+          {
+            providerId: 'local',
+            name: 'Local',
+            kind: 'custom',
+            configured: true,
+            models: ['qwen3:8b'],
+          },
+        ];
+      }
+      if (method === 'auth.detectPi') return { found: false, providers: [] };
+      if (method === 'memory.get') return { content: '', revision: 'mem:0' };
+      if (method === 'conversations.page') {
+        return {
+          items: [
+            {
+              id: '20',
+              title: 'Backup check',
+              status: 'idle',
+              providerId: 'local',
+              modelId: 'qwen3:8b',
+              createdAt: '2026-12-25T09:00:00.000Z',
+              updatedAt: '2026-12-25T09:00:00.000Z',
+            },
+          ],
+          revision: '1',
+        };
+      }
+      if (method === 'tasks.page') return { items: [], revision: '1' };
+      if (method === 'messages.page') return { items: [], revision: '1' };
+      if (method === 'plans.page') return { items: [], revision: '1' };
+      if (method === 'context.get') {
+        return {
+          conversationId: '20',
+          revision: 'ctx:20:1',
+          destination: { providerId: 'local', modelId: 'qwen3:8b', endpointId: 'ep1' },
+          memory: true,
+          skills: true,
+        };
+      }
+      if (method === 'skills.list') {
+        return {
+          items: [
+            {
+              id: 'skill_disk',
+              digest: 'sha256:diskdigest',
+              name: 'disk-headroom',
+              description: 'Check disk room.',
+              source: 'tilde/disk-headroom',
+              sourceKind: 'tilde',
+              state: 'enabled',
+              enabled: true,
+              revision: 'skill:skill_disk:1',
+              references: [],
+              warnings: [],
+              errors: [],
+            },
+          ],
+          total: 1,
+          roots: [{ id: 'tilde', label: 'tilde', kind: 'tilde' }],
+        };
+      }
+      if (method === 'conversations.send') {
+        sentPayloads.push(params);
+        return { submissionId: 'sub-20' };
+      }
+      return {};
+    },
+  };
+
+  const app = mountTildeWebApp({
+    doc: mountDoc.asDocument(),
+    win,
+    transport: transport as unknown as import('../client/transport.js').TildeTransport,
+  });
+  t.after(() => app.destroy());
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  await app.openThread('20');
+  await new Promise((r) => setImmediate(r));
+
+  const skillSelect = root.querySelector('[data-field="composer-skill"]')!;
+  assert.ok(skillSelect, 'Expected composer skill selector');
+  skillSelect.value = JSON.stringify({ id: 'skill_disk', digest: 'sha256:diskdigest' });
+  skillSelect.dispatchEvent(new FakeEvent('change'));
+
+  const textarea = root.querySelector('textarea')!;
+  textarea.value = 'Check /var for 20 GiB';
+  textarea.dispatchEvent(new FakeEvent('input'));
+  root.querySelector('.composer')!.dispatchEvent(new FakeEvent('submit', { cancelable: true }));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(sentPayloads.length, 1);
+  assert.deepEqual(sentPayloads[0]!.skill, {
+    id: 'skill_disk',
+    digest: 'sha256:diskdigest',
+  });
+});

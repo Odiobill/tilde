@@ -1069,4 +1069,71 @@ describe('tilde ask', () => {
       await cleanup();
     }
   });
+
+  it('passes resolved enabled skill ref on tilde ask --skill <name> (M4A.3)', async () => {
+    const fake = new FakeDaemonClient();
+    fake.respond('config.get', () => ({ defaultProvider: 'local', defaultModel: 'qwen3:8b' }));
+    fake.respond('health', () => ({
+      ok: true as const,
+      pid: 1,
+      version: '0.3.0',
+      capabilities: ['submissions.idempotent', 'send.context_gate', 'skills.local'],
+    }));
+    fake.respond('conversations.create', () => ({
+      id: '77',
+      title: 'Skill ask',
+      status: 'idle' as const,
+      createdAt: '2026-12-25T09:00:00.000Z',
+      updatedAt: '2026-12-25T09:00:00.000Z',
+    }));
+    fake.respond('context.get', () => ({
+      conversationId: '77',
+      revision: 'ctx:77:1',
+      destination: { providerId: 'local', modelId: 'qwen3:8b', endpointId: 'ep1' },
+      memory: true,
+      skills: true,
+    }));
+    fake.respond('skills.list', () => ({
+      items: [
+        {
+          id: 'skill_diskheadroom',
+          digest: 'sha256:abcd',
+          name: 'disk-headroom',
+          description: 'Check disk room.',
+          source: 'tilde/disk-headroom',
+          sourceKind: 'tilde' as const,
+          state: 'enabled' as const,
+          enabled: true,
+          revision: 'skill:skill_diskheadroom:1',
+          references: [],
+          warnings: [],
+          errors: [],
+        },
+      ],
+      total: 1,
+      roots: [{ id: 'tilde', label: 'tilde', kind: 'tilde' as const }],
+    }));
+
+    let capturedSkill: { id: string; digest: string } | undefined;
+    fake.respond('conversations.send', (params) => {
+      capturedSkill = params.skill;
+      return { submissionId: 'sub-77' };
+    });
+
+    const { ctx, cleanup } = await makeCtx(fake);
+    try {
+      const code = await runAsk(ctx, {
+        kind: 'ask',
+        prompt: 'Check /var for 20 GiB backup',
+        skill: 'disk-headroom',
+        background: true,
+        newConversation: true,
+        json: false,
+      });
+      assert.equal(code, ExitCode.Ok);
+      assert.deepEqual(capturedSkill, { id: 'skill_diskheadroom', digest: 'sha256:abcd' });
+    } finally {
+      await cleanup();
+    }
+  });
 });

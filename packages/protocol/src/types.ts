@@ -195,6 +195,12 @@ export interface ActivityItem {
   title: string;
   status: 'running' | 'completed' | 'failed' | 'interrupted';
   output?: string;
+  skillInvocation?: {
+    id: string;
+    name: string;
+    digest: string;
+    reference?: string;
+  };
   startedAt: string;
   completedAt?: string;
   exitCode?: number | null;

@@ -52,6 +52,7 @@ import type {
   ModelSwitchPreviewResult,
 } from './context.js';
 import type {
+  SkillRef,
   SkillView,
   SkillsAddRootParams,
   SkillsAddRootResult,
@@ -271,6 +272,7 @@ export interface TildeRpcMethods {
       requestId?: string;
       contextRevision?: Revision;
       draftRevision?: Revision;
+      skill?: SkillRef;
     };
     result: { submissionId: string };
   };

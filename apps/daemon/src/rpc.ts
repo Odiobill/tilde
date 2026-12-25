@@ -1231,6 +1231,16 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
         'draftRevision',
         'conversations.send',
       );
+      let skill: { id: string; digest: string } | undefined;
+      if (obj.skill !== undefined) {
+        if (!isPlainObject(obj.skill)) {
+          throw new InvalidRpcParamsError('conversations.send "skill" must be an object');
+        }
+        skill = {
+          id: requireNonEmptyString(obj.skill, 'id', 'conversations.send.skill'),
+          digest: requireNonEmptyString(obj.skill, 'digest', 'conversations.send.skill'),
+        };
+      }
       return await deps.engine.admitSend({
         conversationId,
         content,
@@ -1239,6 +1249,7 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
         ...(requestId !== undefined ? { requestId } : {}),
         ...(contextRevision !== undefined ? { contextRevision } : {}),
         ...(draftRevision !== undefined ? { draftRevision } : {}),
+        ...(skill !== undefined ? { skill } : {}),
       });
     },
     'submissions.lookup': async (params) => {

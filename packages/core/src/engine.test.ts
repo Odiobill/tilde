@@ -2593,4 +2593,154 @@ describe('TildeEngine', () => {
     assert.equal(scanLog[0]!.order, 'descending');
     assert.equal(scanLog[0]!.limit, 1);
   });
+
+  it('enforces per-conversation skills policy and progressive skill loading in engine turns (M4A.3)', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    await config.update({
+      defaultProvider: 'prov-a',
+      defaultModel: 'prov-a-model',
+      customProviders: [
+        {
+          id: 'prov-a',
+          name: 'Prov A',
+          baseUrl: 'http://127.0.0.1:11434/v1',
+          api: 'openai-completions',
+          models: ['prov-a-model'],
+          keyless: true,
+        },
+      ],
+    });
+    const auth = createAuthManager({ paths, config, env: {} });
+    const memory = createMemoryStore(paths.memoryPath);
+
+    // Seed an enabled skill on disk
+    const skillDir = path.join(paths.skillsDir, 'disk-headroom');
+    await fs.mkdir(path.join(skillDir, 'references'), { recursive: true, mode: 0o700 });
+    await fs.writeFile(
+      path.join(skillDir, 'SKILL.md'),
+      [
+        '---',
+        'name: disk-headroom',
+        'description: UNIQUE_DISK_HEADROOM_CATALOG_DESC',
+        '---',
+        '',
+        'UNIQUE_DISK_HEADROOM_BODY_TEXT',
+      ].join('\n'),
+      { mode: 0o600 },
+    );
+    await fs.writeFile(
+      path.join(skillDir, 'references', 'thresholds.md'),
+      'UNIQUE_THRESHOLDS_REF_TEXT',
+      { mode: 0o600 },
+    );
+
+    const seenSystemPrompts: string[] = [];
+    const modelsA = buildFauxModels('prov-a', (ctx) => {
+      seenSystemPrompts.push(systemText(ctx));
+      return fauxAssistantMessage('done');
+    });
+
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      storage: new MemoryStorage(),
+      modelsFactory: async () => modelsA,
+    });
+    enginesToClose.push(engine);
+    await engine.start();
+
+    const listed = await engine.listSkills();
+    const skill = listed.items.find((s) => s.name === 'disk-headroom')!;
+    const enabled = await engine.setSkillEnabled({
+      ref: { id: skill.id, digest: skill.digest },
+      enabled: true,
+      expectedRevision: skill.revision,
+    });
+
+    // Conversation 1 (skills ON): catalog only on normal send, body loaded only on explicit skill send.
+    const convOn = await engine.createConversation({
+      title: 'Skills On',
+      providerId: 'prov-a',
+      modelId: 'prov-a-model',
+    });
+    const ctxOn = await engine.getContext(convOn.id);
+
+    const waitCompleted = (convId: string) =>
+      new Promise<void>((resolve, reject) => {
+        const unsub = engine.subscribe((ev) => {
+          if (ev.type === 'run_completed' && ev.conversationId === convId) {
+            unsub();
+            resolve();
+          } else if (ev.type === 'run_failed' && ev.conversationId === convId) {
+            unsub();
+            reject(new Error(ev.error));
+          }
+        });
+      });
+
+    const p1 = waitCompleted(convOn.id);
+    await engine.admitSend({
+      conversationId: convOn.id,
+      content: 'hello',
+      requestId: 'req-cat-only',
+      contextRevision: ctxOn.revision,
+    });
+    await p1;
+    assert.ok(seenSystemPrompts[0]!.includes('UNIQUE_DISK_HEADROOM_CATALOG_DESC'));
+    assert.equal(seenSystemPrompts[0]!.includes('UNIQUE_DISK_HEADROOM_BODY_TEXT'), false);
+    assert.equal(seenSystemPrompts[0]!.includes('UNIQUE_THRESHOLDS_REF_TEXT'), false);
+
+    // Explicit skill send loads body (still not unrequested reference)
+    const p2 = waitCompleted(convOn.id);
+    await engine.admitSend({
+      conversationId: convOn.id,
+      content: 'check /var',
+      requestId: 'req-explicit-skill',
+      contextRevision: ctxOn.revision,
+      skill: { id: enabled.id, digest: enabled.digest },
+    });
+    await p2;
+    assert.ok(seenSystemPrompts[1]!.includes('UNIQUE_DISK_HEADROOM_BODY_TEXT'));
+    assert.equal(seenSystemPrompts[1]!.includes('UNIQUE_THRESHOLDS_REF_TEXT'), false);
+
+    // Conversation 2 (skills OFF): receives NO catalog description and rejects explicit skill send
+    const convOff = await engine.createConversation({
+      title: 'Skills Off',
+      providerId: 'prov-a',
+      modelId: 'prov-a-model',
+    });
+    const ctxOff0 = await engine.getContext(convOff.id);
+    const ctxOff = await engine.updateContext({
+      conversationId: convOff.id,
+      expectedRevision: ctxOff0.revision,
+      skills: false,
+    });
+
+    await assert.rejects(
+      () =>
+        engine.admitSend({
+          conversationId: convOff.id,
+          content: 'try skill when off',
+          requestId: 'req-off-skill',
+          contextRevision: ctxOff.revision,
+          skill: { id: enabled.id, digest: enabled.digest },
+        }),
+      /SKILL_NOT_APPROVED|disabled/i,
+    );
+
+    const p3 = waitCompleted(convOff.id);
+    await engine.admitSend({
+      conversationId: convOff.id,
+      content: 'normal question',
+      requestId: 'req-off-normal',
+      contextRevision: ctxOff.revision,
+    });
+    await p3;
+    assert.equal(seenSystemPrompts[2]!.includes('UNIQUE_DISK_HEADROOM_CATALOG_DESC'), false);
+    assert.equal(seenSystemPrompts[2]!.includes('UNIQUE_DISK_HEADROOM_BODY_TEXT'), false);
+  });
 });

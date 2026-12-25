@@ -1,5 +1,5 @@
 import { collectModelOptions, decodeModelValue, encodeModelValue } from './model-options.js';
-import type { ActivityItem, ContentRef, PlanCheckPayload } from '@tilde/protocol';
+import type { ActivityItem, ContentRef, PlanCheckPayload, SkillRef, SkillView } from '@tilde/protocol';
 import { el } from '../dom.js';
 import { renderMarkdown } from '../markdown.js';
 import type { ClientMessage, WebAppState } from '../state.js';
@@ -23,6 +23,9 @@ export interface ConversationCallbacks {
   composerDraft?: string;
   onComposerDraftChange?(value: string): void;
   deferClearOnSubmit?: boolean;
+  enabledSkills?: SkillView[];
+  selectedSkill?: SkillRef;
+  onSelectSkill?(skill: SkillRef | undefined): void;
 }
 
 function formatActivityStatus(activity: ActivityItem): string {
@@ -44,6 +47,16 @@ function renderActivityItem(
   let isExpanded = initialExpanded;
 
   const metaChildren = [el(doc, 'span', { text: `${activity.kind}: ${activity.name}` })];
+  if (activity.skillInvocation) {
+    const inv = activity.skillInvocation;
+    metaChildren.push(
+      el(doc, 'span', {
+        text: inv.reference
+          ? `Skill: ${inv.name} (${inv.reference} · ${inv.digest.slice(0, 19)})`
+          : `Skill: ${inv.name} (${inv.digest.slice(0, 19)})`,
+      }),
+    );
+  }
   if (activity.exitCode !== undefined && activity.exitCode !== null) {
     metaChildren.push(el(doc, 'span', { text: `Exit code: ${activity.exitCode}` }));
   }
@@ -373,6 +386,8 @@ export interface PersistentComposerHandle {
   readonly textarea: HTMLTextAreaElement;
   sync(state: WebAppState): void;
   setDraft(value: string): void;
+  setEnabledSkills(skills: SkillView[]): void;
+  setSelectedSkill(skill: SkillRef | undefined): void;
 }
 
 /**
@@ -390,6 +405,9 @@ export function createPersistentComposer(
     | 'composerDraft'
     | 'onComposerDraftChange'
     | 'deferClearOnSubmit'
+    | 'enabledSkills'
+    | 'selectedSkill'
+    | 'onSelectSkill'
   >,
 ): PersistentComposerHandle {
   let latestState = initialState;
@@ -446,6 +464,35 @@ export function createPersistentComposer(
     }
   });
 
+  let currentEnabledSkills: SkillView[] = callbacks.enabledSkills ?? [];
+  let currentSelectedSkill: SkillRef | undefined = callbacks.selectedSkill;
+  let lastSkillOptionsKey = '';
+
+  const skillSelect = el(doc, 'select', {
+    className: 'composer-skill-select',
+    attrs: { 'aria-label': 'Skill', hidden: true },
+    dataset: { field: 'composer-skill' },
+  });
+
+  skillSelect.addEventListener('change', () => {
+    const raw = skillSelect.value;
+    if (!raw) {
+      currentSelectedSkill = undefined;
+      callbacks.onSelectSkill?.(undefined);
+      return;
+    }
+    try {
+      const parsed = JSON.parse(raw) as { id?: unknown; digest?: unknown };
+      if (typeof parsed.id === 'string' && typeof parsed.digest === 'string') {
+        currentSelectedSkill = { id: parsed.id, digest: parsed.digest };
+        callbacks.onSelectSkill?.(currentSelectedSkill);
+      }
+    } catch {
+      currentSelectedSkill = undefined;
+      callbacks.onSelectSkill?.(undefined);
+    }
+  });
+
   const cancelButton = el(doc, 'button', {
     className: 'btn btn-secondary composer-cancel-btn',
     attrs: { type: 'button' },
@@ -487,7 +534,7 @@ export function createPersistentComposer(
     archivedNotice,
     draftStatusNotice,
     textarea,
-    el(doc, 'div', { className: 'composer-toolbar' }, modelSelect, actionsContainer),
+    el(doc, 'div', { className: 'composer-toolbar' }, modelSelect, skillSelect, actionsContainer),
   );
 
   const element = el(doc, 'div', { className: 'composer-region' }, form);
@@ -575,6 +622,57 @@ export function createPersistentComposer(
       }
       modelSelect.value = selectedValue;
     }
+
+    const skillsAllowedForChat = state.activeContext?.skills !== false;
+    const enabledForPicker = skillsAllowedForChat
+      ? currentEnabledSkills.filter((s) => s.enabled && s.state === 'enabled')
+      : [];
+    if (
+      currentSelectedSkill &&
+      !enabledForPicker.some(
+        (s) => s.id === currentSelectedSkill!.id && s.digest === currentSelectedSkill!.digest,
+      )
+    ) {
+      currentSelectedSkill = undefined;
+    }
+    const selectedSkillValue = currentSelectedSkill
+      ? JSON.stringify({ id: currentSelectedSkill.id, digest: currentSelectedSkill.digest })
+      : '';
+    const skillOptionsKey = JSON.stringify({
+      allowed: skillsAllowedForChat,
+      selectedSkillValue,
+      items: enabledForPicker.map((s) => [s.id, s.digest, s.name]),
+    });
+    if (skillOptionsKey !== lastSkillOptionsKey) {
+      lastSkillOptionsKey = skillOptionsKey;
+      while (skillSelect.firstChild) {
+        skillSelect.removeChild(skillSelect.firstChild);
+      }
+      if (!skillsAllowedForChat || enabledForPicker.length === 0) {
+        skillSelect.setAttribute('hidden', '');
+        skillSelect.setAttribute('disabled', '');
+        skillSelect.value = '';
+      } else {
+        skillSelect.removeAttribute('hidden');
+        skillSelect.removeAttribute('disabled');
+        const noneOpt = el(doc, 'option', { attrs: { value: '' }, text: 'Skill: Auto' });
+        noneOpt.value = '';
+        skillSelect.appendChild(noneOpt);
+        for (const s of enabledForPicker) {
+          const val = JSON.stringify({ id: s.id, digest: s.digest });
+          const opt = el(doc, 'option', {
+            attrs: {
+              value: val,
+              selected: val === selectedSkillValue ? true : undefined,
+            },
+            text: `Skill: ${s.name}`,
+          });
+          opt.value = val;
+          skillSelect.appendChild(opt);
+        }
+        skillSelect.value = selectedSkillValue;
+      }
+    }
   };
 
   sync(initialState);
@@ -583,6 +681,14 @@ export function createPersistentComposer(
     element,
     textarea,
     sync,
+    setEnabledSkills(skills: SkillView[]): void {
+      currentEnabledSkills = skills;
+      sync(latestState);
+    },
+    setSelectedSkill(skill: SkillRef | undefined): void {
+      currentSelectedSkill = skill;
+      sync(latestState);
+    },
     setDraft(value: string): void {
       if (textarea.value !== value) {
         textarea.value = value;

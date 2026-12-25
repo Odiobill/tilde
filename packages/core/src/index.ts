@@ -182,3 +182,11 @@ export {
   type SkillApprovalErrorCode,
   type SkillRegistry,
 } from './skill-registry.js';
+export {
+  SkillLoadLimitError,
+  createSkillContext,
+  type CreateSkillContextOptions,
+  type LoadedSkillProvenance,
+  type SkillContext,
+  type TurnSkillBinding,
+} from './skill-context.js';

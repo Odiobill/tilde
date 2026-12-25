@@ -8,6 +8,7 @@ import type {
   MemoryRevisionDetail,
   MemoryRevisionMeta,
   PiAuthStatus,
+  SkillRef,
   SkillsShowResult,
   SkillView,
   TaskRow,
@@ -687,6 +688,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
   let memoryPreview: MemoryRevisionDetail | undefined;
   let memoryNotice: MemoryUpdateNotice | undefined;
   let skillsItems: SkillView[] = [];
+  let selectedComposerSkill: SkillRef | undefined;
   let skillsNextCursor: string | undefined;
   let skillsLoading = false;
   let skillsError: string | undefined;
@@ -1160,6 +1162,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
           skillsItems = res.items;
           skillsNextCursor = res.nextCursor;
           skillsError = undefined;
+          persistentComposerRef?.setEnabledSkills(skillsItems);
           if (store.getState().settingsOpen) {
             renderSettingsSlot(store.getState());
           }
@@ -1324,6 +1327,8 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
     });
 
     try {
+      const chosenSkill =
+        store.getState().activeContext?.skills === false ? undefined : selectedComposerSkill;
       await transport.call('conversations.send', {
         conversationId,
         content,
@@ -1336,8 +1341,11 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
         ...(supportsIdempotent && prepared.draftRevision !== undefined
           ? { draftRevision: prepared.draftRevision }
           : {}),
+        ...(chosenSkill !== undefined ? { skill: chosenSkill } : {}),
       });
       if (!destroyed) {
+        selectedComposerSkill = undefined;
+        persistentComposerRef?.setSelectedSkill(undefined);
         draftController.completeSend(conversationId, prepared.requestId);
         if (store.getState().activeConversationId === conversationId) {
           syncActiveDraftToComposer();
@@ -1801,6 +1809,11 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
   const persistentComposer = createPersistentComposer(doc, store.getState(), {
     composerDraft: draftController.getText(activeDraftKey()),
     deferClearOnSubmit: true,
+    enabledSkills: skillsItems,
+    selectedSkill: selectedComposerSkill,
+    onSelectSkill: (skill) => {
+      selectedComposerSkill = skill;
+    },
     onComposerDraftChange: (value) => {
       const curSt = store.getState();
       const activeSummary = curSt.activeConversationId
@@ -2623,6 +2636,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
               .then(async (updated) => {
                 if (destroyed) return;
                 skillsItems = skillsItems.map((item) => (item.id === updated.id ? updated : item));
+                persistentComposerRef?.setEnabledSkills(skillsItems);
                 if (skillsPreview?.view.id === updated.id) {
                   skillsPreview = { ...skillsPreview, view: updated };
                 }

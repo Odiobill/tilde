@@ -332,6 +332,7 @@ export class TildeTuiApp {
   private state: ConversationState | undefined;
   private tasks: TaskSummary[] = [];
   private allExpanded = false;
+  private selectedSkill: { id: string; name: string; digest: string } | undefined;
   private watermark: Stamp | undefined;
   private bufferOverflowed = false;
   private loadingEarlier = false;
@@ -682,6 +683,14 @@ export class TildeTuiApp {
       await this.handleModelsSlashCommand(text.slice('/models'.length).trim());
       return;
     }
+    if (text === '/skills on' || text === '/skills off') {
+      await this.toggleConversationSkills(text === '/skills on');
+      return;
+    }
+    if (text === '/skill' || text.startsWith('/skill ')) {
+      await this.handleSkillSelectionSlashCommand(text.slice('/skill'.length).trim());
+      return;
+    }
     if (text === '/earlier') {
       await this.loadEarlier();
       return;
@@ -789,6 +798,9 @@ export class TildeTuiApp {
       }
 
       prepared = this.draftController.prepareSend(conversationId, text);
+      const skillToSend = this.selectedSkill
+        ? { id: this.selectedSkill.id, digest: this.selectedSkill.digest }
+        : undefined;
       await client.call('conversations.send', {
         conversationId,
         content: text,
@@ -797,7 +809,9 @@ export class TildeTuiApp {
         ...(supportsIdempotent && prepared.draftRevision !== undefined
           ? { draftRevision: prepared.draftRevision }
           : {}),
+        ...(skillToSend !== undefined ? { skill: skillToSend } : {}),
       });
+      this.selectedSkill = undefined;
       this.draftController.completeSend(conversationId, prepared.requestId);
     } catch (err) {
       if (conversationId && prepared) {
@@ -1445,6 +1459,81 @@ export class TildeTuiApp {
       this.requestRender();
     } catch (err) {
       this.footer.setNotice(`Could not update memory setting: ${errorMessage(err)}`);
+      this.requestRender();
+    }
+  }
+
+  private async toggleConversationSkills(enabled: boolean): Promise<void> {
+    const client = this.client;
+    const convId = this.state?.summary.id;
+    if (!client || !convId || this.exiting || this.reconnecting) {
+      this.footer.setNotice('Open a conversation first to change its local skills setting.');
+      this.requestRender();
+      return;
+    }
+    try {
+      const ctx = await client.call('context.get', { conversationId: convId });
+      const updated = await client.call('context.update', {
+        conversationId: convId,
+        expectedRevision: ctx.revision,
+        skills: enabled,
+      });
+      if (this.state?.summary.id === convId) {
+        this.state = {
+          ...this.state,
+          summary: { ...this.state.summary, contextRevision: updated.revision },
+        };
+      }
+      if (!updated.skills) {
+        this.selectedSkill = undefined;
+      }
+      this.footer.setNotice(
+        updated.skills
+          ? 'Local skills turned on for this conversation.'
+          : 'Local skills turned off for future turns (earlier messages remain in history; start a new chat for separate context).',
+      );
+      this.requestRender();
+    } catch (err) {
+      this.footer.setNotice(`Could not update skills setting: ${errorMessage(err)}`);
+      this.requestRender();
+    }
+  }
+
+  private async handleSkillSelectionSlashCommand(arg: string): Promise<void> {
+    const client = this.client;
+    if (!client || this.exiting || this.reconnecting) {
+      this.footer.setNotice(RECONNECT_NOTICE);
+      this.requestRender();
+      return;
+    }
+    if (!arg || arg === 'clear' || arg === 'off' || arg === 'none') {
+      this.selectedSkill = undefined;
+      this.footer.setNotice('Cleared selected skill for next prompt.');
+      this.requestRender();
+      return;
+    }
+    try {
+      const res = await client.call('skills.list', { limit: 100 });
+      const match = res.items.find((s) => s.id === arg || s.name === arg);
+      if (!match) {
+        this.footer.setNotice(`Skill "${arg}" not found. Run 'tilde skills list'.`);
+        this.requestRender();
+        return;
+      }
+      if (!match.enabled || match.state !== 'enabled') {
+        this.footer.setNotice(
+          `Skill "${match.name}" is ${match.state}; enable it before selecting.`,
+        );
+        this.requestRender();
+        return;
+      }
+      this.selectedSkill = { id: match.id, name: match.name, digest: match.digest };
+      this.footer.setNotice(
+        `Selected skill "${match.name}" (${match.digest.slice(0, 19)}) for next prompt.`,
+      );
+      this.requestRender();
+    } catch (err) {
+      this.footer.setNotice(`Could not load skills: ${errorMessage(err)}`);
       this.requestRender();
     }
   }

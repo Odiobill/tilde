@@ -25,6 +25,7 @@ import type {
   PlanCheckPayload,
   PlanStatus,
   PlanStep,
+  SkillRef,
 } from '@tilde/protocol';
 import { Type } from 'typebox';
 import type { MemoryJournal } from './memory-history.js';
@@ -58,6 +59,17 @@ export interface TildeToolsDeps {
   memory: MemoryStore;
   memoryJournal?: MemoryJournal;
   isMemoryEnabled?: (conversationId: string) => boolean | Promise<boolean>;
+  isSkillsEnabled?: (conversationId: string) => boolean | Promise<boolean>;
+  getSkillPromptState?: (conversationId: string) => Promise<{
+    skillsEnabled: boolean;
+    catalog?: { text: string; omitted: number };
+    selectedSkillText?: string;
+  }>;
+  loadSkillForConversation?: (
+    conversationId: string,
+    ref: SkillRef,
+    reference?: string,
+  ) => Promise<{ text: string; name: string; digest: string; reference?: string }>;
   assertDispatchContext?: (conversationId: string) => Promise<void>;
   planStore: PlanStore;
   getProfile: () => Promise<MachineProfile>;
@@ -139,6 +151,16 @@ const memoryReadParameters = Type.Object({});
 
 const memoryAppendParameters = Type.Object({
   note: Type.String({ description: 'Concise durable note to append to memory.md.' }),
+});
+
+const skillLoadParameters = Type.Object({
+  id: Type.String({ description: 'Opaque skill ID from the enabled Local Skills catalog.' }),
+  digest: Type.String({ description: 'Exact approved SHA-256 digest of the skill revision.' }),
+  reference: Type.Optional(
+    Type.String({
+      description: 'Optional relative reference file path under references/ to load.',
+    }),
+  ),
 });
 
 const planStepSchema = Type.Union([
@@ -508,6 +530,52 @@ export function createTildeToolsExtension(deps: TildeToolsDeps): Extension {
     },
   });
 
+  const skillLoad = defineTool({
+    name: 'skill_load',
+    description:
+      'Load approved instructions or a specific reference file for an enabled local skill by exact id and digest.',
+    replay: 'safe',
+    callers: ['model'],
+    parameters: skillLoadParameters,
+    async execute(args, api) {
+      const conversationId = String(api.conversationId);
+      const skillsEnabled = deps.isSkillsEnabled
+        ? await deps.isSkillsEnabled(conversationId)
+        : true;
+      if (!skillsEnabled) {
+        return toolError(
+          'Local skills are disabled for this conversation.',
+          'SKILLS_DISABLED',
+        );
+      }
+      if (!deps.loadSkillForConversation) {
+        return toolError('Skill loading is unavailable.', 'SKILLS_UNAVAILABLE');
+      }
+      try {
+        const loaded = await deps.loadSkillForConversation(
+          conversationId,
+          { id: args.id, digest: args.digest },
+          args.reference,
+        );
+        return {
+          output: [{ type: 'text', text: loaded.text }],
+          details: {
+            skillId: args.id,
+            skillName: loaded.name,
+            digest: loaded.digest,
+            ...(loaded.reference ? { reference: loaded.reference } : {}),
+          },
+        };
+      } catch (err) {
+        const code =
+          typeof err === 'object' && err !== null && typeof (err as { code?: unknown }).code === 'string'
+            ? (err as { code: string }).code
+            : 'SKILL_LOAD_FAILED';
+        return toolError(errorMessage(err), code);
+      }
+    },
+  });
+
   const tools: ToolRegistration[] = [
     shellRun,
     fileRead,
@@ -516,6 +584,7 @@ export function createTildeToolsExtension(deps: TildeToolsDeps): Extension {
     dirList,
     memoryRead,
     memoryAppend,
+    skillLoad,
     proposePlan as unknown as ToolRegistration,
   ];
 
@@ -525,15 +594,30 @@ export function createTildeToolsExtension(deps: TildeToolsDeps): Extension {
       await deps.assertDispatchContext(convId);
     }
     const memoryEnabled = deps.isMemoryEnabled ? await deps.isMemoryEnabled(convId) : true;
-    const [profile, memory] = await Promise.all([
+    const skillStatePromise: Promise<{
+      skillsEnabled: boolean;
+      catalog?: { text: string; omitted: number };
+      selectedSkillText?: string;
+    }> = deps.getSkillPromptState
+      ? deps.getSkillPromptState(convId)
+      : Promise.resolve({
+          skillsEnabled: deps.isSkillsEnabled ? await deps.isSkillsEnabled(convId) : true,
+        });
+    const [profile, memory, skillState] = await Promise.all([
       deps.getProfile(),
       memoryEnabled
         ? deps.memoryJournal
           ? deps.memoryJournal.readNotes().then((snap) => snap.content)
           : deps.memory.read()
         : Promise.resolve(''),
+      skillStatePromise,
     ]);
-    return buildSystemPrompt(profile, memory, { memoryEnabled });
+    return buildSystemPrompt(profile, memory, {
+      memoryEnabled,
+      skillsEnabled: skillState.skillsEnabled,
+      ...(skillState.catalog ? { skillCatalog: skillState.catalog } : {}),
+      ...(skillState.selectedSkillText ? { selectedSkillText: skillState.selectedSkillText } : {}),
+    });
   });
 
   return defineExtension({

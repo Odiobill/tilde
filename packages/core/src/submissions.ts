@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { Revision } from '@tilde/protocol';
+import type { Revision, SkillRef } from '@tilde/protocol';
 import type { WorkspaceStore } from './workspace.js';
 
 export class RequestConflictError extends Error {
@@ -43,6 +43,7 @@ export interface RequestFingerprintInput {
   providerId?: string;
   modelId?: string;
   contextRevision?: Revision;
+  skill?: SkillRef;
 }
 
 export interface SubmissionRequestRecord {
@@ -62,6 +63,7 @@ export function computeRequestFingerprint(input: RequestFingerprintInput): strin
         providerId: input.providerId ?? null,
         modelId: input.modelId ?? null,
         contextRevision: input.contextRevision ?? null,
+        skill: input.skill ? { id: input.skill.id, digest: input.skill.digest } : null,
       }),
     )
     .digest('hex');
@@ -76,6 +78,7 @@ export interface SubmissionDispatchContextRecord {
   endpointId?: string;
   memoryEnabled: boolean;
   skillsEnabled: boolean;
+  selectedSkill?: SkillRef;
   createdAt: string;
 }
 
@@ -264,15 +267,18 @@ export function createSubmissionCoordinator(workspace: WorkspaceStore): Submissi
           `INSERT INTO submission_dispatch_context (
             conversation_id, submission_id, context_revision,
             provider_id, model_id, endpoint_id,
-            memory_enabled, skills_enabled, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            memory_enabled, skills_enabled,
+            selected_skill_id, selected_skill_digest, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(conversation_id, submission_id) DO UPDATE SET
             context_revision = excluded.context_revision,
             provider_id = excluded.provider_id,
             model_id = excluded.model_id,
             endpoint_id = excluded.endpoint_id,
             memory_enabled = excluded.memory_enabled,
-            skills_enabled = excluded.skills_enabled`,
+            skills_enabled = excluded.skills_enabled,
+            selected_skill_id = excluded.selected_skill_id,
+            selected_skill_digest = excluded.selected_skill_digest`,
         ).run(
           record.conversationId,
           record.submissionId,
@@ -282,6 +288,8 @@ export function createSubmissionCoordinator(workspace: WorkspaceStore): Submissi
           record.endpointId ?? null,
           record.memoryEnabled ? 1 : 0,
           record.skillsEnabled ? 1 : 0,
+          record.selectedSkill?.id ?? null,
+          record.selectedSkill?.digest ?? null,
           now,
         );
       });
@@ -296,7 +304,8 @@ export function createSubmissionCoordinator(workspace: WorkspaceStore): Submissi
           .prepare(
             `SELECT conversation_id, submission_id, context_revision,
                     provider_id, model_id, endpoint_id,
-                    memory_enabled, skills_enabled, created_at
+                    memory_enabled, skills_enabled,
+                    selected_skill_id, selected_skill_digest, created_at
              FROM submission_dispatch_context
              WHERE conversation_id = ? AND submission_id = ?`,
           )
@@ -310,6 +319,8 @@ export function createSubmissionCoordinator(workspace: WorkspaceStore): Submissi
               endpoint_id: string | null;
               memory_enabled: number;
               skills_enabled: number;
+              selected_skill_id: string | null;
+              selected_skill_digest: string | null;
               created_at: string;
             }
           | undefined;
@@ -323,6 +334,9 @@ export function createSubmissionCoordinator(workspace: WorkspaceStore): Submissi
           ...(row.endpoint_id !== null ? { endpointId: row.endpoint_id } : {}),
           memoryEnabled: row.memory_enabled !== 0,
           skillsEnabled: row.skills_enabled !== 0,
+          ...(row.selected_skill_id !== null && row.selected_skill_digest !== null
+            ? { selectedSkill: { id: row.selected_skill_id, digest: row.selected_skill_digest } }
+            : {}),
           createdAt: row.created_at,
         };
       });
@@ -336,7 +350,8 @@ export function createSubmissionCoordinator(workspace: WorkspaceStore): Submissi
           .prepare(
             `SELECT conversation_id, submission_id, context_revision,
                     provider_id, model_id, endpoint_id,
-                    memory_enabled, skills_enabled, created_at
+                    memory_enabled, skills_enabled,
+                    selected_skill_id, selected_skill_digest, created_at
              FROM submission_dispatch_context
              WHERE conversation_id = ?
              ORDER BY created_at DESC, rowid DESC
@@ -352,6 +367,8 @@ export function createSubmissionCoordinator(workspace: WorkspaceStore): Submissi
               endpoint_id: string | null;
               memory_enabled: number;
               skills_enabled: number;
+              selected_skill_id: string | null;
+              selected_skill_digest: string | null;
               created_at: string;
             }
           | undefined;
@@ -365,6 +382,9 @@ export function createSubmissionCoordinator(workspace: WorkspaceStore): Submissi
           ...(row.endpoint_id !== null ? { endpointId: row.endpoint_id } : {}),
           memoryEnabled: row.memory_enabled !== 0,
           skillsEnabled: row.skills_enabled !== 0,
+          ...(row.selected_skill_id !== null && row.selected_skill_digest !== null
+            ? { selectedSkill: { id: row.selected_skill_id, digest: row.selected_skill_digest } }
+            : {}),
           createdAt: row.created_at,
         };
       });

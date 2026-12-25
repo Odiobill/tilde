@@ -175,7 +175,12 @@ import {
   type TaskAcknowledgementStore,
 } from './task-evidence.js';
 import {
+  createSkillContext,
+  type SkillContext,
+} from './skill-context.js';
+import {
   createSkillRegistry,
+  SkillApprovalError,
   type SkillRegistry,
 } from './skill-registry.js';
 import {
@@ -260,6 +265,7 @@ export interface SendInput {
   requestId?: string;
   contextRevision?: string;
   draftRevision?: string;
+  skill?: SkillRef;
 }
 
 export interface TildeEngine {
@@ -782,6 +788,8 @@ export async function createTildeEngine(
   let contextStore: ContextStore | undefined;
   let modelProfiles: ModelProfileStore | undefined;
   let skillRegistry: SkillRegistry | undefined;
+  let skillContext: SkillContext | undefined;
+  const selectedSkillPromptCache = new Map<string, string>();
   let unsubConfigChange: (() => void) | undefined;
   let unsubAuthChange: (() => void) | undefined;
   let modelCacheGeneration = 0;
@@ -2352,6 +2360,18 @@ export async function createTildeEngine(
           );
         }
       }
+      if (
+        persistedDispatch?.selectedSkill &&
+        (!persistedDispatch.skillsEnabled || !rec.view.skills)
+      ) {
+        throw new SkillApprovalError(
+          'SKILL_NOT_APPROVED',
+          'Local skills are disabled for this conversation; cannot dispatch skill-bound turn',
+        );
+      }
+      if (persistedDispatch?.selectedSkill) {
+        await skillRegistry!.requireApproved(persistedDispatch.selectedSkill);
+      }
     },
 
     async admitSend(input: SendInput): Promise<{ submissionId: string }> {
@@ -2399,6 +2419,7 @@ export async function createTildeEngine(
           providerId: ensured.destination.providerId || undefined,
           modelId: ensured.destination.modelId || undefined,
           contextRevision: input.contextRevision,
+          ...(input.skill ? { skill: input.skill } : {}),
         });
 
         // Reconcile already-accepted requestId before checking stale revisions.
@@ -2465,6 +2486,16 @@ export async function createTildeEngine(
           throw new ConversationArchivedError(input.conversationId);
         }
 
+        if (input.skill) {
+          if (!ensured.skills) {
+            throw new SkillApprovalError(
+              'SKILL_NOT_APPROVED',
+              'Local skills are disabled for this conversation.',
+            );
+          }
+          await skillRegistry!.requireApproved(input.skill);
+        }
+
         // Verify live destination & endpoint fingerprint before reserving or submitting.
         await engine.assertDispatchContext(input.conversationId, ensured.revision);
 
@@ -2529,6 +2560,7 @@ export async function createTildeEngine(
           ...(ensured.destination.endpointId ? { endpointId: ensured.destination.endpointId } : {}),
           memoryEnabled: ensured.memory,
           skillsEnabled: ensured.skills,
+          ...(input.skill ? { selectedSkill: input.skill } : {}),
         });
 
         if (input.draftRevision && drafts) {
@@ -2606,6 +2638,36 @@ export async function createTildeEngine(
           contextStore?.bumpAllSkillsEnabledRevisions();
         },
       });
+      skillContext = createSkillContext({
+        registry: skillRegistry,
+        contextStore,
+        onSkillLoaded: (conversationId, _submissionId, prov) => {
+          const ts = nowIso();
+          emit({
+            type: 'activity_completed',
+            conversationId,
+            activity: {
+              id: `skill:${prov.id}:${Date.now()}`,
+              conversationId,
+              kind: 'tool',
+              name: 'skill_load',
+              title: prov.reference
+                ? `Loaded skill ${prov.name} (${prov.reference} · ${prov.digest.slice(0, 19)})`
+                : `Loaded skill ${prov.name} (${prov.digest.slice(0, 19)})`,
+              status: 'completed',
+              skillInvocation: {
+                id: prov.id,
+                name: prov.name,
+                digest: prov.digest,
+                ...(prov.reference ? { reference: prov.reference } : {}),
+              },
+              startedAt: ts,
+              completedAt: ts,
+            },
+            timestamp: ts,
+          });
+        },
+      });
       unsubConfigChange = options.config.onChange?.(() => {
         invalidateModelCacheInternal();
       });
@@ -2675,24 +2737,98 @@ export async function createTildeEngine(
 
       const appRegistry = createRegistry();
 
+      const resolveActiveSubmission = (conversationId: string): {
+        submissionId: string;
+        persisted?: ReturnType<SubmissionCoordinator['getDispatchContext']>;
+      } => {
+        const parsedId = parseConversationId(conversationId);
+        const liveSubId =
+          parsedId !== undefined
+            ? observedConversations.get(parsedId)?.activeSubmissionId
+            : undefined;
+        const activeSubId =
+          liveSubId ??
+          activeSubmissionByConv.get(conversationId) ??
+          queuedSubmissionsByConv.get(conversationId)?.[0];
+        const persisted =
+          (activeSubId !== undefined
+            ? submissions?.getDispatchContext(conversationId, activeSubId)
+            : undefined) ?? submissions?.getLatestDispatchContext(conversationId);
+        return {
+          submissionId: persisted?.submissionId ?? activeSubId ?? `conv:${conversationId}`,
+          persisted,
+        };
+      };
+
       const toolsExtension = createTildeToolsExtension({
         memory: options.memory,
         memoryJournal,
-        isMemoryEnabled: (conversationId) => contextStore?.isMemoryEnabled(conversationId) ?? true,
+        isMemoryEnabled: (conversationId) => {
+          const { persisted } = resolveActiveSubmission(conversationId);
+          return persisted?.memoryEnabled ?? contextStore?.isMemoryEnabled(conversationId) ?? true;
+        },
+        isSkillsEnabled: (conversationId) => {
+          const { persisted } = resolveActiveSubmission(conversationId);
+          const liveEnabled = contextStore?.isSkillsEnabled(conversationId) ?? true;
+          if (!liveEnabled) return false;
+          return persisted?.skillsEnabled ?? true;
+        },
+        getSkillPromptState: async (conversationId) => {
+          const { submissionId, persisted } = resolveActiveSubmission(conversationId);
+          const liveEnabled = contextStore?.isSkillsEnabled(conversationId) ?? true;
+          const skillsEnabled = liveEnabled && (persisted?.skillsEnabled ?? true);
+          skillContext?.bindTurn(submissionId, {
+            conversationId,
+            skillsEnabled,
+            ...(persisted?.selectedSkill ? { selectedSkill: persisted.selectedSkill } : {}),
+          });
+          if (!skillsEnabled || !skillContext) {
+            return { skillsEnabled: false };
+          }
+          const catalog = await skillContext.catalogFor(conversationId, { skillsEnabled: true });
+          let selectedSkillText: string | undefined;
+          if (persisted?.selectedSkill) {
+            const detailed = await skillContext.loadForTurnDetailed(
+              submissionId,
+              persisted.selectedSkill,
+            );
+            if (!detailed.deduplicated) {
+              selectedSkillPromptCache.set(submissionId, detailed.text);
+              selectedSkillText = detailed.text;
+            } else {
+              selectedSkillText = selectedSkillPromptCache.get(submissionId) ?? detailed.text;
+            }
+          }
+          return {
+            skillsEnabled: true,
+            catalog,
+            ...(selectedSkillText !== undefined ? { selectedSkillText } : {}),
+          };
+        },
+        loadSkillForConversation: async (conversationId, ref, reference) => {
+          const { submissionId, persisted } = resolveActiveSubmission(conversationId);
+          const liveEnabled = contextStore?.isSkillsEnabled(conversationId) ?? true;
+          const skillsEnabled = liveEnabled && (persisted?.skillsEnabled ?? true);
+          if (!skillContext) {
+            throw new SkillApprovalError('SKILL_NOT_APPROVED', 'Skill context is unavailable.');
+          }
+          if (!skillContext.getTurnBinding(submissionId)) {
+            skillContext.bindTurn(submissionId, {
+              conversationId,
+              skillsEnabled,
+              ...(persisted?.selectedSkill ? { selectedSkill: persisted.selectedSkill } : {}),
+            });
+          }
+          const loaded = await skillContext.loadForTurnDetailed(submissionId, ref, reference);
+          return {
+            text: loaded.text,
+            name: loaded.bundle.name,
+            digest: loaded.bundle.ref.digest,
+            ...(reference ? { reference } : {}),
+          };
+        },
         assertDispatchContext: async (conversationId) => {
-          const parsedId = parseConversationId(conversationId);
-          const liveSubId =
-            parsedId !== undefined
-              ? observedConversations.get(parsedId)?.activeSubmissionId
-              : undefined;
-          const activeSubId =
-            liveSubId ??
-            activeSubmissionByConv.get(conversationId) ??
-            queuedSubmissionsByConv.get(conversationId)?.[0];
-          const persisted =
-            (activeSubId !== undefined
-              ? submissions?.getDispatchContext(conversationId, activeSubId)
-              : undefined) ?? submissions?.getLatestDispatchContext(conversationId);
+          const { persisted } = resolveActiveSubmission(conversationId);
           if (persisted) {
             await engine.assertDispatchContext(
               conversationId,
@@ -2701,7 +2837,6 @@ export async function createTildeEngine(
             );
             return;
           }
-          // Legacy or unsubmitted turn: verify persisted endpoint/destination if present.
           const rec = contextStore?.getRecord(conversationId);
           if (
             rec &&
