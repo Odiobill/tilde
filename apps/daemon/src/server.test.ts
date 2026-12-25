@@ -3030,7 +3030,7 @@ describe('DaemonServer & tilde-agentd IPC', () => {
     }
   });
 
-  it('proposes disabled schedules, prepares bindings over socket, and gates arming until dispatch capability exists (M4B.3)', async () => {
+  it('proposes disabled schedules, prepares bindings over socket, and gates arming when dispatch capability is disabled (M4B.3)', async () => {
     const { paths } = await makeTestEnv();
     const config = createConfigStore(paths);
     const auth = createAuthManager({ paths, config, env: {} });
@@ -3041,6 +3041,7 @@ describe('DaemonServer & tilde-agentd IPC', () => {
       auth,
       memory,
       profile: SAMPLE_PROFILE,
+      scheduleDispatchEnabled: false,
     });
     await engine.start();
     const server = createDaemonServer({ paths, engine, config, auth, memory });
@@ -3077,7 +3078,7 @@ describe('DaemonServer & tilde-agentd IPC', () => {
       assert.equal(prepared.binding.revision, proposed.revision);
       assert.match(prepared.binding.id, /^[a-f0-9]{32}$/);
 
-      // Before M4B.5 enables dispatch capability, arming must fail closed on the daemon.
+      // When dispatch capability is disabled, arming must fail closed on the daemon.
       await assert.rejects(
         () =>
           client.call('schedules.arm', {
@@ -3087,6 +3088,87 @@ describe('DaemonServer & tilde-agentd IPC', () => {
         (err: unknown) =>
           err instanceof RpcError && err.message.includes('SCHEDULE_DISPATCH_UNAVAILABLE'),
       );
+    } finally {
+      await client.close();
+      await engine.close();
+    }
+  });
+
+  it('arms and triggers a scheduled disk report end-to-end with schedules.dispatch capability (M4B.5)', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    const auth = createAuthManager({ paths, config, env: {} });
+    const memory = createMemoryStore(paths.memoryPath);
+    const launcher = '/home/example/.local/bin/tilde';
+    let liveCrontab = '';
+    const monday0800 = new Date('2026-12-21T07:00:00.000Z'); // Mon 08:00 Europe/Rome
+
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+      scheduleHostZone: () => 'Europe/Rome',
+      scheduleReadCrontab: async () => liveCrontab,
+      scheduleNow: () => monday0800,
+    });
+    await engine.start();
+    const server = createDaemonServer({ paths, engine, config, auth, memory });
+    serversToStop.push(server);
+    await server.start();
+    const client = await connectRpcClient(paths.socketPath);
+    try {
+      const health = await client.call<{ capabilities?: string[]; installationId?: string }>(
+        'health',
+        undefined,
+      );
+      assert.ok(health.capabilities?.includes('schedules.dispatch'));
+      assert.ok(health.installationId);
+
+      const proposed = await client.call<{ id: string; revision: string }>('schedules.propose', {
+        definition: {
+          zone: 'Europe/Rome',
+          hour: 8,
+          minute: 0,
+          weekdays: [1],
+          mountId: '/',
+          backupBytes: '1',
+        },
+      });
+      const prepared = await client.call<{
+        binding: { id: string; scheduleId: string; revision: string; installationId: string };
+      }>('schedules.prepare', { id: proposed.id, launcherPath: launcher });
+
+      liveCrontab = `# tilde schedule ${prepared.binding.id}\n0 8 * * 1 '${launcher}' schedule run ${prepared.binding.id}\n`;
+      const armed = await client.call<{ status: string }>('schedules.arm', {
+        binding: prepared.binding,
+        revision: proposed.revision,
+        cronTableText: liveCrontab,
+        launcherPath: launcher,
+      });
+      assert.equal(armed.status, 'armed');
+
+      const triggered = await client.call<{ status: string; runId?: string }>(
+        'schedules.trigger',
+        { bindingId: prepared.binding.id },
+      );
+      assert.equal(triggered.status, 'admitted');
+      assert.ok(triggered.runId);
+      await engine.getReportRunner().whenIdle();
+
+      const occ = engine.getReportRunner().getOccurrence(triggered.runId);
+      assert.equal(occ?.status, 'completed');
+      assert.equal(occ?.report?.status, 'ok');
+
+      // Duplicate trigger on same Monday must be refused and linked to existing runId.
+      const dup = await client.call<{ status: string; code?: string; runId?: string }>(
+        'schedules.trigger',
+        { bindingId: prepared.binding.id },
+      );
+      assert.equal(dup.status, 'refused');
+      assert.equal(dup.code, 'ALREADY_CLAIMED');
+      assert.equal(dup.runId, triggered.runId);
     } finally {
       await client.close();
       await engine.close();

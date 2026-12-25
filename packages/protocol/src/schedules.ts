@@ -151,3 +151,54 @@ export interface SchedulesTriggerResult {
   code?: string;
   reason?: string;
 }
+
+export interface ScheduleOccurrence {
+  scheduleId: string;
+  intendedDate: string;
+  occurrenceKey: string;
+  runId: string;
+  requestId: string;
+  bindingId?: string;
+  scheduleRevision: Revision;
+  zone: string;
+  status: ScheduleOccurrenceStatus;
+  refusalCode?: string;
+  refusalReason?: string;
+  dispatchIntentAt?: string;
+  modelDispatched: boolean;
+  report?: ReportResult;
+  startedAt?: string;
+  updatedAt: string;
+  completedAt?: string;
+}
+
+export interface ScheduleAttemptRecord {
+  id: string;
+  scheduleId?: string;
+  bindingId?: string;
+  intendedDate?: string;
+  observedAt: string;
+  outcome: 'admitted' | 'refused';
+  code?: string;
+  summary: string;
+  linkedRunId?: string;
+}
+
+export interface ScheduleObservedStatus {
+  state:
+    | 'scheduled'
+    | 'running'
+    | 'completed'
+    | 'failed'
+    | 'cancelled'
+    | 'outcome_unknown'
+    | 'blocked'
+    | 'skipped'
+    | 'no_run_observed'
+    | 'paused'
+    | 'disabled';
+  label: string;
+  intendedDate?: string;
+  runId?: string;
+  detail?: string;
+}

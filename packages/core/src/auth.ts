@@ -387,6 +387,44 @@ export class AuthManager {
     };
   }
 
+  /**
+   * Read-only credential store for unattended report execution.
+   * Forbids any credential writes, refreshes, or deletions.
+   */
+  createReadOnlyCredentialStore(): CredentialStore {
+    return {
+      read: async (providerId, options) => {
+        options?.signal?.throwIfAborted();
+        const authPath = await this.resolveAuthPath();
+        const { data } = await readAuthMapStrict(authPath);
+        const entry = Object.hasOwn(data, providerId) ? data[providerId] : undefined;
+        return isStoredCredential(entry) ? structuredClone(entry) : undefined;
+      },
+      list: async (options): Promise<readonly CredentialInfo[]> => {
+        options?.signal?.throwIfAborted();
+        const authPath = await this.resolveAuthPath();
+        const { data } = await readAuthMapStrict(authPath);
+        const entries: CredentialInfo[] = [];
+        for (const [providerId, entry] of Object.entries(data)) {
+          if (isStoredCredential(entry)) {
+            entries.push({ providerId, type: entry.type });
+          }
+        }
+        return entries;
+      },
+      modify: async () => {
+        throw new Error(
+          'UNATTENDED_AUTH_WRITE_FORBIDDEN: Credential writes and OAuth refreshes are forbidden during unattended report execution',
+        );
+      },
+      delete: async () => {
+        throw new Error(
+          'UNATTENDED_AUTH_WRITE_FORBIDDEN: Credential deletes are forbidden during unattended report execution',
+        );
+      },
+    };
+  }
+
   private async resolveProviderDefinitions(): Promise<
     Array<{ provider: Provider; kind: 'builtin' | 'custom'; custom?: CustomProviderConfig }>
   > {
@@ -656,6 +694,25 @@ export class AuthManager {
 
     const models = createModels({
       credentials: this.createCredentialStore(),
+      authContext: this.authContext,
+    });
+    models.setProvider(match.provider);
+    return models;
+  }
+
+  /**
+   * Creates a provider Models instance backed strictly by `createReadOnlyCredentialStore()`
+   * for unattended report interpretation (zero auth prompts, zero credential writes).
+   */
+  async createReadOnlyModelsForProvider(providerId: string): Promise<Models> {
+    assertValidProviderId(providerId);
+    const definitions = await this.resolveProviderDefinitions();
+    const match = definitions.find((entry) => entry.provider.id === providerId);
+    if (!match) {
+      throw new Error(`Unknown provider: ${providerId}`);
+    }
+    const models = createModels({
+      credentials: this.createReadOnlyCredentialStore(),
       authContext: this.authContext,
     });
     models.setProvider(match.provider);

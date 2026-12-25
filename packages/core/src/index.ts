@@ -83,6 +83,7 @@ export {
 export {
   TaskNotFoundError,
   createTaskAcknowledgementStore,
+  deriveScheduledReportTask,
   deriveTask,
   isEligibleForSkillOffer,
   type TaskAcknowledgementRecord,
@@ -237,3 +238,14 @@ export {
   type ScheduleErrorCode,
   type ScheduleStore,
 } from './schedules.js';
+export {
+  ReportModelError,
+  interpretReport,
+  type InterpretReportDeps,
+  type ReportModelErrorCode,
+} from './report-model.js';
+export {
+  createReportRunner,
+  type CreateReportRunnerOptions,
+  type ReportRunner,
+} from './report-runner.js';

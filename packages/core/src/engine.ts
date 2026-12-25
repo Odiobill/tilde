@@ -192,6 +192,10 @@ import {
   type TaskAcknowledgementStore,
 } from './task-evidence.js';
 import {
+  createReportRunner,
+  type ReportRunner,
+} from './report-runner.js';
+import {
   createScheduleStore,
   type ScheduleStore,
 } from './schedules.js';
@@ -263,6 +267,8 @@ export interface CreateTildeEngineOptions {
   /** Optional schedule store overrides (e.g., host zone or dispatch gate in tests). */
   scheduleDispatchEnabled?: boolean;
   scheduleHostZone?: () => string;
+  scheduleReadCrontab?: () => Promise<string>;
+  scheduleNow?: () => Date;
   /** Test-only injection hook invoked after reserving a requestId and before Pi commit. */
   onAfterReserveBeforeSubmit?: () => void;
   /** Test-only injection hook invoked after Pi commits a submission and before workspace ack. */
@@ -414,6 +420,7 @@ export interface TildeEngine {
   armSchedule(params: SchedulesArmParams): Promise<Schedule>;
   triggerSchedule(bindingId: string): Promise<SchedulesTriggerResult>;
   getScheduleStore(): ScheduleStore;
+  getReportRunner(): ReportRunner;
   subscribe(listener: (event: DaemonEvent) => void): () => void;
 }
 
@@ -843,6 +850,7 @@ export async function createTildeEngine(
   let skillProposals: SkillProposalStore | undefined;
   let skillDrafts: SkillDraftCoordinator | undefined;
   let scheduleStore: ScheduleStore | undefined;
+  let reportRunner: ReportRunner | undefined;
   const selectedSkillPromptCache = new Map<string, string>();
   const pendingDispatchByConv = new Map<
     string,
@@ -2919,34 +2927,58 @@ export async function createTildeEngine(
           });
         },
       });
+      const verifyScheduleDestination = async (
+        dest: { providerId: string; modelId: string; endpointId: string },
+        verifyOpts?: { allowResolve?: boolean },
+      ) => {
+        const resolved = await resolveDestination({
+          providerId: dest.providerId,
+          modelId: dest.modelId,
+          config: options.config,
+          auth: options.auth,
+          modelsFactory: options.modelsFactory,
+        });
+        if (
+          !(verifyOpts?.allowResolve && dest.endpointId === 'resolve') &&
+          resolved.endpointId !== dest.endpointId
+        ) {
+          throw new Error(
+            `Destination endpoint mismatch for ${dest.providerId}/${dest.modelId}: expected ${dest.endpointId}, resolved ${resolved.endpointId}`,
+          );
+        }
+        return {
+          providerId: resolved.providerId,
+          modelId: resolved.modelId,
+          endpointId: resolved.endpointId,
+        };
+      };
       scheduleStore = createScheduleStore({
         workspace,
         skillRegistry,
-        dispatchEnabled: options.scheduleDispatchEnabled ?? false,
+        dispatchEnabled: options.scheduleDispatchEnabled ?? true,
         ...(options.scheduleHostZone ? { getHostZone: options.scheduleHostZone } : {}),
-        verifyDestination: async (dest, verifyOpts) => {
-          const resolved = await resolveDestination({
-            providerId: dest.providerId,
-            modelId: dest.modelId,
-            config: options.config,
-            auth: options.auth,
-            modelsFactory: options.modelsFactory,
-          });
-          if (
-            !(verifyOpts?.allowResolve && dest.endpointId === 'resolve') &&
-            resolved.endpointId !== dest.endpointId
-          ) {
-            throw new Error(
-              `Destination endpoint mismatch for ${dest.providerId}/${dest.modelId}: expected ${dest.endpointId}, resolved ${resolved.endpointId}`,
-            );
-          }
-          return {
-            providerId: resolved.providerId,
-            modelId: resolved.modelId,
-            endpointId: resolved.endpointId,
-          };
-        },
+        ...(options.scheduleNow ? { now: options.scheduleNow } : {}),
+        verifyDestination: verifyScheduleDestination,
       });
+      reportRunner = createReportRunner({
+        workspace,
+        paths: options.paths,
+        scheduleStore,
+        skillRegistry,
+        ...(options.scheduleHostZone ? { getHostZone: options.scheduleHostZone } : {}),
+        ...(options.scheduleReadCrontab ? { readCrontab: options.scheduleReadCrontab } : {}),
+        ...(options.scheduleNow ? { now: options.scheduleNow } : {}),
+        verifyDestination: (dest) => verifyScheduleDestination(dest, { allowResolve: false }),
+        modelsFactory: (providerId) =>
+          options.modelsFactory
+            ? options.modelsFactory(providerId)
+            : options.auth.createReadOnlyModelsForProvider(providerId),
+        knownSecrets: () =>
+          typeof options.auth.getKnownSecretValues === 'function'
+            ? options.auth.getKnownSecretValues()
+            : [],
+      });
+      reportRunner.reconcileOnStartup();
       unsubConfigChange = options.config.onChange?.(() => {
         invalidateModelCacheInternal();
       });
@@ -3394,6 +3426,8 @@ export async function createTildeEngine(
         unsubAuthChange = undefined;
         scheduleStore?.dispose();
         scheduleStore = undefined;
+        await reportRunner?.whenIdle().catch(() => undefined);
+        reportRunner = undefined;
         exportPager.clear();
         detachController.abort(new Error('TildeEngine closing'));
         for (const active of activeElevations.values()) {
@@ -4931,7 +4965,10 @@ export async function createTildeEngine(
 
     async triggerSchedule(bindingId: string): Promise<SchedulesTriggerResult> {
       assertStarted();
-      return await scheduleStore!.trigger(bindingId);
+      if (!scheduleStore!.dispatchEnabled) {
+        return await scheduleStore!.trigger(bindingId);
+      }
+      return await reportRunner!.admitReport(bindingId);
     },
 
     getScheduleStore(): ScheduleStore {
@@ -4940,6 +4977,14 @@ export async function createTildeEngine(
         throw new Error('ScheduleStore is not initialized');
       }
       return scheduleStore;
+    },
+
+    getReportRunner(): ReportRunner {
+      assertStarted();
+      if (!reportRunner) {
+        throw new Error('ReportRunner is not initialized');
+      }
+      return reportRunner;
     },
 
     subscribe(listener: (event: DaemonEvent) => void): () => void {

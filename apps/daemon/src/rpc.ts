@@ -142,6 +142,7 @@ export const DAEMON_CAPABILITIES: readonly string[] = Object.freeze([
   'models.profiles',
   'send.context_gate',
   'skills.local',
+  'schedules.dispatch',
 ]);
 
 export interface DaemonRpcDeps {

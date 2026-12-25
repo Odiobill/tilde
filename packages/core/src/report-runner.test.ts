@@ -1,0 +1,372 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, it } from 'node:test';
+import { createModels, fauxAssistantMessage, fauxProvider, type TranscriptContext } from '@earendil-works/pi-ai';
+import { renderCron } from '@tilde/linux';
+import {
+  acquireMaintenance,
+  resolveRuntimePaths,
+  type DiskObservation,
+} from '@tilde/protocol';
+import { createReportRunner } from './report-runner.js';
+import { createScheduleStore } from './schedules.js';
+import { createSkillRegistry } from './skill-registry.js';
+import { openWorkspace } from './workspace.js';
+
+const MOCK_OBS: DiskObservation = {
+  kind: 'disk_headroom',
+  mountId: '/mnt/backup',
+  fsType: 'ext4',
+  totalBytes: '50000000000',
+  availableBytes: '7600000000',
+  expectedBackupBytes: '10000000000',
+  fits: false,
+  shortfallBytes: '2400000000',
+  checkedAt: '2026-12-21T07:00:00.000Z',
+};
+
+describe('report-runner (M4B.5)', () => {
+  it('duplicate triggers, ambiguous delivery and skill revocation block inference', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'tilde-m4b5-runner-'));
+    try {
+      const paths = resolveRuntimePaths({
+        HOME: tmpRoot,
+        XDG_DATA_HOME: path.join(tmpRoot, 'data'),
+        XDG_CONFIG_HOME: path.join(tmpRoot, 'config'),
+        XDG_RUNTIME_DIR: path.join(tmpRoot, 'run'),
+      });
+      await fs.mkdir(path.join(paths.skillsDir, 'disk-advice'), { recursive: true, mode: 0o700 });
+      await fs.writeFile(
+        path.join(paths.skillsDir, 'disk-advice', 'SKILL.md'),
+        [
+          '---',
+          'name: disk-advice',
+          'description: Explain disk headroom calmly.',
+          '---',
+          '',
+          'Explain the shortfall in two sentences.',
+        ].join('\n'),
+        { mode: 0o600 },
+      );
+
+      const launcher = '/home/example/.local/bin/tilde';
+      let currentNow = new Date('2026-12-21T07:00:00.000Z'); // Monday 08:00 Europe/Rome
+      let liveCrontab = '';
+      let defaultRequests = 0;
+      let approvedRequests = 0;
+      let replayedRequests = 0;
+      let toolsOffered = 0;
+
+      const workspace = openWorkspace(paths);
+      const registry = createSkillRegistry({ workspace, paths });
+      const store = createScheduleStore({
+        workspace,
+        skillRegistry: registry,
+        dispatchEnabled: true,
+        getHostZone: () => 'Europe/Rome',
+        listMounts: async () => [{ mountPoint: '/mnt/backup', fsType: 'ext4' }],
+        verifyDestination: async (d) => d,
+        now: () => currentNow,
+      });
+
+      const faux = fauxProvider({
+        provider: 'test-prov',
+        models: [{ id: 'test-model', name: 'Test Model' }],
+      });
+      let modelMode: 'default' | 'approved' | 'ambiguous' = 'default';
+      faux.setResponses([
+        (ctx: TranscriptContext) => {
+          toolsOffered += (ctx as { tools?: unknown[] }).tools?.length ?? 0;
+          if (modelMode === 'default') defaultRequests += 1;
+          else if (modelMode === 'approved') approvedRequests += 1;
+          else replayedRequests += 1;
+          return fauxAssistantMessage('Backup target is short by 2.4 GB.');
+        },
+        (ctx: TranscriptContext) => {
+          toolsOffered += (ctx as { tools?: unknown[] }).tools?.length ?? 0;
+          replayedRequests += 1;
+          return fauxAssistantMessage('Should never replay.');
+        },
+      ]);
+      const models = createModels();
+      models.setProvider(faux.provider);
+
+      const runner = createReportRunner({
+        workspace,
+        paths,
+        scheduleStore: store,
+        skillRegistry: registry,
+        getHostZone: () => 'Europe/Rome',
+        readCrontab: async () => liveCrontab,
+        collectDisk: async () => MOCK_OBS,
+        verifyDestination: async (d) => d,
+        modelsFactory: async () => models,
+        supportsNoRetry: true,
+        uid: 1000,
+        now: () => currentNow,
+      });
+
+      try {
+        // 1. Deterministic default schedule: concurrent triggers admit exactly 1, 0 model requests.
+        modelMode = 'default';
+        const defaultSched = await store.propose({
+          definition: {
+            zone: 'Europe/Rome',
+            hour: 8,
+            minute: 0,
+            weekdays: [1],
+            mountId: '/mnt/backup',
+            backupBytes: '10000000000',
+          },
+        });
+        const prep1 = await store.prepare({ id: defaultSched.id, launcherPath: launcher });
+        liveCrontab = `${renderCron(defaultSched, prep1.binding, launcher)}\n`;
+        await store.arm({
+          binding: prep1.binding,
+          revision: defaultSched.revision,
+          cronTableText: liveCrontab,
+          launcherPath: launcher,
+        });
+
+        const concurrentResults = await Promise.all([
+          runner.admitReport(prep1.binding.id, currentNow),
+          runner.admitReport(prep1.binding.id, currentNow),
+          runner.admitReport(prep1.binding.id, currentNow),
+        ]);
+        const concurrentAccepted = concurrentResults.filter((r) => r.status === 'admitted').length;
+        await runner.whenIdle();
+
+        // 2. Approved opt-in interpretation schedule: exactly 1 tool-free request.
+        modelMode = 'approved';
+        const listedSkills = await registry.list();
+        const skillView = listedSkills.items[0]!;
+        const enabledSkill = await registry.setEnabled({
+          ref: { id: skillView.id, digest: skillView.digest },
+          enabled: true,
+          expectedRevision: skillView.revision,
+        });
+
+        const interpSched = await store.propose({
+          definition: {
+            zone: 'Europe/Rome',
+            hour: 8,
+            minute: 0,
+            weekdays: [1, 2],
+            mountId: '/mnt/backup',
+            backupBytes: '10000000000',
+            interpretation: {
+              destination: {
+                providerId: 'test-prov',
+                modelId: 'test-model',
+                endpointId: 'ep:1234',
+              },
+              consent: true,
+              skill: { id: enabledSkill.id, digest: enabledSkill.digest },
+              referenceIds: [],
+              budgets: {
+                maxInputBytes: 32_768,
+                maxOutputTokens: 1_024,
+                timeoutMs: 30_000,
+              },
+            },
+          },
+        });
+        const prep2 = await store.prepare({ id: interpSched.id, launcherPath: launcher });
+        liveCrontab += `${renderCron(interpSched, prep2.binding, launcher)}\n`;
+        await store.arm({
+          binding: prep2.binding,
+          revision: interpSched.revision,
+          cronTableText: liveCrontab,
+          launcherPath: launcher,
+        });
+
+        const admittedInterp = await runner.admitReport(prep2.binding.id, currentNow);
+        assert.equal(admittedInterp.status, 'admitted');
+        await runner.whenIdle();
+
+        const occ2 = runner.getOccurrence(admittedInterp.runId!);
+        assert.equal(occ2?.status, 'completed');
+        assert.match(occ2?.report?.interpretation ?? '', /2\.4 GB/);
+
+        // 3. Ambiguous delivery (crash after dispatch_intent_at) -> restart marks outcome_unknown without replay.
+        modelMode = 'ambiguous';
+        const tuesdayNow = new Date('2026-12-22T07:00:00.000Z'); // Tuesday 08:00 Europe/Rome
+        currentNow = tuesdayNow;
+
+        const crashingRunner = createReportRunner({
+          workspace,
+          paths,
+          scheduleStore: store,
+          skillRegistry: registry,
+          getHostZone: () => 'Europe/Rome',
+          readCrontab: async () => liveCrontab,
+          collectDisk: async () => MOCK_OBS,
+          verifyDestination: async (d) => d,
+          modelsFactory: async () => models,
+          supportsNoRetry: true,
+          uid: 1000,
+          now: () => tuesdayNow,
+          onAfterDispatchIntentBeforeContact: () => {
+            throw new Error('SIMULATED_CRASH_AFTER_DISPATCH_INTENT');
+          },
+        });
+        const crashedAdmission = await crashingRunner.admitReport(prep2.binding.id, tuesdayNow);
+        assert.equal(crashedAdmission.status, 'admitted');
+        await crashingRunner.whenIdle();
+
+        // Simulate restart reconciliation: must mark outcome_unknown and NEVER replay!
+        const restartedRunner = createReportRunner({
+          workspace,
+          paths,
+          scheduleStore: store,
+          skillRegistry: registry,
+          getHostZone: () => 'Europe/Rome',
+          readCrontab: async () => liveCrontab,
+          collectDisk: async () => MOCK_OBS,
+          verifyDestination: async (d) => d,
+          modelsFactory: async () => models,
+          supportsNoRetry: true,
+          uid: 1000,
+          now: () => tuesdayNow,
+        });
+        restartedRunner.reconcileOnStartup();
+        const afterRestart = restartedRunner.getOccurrence(crashedAdmission.runId!);
+        assert.equal(afterRestart?.status, 'outcome_unknown');
+
+        // Duplicate trigger on Tuesday after restart must NOT replay!
+        const retryTrigger = await restartedRunner.admitReport(prep2.binding.id, tuesdayNow);
+        assert.equal(retryTrigger.status, 'refused');
+        assert.equal(retryTrigger.runId, crashedAdmission.runId);
+        await restartedRunner.whenIdle();
+
+        // 4. Skill revocation immediately pauses dependent schedule and blocks new admission.
+        await registry.setEnabled({
+          ref: { id: enabledSkill.id, digest: enabledSkill.digest },
+          enabled: false,
+          expectedRevision: enabledSkill.revision,
+        });
+        const afterRevoke = store.get(interpSched.id);
+        assert.equal(afterRevoke?.status, 'paused');
+        assert.equal(afterRevoke?.pauseReason, 'skill_changed');
+
+        const wednesdayNow = new Date('2026-12-28T07:00:00.000Z');
+        const blockedAfterRevoke = await restartedRunner.admitReport(prep2.binding.id, wednesdayNow);
+        assert.equal(blockedAfterRevoke.status, 'refused');
+
+        assert.equal(concurrentAccepted, 1);
+        assert.equal(defaultRequests, 0);
+        assert.equal(approvedRequests, 1);
+        assert.equal(replayedRequests + toolsOffered, 0);
+      } finally {
+        store.dispose();
+        workspace.close();
+      }
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('blocks overlaps across midnight, respects maintenance lock, persists cancellation, and distinguishes No run observed', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'tilde-m4b5-edge-'));
+    try {
+      const paths = resolveRuntimePaths({
+        HOME: tmpRoot,
+        XDG_DATA_HOME: path.join(tmpRoot, 'data'),
+        XDG_CONFIG_HOME: path.join(tmpRoot, 'config'),
+        XDG_RUNTIME_DIR: path.join(tmpRoot, 'run'),
+      });
+      const launcher = '/home/example/.local/bin/tilde';
+      let currentNow = new Date('2026-12-20T22:59:00.000Z'); // Sun 23:59 Europe/Rome
+      let releaseCollection: (() => void) | undefined;
+
+      const workspace = openWorkspace(paths);
+      const registry = createSkillRegistry({ workspace, paths });
+      const store = createScheduleStore({
+        workspace,
+        skillRegistry: registry,
+        dispatchEnabled: true,
+        getHostZone: () => 'Europe/Rome',
+        listMounts: async () => [{ mountPoint: '/mnt/backup', fsType: 'ext4' }],
+        now: () => currentNow,
+      });
+
+      const sched = await store.propose({
+        definition: {
+          zone: 'Europe/Rome',
+          hour: 23,
+          minute: 59,
+          weekdays: [0, 1, 2, 3, 4, 5, 6],
+          mountId: '/mnt/backup',
+          backupBytes: '1000000',
+        },
+      });
+      const prep = await store.prepare({ id: sched.id, launcherPath: launcher });
+      const liveCrontab = `${renderCron(sched, prep.binding, launcher)}\n`;
+      await store.arm({
+        binding: prep.binding,
+        revision: sched.revision,
+        cronTableText: liveCrontab,
+        launcherPath: launcher,
+      });
+
+      const runner = createReportRunner({
+        workspace,
+        paths,
+        scheduleStore: store,
+        skillRegistry: registry,
+        getHostZone: () => 'Europe/Rome',
+        readCrontab: async () => liveCrontab,
+        collectDisk: async () => {
+          await new Promise<void>((resolve) => {
+            releaseCollection = resolve;
+          });
+          return MOCK_OBS;
+        },
+        uid: 1000,
+        now: () => currentNow,
+      });
+
+      try {
+        // Admitted Sunday 23:59, still running past midnight into Monday 23:59 -> overlap refused!
+        const first = await runner.admitReport(prep.binding.id, currentNow);
+        assert.equal(first.status, 'admitted');
+        const nextDayNow = new Date('2026-12-21T22:59:00.000Z'); // Mon 23:59 Europe/Rome
+        const overlap = await runner.admitReport(prep.binding.id, nextDayNow);
+        assert.equal(overlap.status, 'refused');
+        assert.equal(overlap.code, 'OVERLAPPING_RUN');
+        assert.equal(overlap.runId, first.runId);
+
+        // Cancel the active run durably
+        const cancelled = runner.cancelRun(first.runId!);
+        assert.equal(cancelled, true);
+        releaseCollection?.();
+        await runner.whenIdle();
+        assert.equal(runner.getOccurrence(first.runId!)?.status, 'cancelled');
+
+        // Maintenance lock refuses admission
+        const lease = await acquireMaintenance(paths, { reason: 'backup', operationId: 'maint-1' });
+        try {
+          const tuesdayNow = new Date('2026-12-22T22:59:00.000Z');
+          const duringMaint = await runner.admitReport(prep.binding.id, tuesdayNow);
+          assert.equal(duringMaint.status, 'refused');
+          assert.equal(duringMaint.code, 'MAINTENANCE_ACTIVE');
+        } finally {
+          await lease.release();
+        }
+
+        // Elapsed Wednesday 23:59 with no trigger observed -> "No run observed"
+        const thursdayMorning = new Date('2026-12-24T08:00:00.000Z');
+        const observedStatus = runner.deriveObservedStatus(sched.id, thursdayMorning);
+        assert.equal(observedStatus.state, 'no_run_observed');
+        assert.equal(observedStatus.label, 'No run observed');
+      } finally {
+        store.dispose();
+        workspace.close();
+      }
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+});

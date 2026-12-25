@@ -4,6 +4,8 @@ import type {
   PlanOutcomeCertainty,
   PlanWriterState,
   Revision,
+  Schedule,
+  ScheduleOccurrence,
   TaskActionDescriptor,
   TaskAttentionState,
   TaskRow,
@@ -108,7 +110,7 @@ export function isEligibleForSkillOffer(
     scheduled?: boolean;
   },
 ): boolean {
-  if (options?.scheduled) {
+  if (options?.scheduled || task.conversationId.startsWith('schedule:')) {
     return false;
   }
   if (task.state !== 'completed') {
@@ -440,5 +442,95 @@ export function createTaskAcknowledgementStore(
         };
       });
     },
+  };
+}
+
+/**
+ * Projects a durable scheduled report occurrence into a Task Center `TaskRow`.
+ * Scheduled reports are linked cleanly under `schedule:<scheduleId>` and are
+ * always excluded from M4a skill suggestion offers.
+ */
+export function deriveScheduledReportTask(
+  occurrence: ScheduleOccurrence,
+  schedule: Schedule,
+): TaskRow {
+  const conversationId = `schedule:${schedule.id}`;
+  const submissionId = occurrence.runId;
+  const taskKey = `${conversationId}:${submissionId}`;
+  const title = `Scheduled disk report (${schedule.mountId} · ${occurrence.intendedDate})`;
+
+  let state: TaskAttentionState;
+  let needsAttention = false;
+  let outcomeState: PlanOutcomeCertainty = 'known';
+  let reason: string | undefined;
+  const actions: TaskActionDescriptor[] = [];
+
+  if (occurrence.status === 'admitted' || occurrence.status === 'running') {
+    state = 'running';
+    outcomeState = 'pending';
+    actions.push({ action: 'stop_conversation', label: 'Cancel run', enabled: true });
+  } else if (occurrence.status === 'completed') {
+    state =
+      occurrence.report?.status === 'insufficient_space'
+        ? 'completed_with_warnings'
+        : 'completed';
+    needsAttention = occurrence.report?.status === 'insufficient_space';
+    reason = occurrence.report?.summary;
+    actions.push({ action: 'view_report', label: 'View report', enabled: true });
+  } else if (occurrence.status === 'outcome_unknown') {
+    state = 'outcome_unknown';
+    needsAttention = true;
+    outcomeState = 'unknown';
+    reason = occurrence.refusalReason ?? 'Outcome unknown; inspect before trying again';
+    actions.push({ action: 'review_evidence', label: 'Inspect evidence', enabled: true });
+    if (occurrence.report) {
+      actions.push({ action: 'view_report', label: 'View observation', enabled: true });
+    }
+  } else if (occurrence.status === 'cancelled') {
+    state = 'cancelled';
+    reason = 'Scheduled report cancelled';
+  } else if (occurrence.status === 'blocked' || occurrence.status === 'refused') {
+    state = 'failed';
+    needsAttention = true;
+    reason = occurrence.refusalReason ?? `Blocked (${occurrence.refusalCode ?? 'policy'})`;
+    actions.push({ action: 'review_evidence', label: 'Inspect reason', enabled: true });
+    if (occurrence.report) {
+      actions.push({ action: 'view_report', label: 'View observation', enabled: true });
+    }
+  } else if (occurrence.status === 'skipped') {
+    state = 'cancelled';
+    reason = occurrence.refusalReason ?? 'Skipped';
+  } else {
+    state = 'failed';
+    needsAttention = true;
+    reason = occurrence.refusalReason ?? 'Scheduled report failed';
+    actions.push({ action: 'review_evidence', label: 'Inspect failure', enabled: true });
+  }
+
+  const revision = computeTaskRevision({
+    taskKey,
+    status: occurrence.status,
+    updatedAt: occurrence.updatedAt,
+    completedAt: occurrence.completedAt ?? null,
+    outcomeState,
+  });
+
+  return {
+    taskKey,
+    conversationId,
+    submissionId,
+    title,
+    state,
+    needsAttention,
+    planIds: [],
+    outcomeState,
+    outcome: outcomeState,
+    revision,
+    ...(reason ? { reason } : {}),
+    actions,
+    ...(occurrence.startedAt ? { startedAt: occurrence.startedAt } : {}),
+    updatedAt: occurrence.updatedAt,
+    ...(occurrence.completedAt ? { completedAt: occurrence.completedAt } : {}),
+    latestEvent: occurrence.report?.summary ?? reason ?? occurrence.status,
   };
 }
