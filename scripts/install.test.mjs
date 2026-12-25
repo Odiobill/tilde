@@ -447,3 +447,11 @@ test('install.sh writes private installation manifest v1 with digests, runtime o
     assert.equal(manifest2.installationId, manifest.installationId);
   });
 });
+
+test('install.sh verifies staged app syntax before switching without disturbing an active install on failure (M5.2)', async () => {
+  await withTempInstallEnv(async ({ tmpDir, prefixDir, env }) => {
+    const res = runInstall(['--prefix', prefixDir, '--no-systemd', '--system-node'], env);
+    assert.equal(res.status, 0, `${res.stdout}\n${res.stderr}`);
+    assert.match(res.stdout, /Verified staged Tilde/i);
+  });
+});

@@ -84,6 +84,17 @@ export type CliCommand =
     })
   | { kind: 'backup'; directory?: string; checkpointPlanId?: string; json: boolean }
   | { kind: 'restore'; directory?: string; check: boolean; recover: boolean; allowDirty: boolean; json: boolean }
+  | {
+      kind: 'upgrade';
+      from: string;
+      sha256: string;
+      prefix?: string;
+      stageOnly: boolean;
+      systemNode: boolean;
+      offline: boolean;
+      yes?: boolean;
+      json: boolean;
+    }
   | { kind: 'help'; topic?: string }
   | { kind: 'version' };
 
@@ -946,6 +957,55 @@ function parseSchedule(args: string[]): CliCommand {
   };
 }
 
+function parseUpgrade(args: string[]): CliCommand {
+  const { values, positionals } = runParseArgs(
+    args,
+    {
+      from: { type: 'string' },
+      sha256: { type: 'string' },
+      prefix: { type: 'string' },
+      'stage-only': { type: 'boolean', default: false },
+      'system-node': { type: 'boolean', default: false },
+      offline: { type: 'boolean', default: false },
+      yes: { type: 'boolean', default: false },
+      check: { type: 'boolean', default: false },
+      version: { type: 'string' },
+      json: { type: 'boolean', default: false },
+      help: { type: 'boolean', short: 'h' },
+    },
+    true,
+  );
+  if (values.help) {
+    return { kind: 'help', topic: 'upgrade' };
+  }
+  assertNoPositionals(positionals, 'upgrade');
+  if (values.check || values.version !== undefined) {
+    throw new UsageError(
+      'Remote release checks and self-downloads are not enabled. Use a verified local source bundle: tilde upgrade --from <archive> --sha256 <hex>',
+    );
+  }
+  const from = typeof values.from === 'string' ? values.from.trim() : '';
+  const sha256 = typeof values.sha256 === 'string' ? values.sha256.trim() : '';
+  if (!from || !sha256) {
+    throw new UsageError('upgrade requires both --from <archive> and --sha256 <hex>');
+  }
+  if (!/^[0-9a-f]{64}$/i.test(sha256)) {
+    throw new UsageError('--sha256 must be a 64-character hexadecimal SHA-256 digest');
+  }
+  const prefix = typeof values.prefix === 'string' && values.prefix.trim() ? values.prefix.trim() : undefined;
+  return {
+    kind: 'upgrade',
+    from,
+    sha256: sha256.toLowerCase(),
+    ...(prefix ? { prefix } : {}),
+    stageOnly: Boolean(values['stage-only']),
+    systemNode: Boolean(values['system-node']),
+    offline: Boolean(values.offline),
+    yes: Boolean(values.yes),
+    json: Boolean(values.json),
+  };
+}
+
 function parseHelp(args: string[]): CliCommand {
   const { positionals } = runParseArgs(
     args,
@@ -981,6 +1041,7 @@ const SUBCOMMAND_PARSERS: Record<string, (args: string[]) => CliCommand> = {
   web: parseWeb,
   backup: parseBackup,
   restore: parseRestore,
+  upgrade: parseUpgrade,
   help: parseHelp,
 };
 
@@ -1192,6 +1253,23 @@ const TOPIC_HELP: Record<string, string> = {
     '      --json               Emit JSON output',
     '  -h, --help               Show this help',
   ].join('\n'),
+  upgrade: [
+    'Usage: tilde upgrade --from <archive> --sha256 <hex> [options]',
+    '',
+    'Verify and stage a local Tilde source bundle (.tar.gz) against an independently supplied SHA-256 digest.',
+    'No remote release check or self-download is performed.',
+    '',
+    'Options:',
+    '      --from <archive>     Local .tar.gz source archive to verify and stage',
+    '      --sha256 <hex>       Expected 64-character hex SHA-256 checksum',
+    '      --prefix <dir>       Target installation prefix',
+    '      --stage-only         Verify and stage without switching the active installation',
+    '      --system-node        Require system Node.js >= 22.19.0',
+    '      --offline            Require strictly offline dependency resolution',
+    '      --yes                Confirm switching after preflight summary',
+    '      --json               Emit JSON output',
+    '  -h, --help               Show this help',
+  ].join('\n'),
 };
 
 export function helpText(topic?: string): string {
@@ -1219,6 +1297,7 @@ export function helpText(topic?: string): string {
     '  web [action]             Manage the local web UI bridge (start|stop|status)',
     '  backup <directory>       Create a verified private offline backup',
     '  restore <directory>      Check or restore a verified Tilde snapshot',
+    '  upgrade                  Verify and apply a local Tilde release bundle',
     '  help [command]           Show help for a command',
     '',
     'Options:',

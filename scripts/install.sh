@@ -429,6 +429,21 @@ cp "$REPO_ROOT/package-lock.json" "$LIB_NEW/package-lock.json"
   npm ci --omit=dev --ignore-scripts --prefer-offline --no-audit --no-fund
 )
 
+STAGED_VERSION=$("$NODE_BIN" -e '
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const rootPkg = JSON.parse(fs.readFileSync(path.join(process.argv[1], "package.json"), "utf8"));
+  const cliPkg = JSON.parse(fs.readFileSync(path.join(process.argv[1], "apps/cli/package.json"), "utf8"));
+  if (!rootPkg.version || rootPkg.version !== cliPkg.version) {
+    process.stderr.write("Staged version mismatch between root and CLI package.json\n");
+    process.exit(1);
+  }
+  process.stdout.write(String(rootPkg.version));
+' "$LIB_NEW")
+"$NODE_BIN" --check "$LIB_NEW/apps/cli/dist/main.js"
+"$NODE_BIN" --check "$LIB_NEW/apps/daemon/dist/main.js"
+printf 'Verified staged Tilde v%s\n' "$STAGED_VERSION"
+
 if [ -e "$LIB" ] || [ -L "$LIB" ]; then
   mv "$LIB" "$LIB_OLD"
 fi

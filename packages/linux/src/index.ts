@@ -171,3 +171,20 @@ export {
   type InspectInstallationOptions,
   type ReadInstallationOptions,
 } from './installation.js';
+export {
+  DEFAULT_MIN_FREE_BYTES,
+  MAX_ARCHIVE_BYTES,
+  MAX_ARCHIVE_ENTRIES,
+  MAX_DECOMPRESSED_BYTES,
+  MAX_SINGLE_FILE_BYTES,
+  SourceArchiveError,
+  packUstarTarGz,
+  stageRelease,
+  validateSourceArchive,
+  type SourceArchiveErrorCode,
+  type StageReleaseOptions,
+  type StagedRelease,
+  type TarEntryInput,
+  type ValidatedArchiveEntry,
+  type ValidatedSourceArchive,
+} from './source-archive.js';
