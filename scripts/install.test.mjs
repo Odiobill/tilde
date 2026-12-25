@@ -416,3 +416,34 @@ test('install.sh refuses to bypass backup on a populated legacy 0.2.x data root'
     assert.match(resultNoHome.stderr, /backup/i);
   });
 });
+
+test('install.sh writes private installation manifest v1 with digests, runtime ownership, and preserved installationId (M5.1)', async () => {
+  await withTempInstallEnv(async ({ tmpDir, prefixDir, env }) => {
+    const spacedPrefix = path.join(tmpDir, 'custom prefix');
+    const first = runInstall(['--prefix', spacedPrefix, '--no-systemd'], env);
+    assert.equal(first.status, 0, `${first.stdout}\n${first.stderr}`);
+
+    const manifestPath = path.join(spacedPrefix, 'lib', 'tilde-runtime', 'installation.json');
+    const stats = await fs.lstat(manifestPath);
+    assert.equal(stats.isFile(), true);
+    assert.equal(stats.mode & 0o777, 0o600);
+
+    const manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
+    assert.equal(manifest.manifestVersion, 1);
+    assert.equal(manifest.prefix, spacedPrefix);
+    assert.equal(manifest.uid, process.getuid());
+    assert.equal(manifest.runtimeOwned, false);
+    assert.equal(manifest.ownerKind, 'managed');
+    assert.ok(typeof manifest.installationId === 'string' && manifest.installationId.length >= 16);
+    assert.ok(Array.isArray(manifest.managedFiles) && manifest.managedFiles.length >= 2);
+    assert.ok(manifest.managedFiles.some((f) => f.path === path.join(spacedPrefix, 'bin', 'tilde')));
+    assert.ok(manifest.managedFiles.some((f) => f.path === path.join(spacedPrefix, 'bin', 'tilde-agentd')));
+    assert.deepEqual(manifest.ownedUnits, []);
+
+    // Reinstall preserves installationId
+    const second = runInstall(['--prefix', spacedPrefix, '--no-systemd'], env);
+    assert.equal(second.status, 0, `${second.stdout}\n${second.stderr}`);
+    const manifest2 = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
+    assert.equal(manifest2.installationId, manifest.installationId);
+  });
+});

@@ -350,6 +350,7 @@ install_portable_node() {
 }
 
 NODE_BIN=""
+RUNTIME_OWNED=0
 if [ "$NODE_MODE" != "portable" ]; then
   if command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1; then
     sys_node=$(command -v node)
@@ -380,8 +381,14 @@ if [ -z "$NODE_BIN" ]; then
     fi
   fi
   NODE_BIN="$NODE_LIB/bin/node"
+  RUNTIME_OWNED=1
   PATH="$NODE_LIB/bin:$PATH"
   export PATH
+fi
+
+HAD_LEGACY_INSTALL=0
+if [ ! -e "$PREFIX/lib/tilde-runtime/installation.json" ] && { [ -e "$LIB" ] || [ -e "$BIN/tilde" ] || [ -e "$BIN/tilde-agentd" ]; }; then
+  HAD_LEGACY_INSTALL=1
 fi
 
 printf 'Building Tilde...\n'
@@ -446,6 +453,9 @@ write_launcher() {
 write_launcher "tilde" "$LIB/apps/cli/dist/main.js"
 write_launcher "tilde-agentd" "$LIB/apps/daemon/dist/main.js"
 
+INSTALLED_AGENTD_UNIT=""
+INSTALLED_WEB_UNIT=""
+
 if [ "$USE_SYSTEMD" -eq 1 ]; then
   if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
     UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
@@ -454,11 +464,13 @@ if [ "$USE_SYSTEMD" -eq 1 ]; then
     render_unit "$BIN/tilde-agentd" > "$UNIT_PATH.new"
     chmod 0644 "$UNIT_PATH.new"
     mv -f "$UNIT_PATH.new" "$UNIT_PATH"
+    INSTALLED_AGENTD_UNIT="$UNIT_PATH"
     WEB_UNIT="$UNIT_DIR/tilde-web.service"
     WEB_BIN=$(printf '%s' "$BIN/tilde" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/%/%%/g')
     render_unit "$WEB_BIN" "$REPO_ROOT/packaging/systemd/tilde-web.service" "@TILDE_BIN@" > "$WEB_UNIT.new"
     chmod 0644 "$WEB_UNIT.new"
     mv -f "$WEB_UNIT.new" "$WEB_UNIT"
+    INSTALLED_WEB_UNIT="$WEB_UNIT"
     systemctl --user daemon-reload
     systemctl --user enable --now tilde-agentd.service
     if [ "$WEB_RUNNING" -eq 1 ]; then
@@ -469,6 +481,138 @@ if [ "$USE_SYSTEMD" -eq 1 ]; then
     printf 'systemd --user not available — tilde starts tilde-agentd on demand.\n'
   fi
 fi
+
+# Atomically record private installation ownership manifest v1 under <prefix>/lib/tilde-runtime.
+TILDE_MANIFEST_PREFIX="$PREFIX" \
+TILDE_MANIFEST_LIB="$LIB" \
+TILDE_MANIFEST_NODE_LIB="$NODE_LIB" \
+TILDE_MANIFEST_BIN="$BIN" \
+TILDE_MANIFEST_NODE_BIN="$NODE_BIN" \
+TILDE_MANIFEST_RUNTIME_OWNED="$RUNTIME_OWNED" \
+TILDE_MANIFEST_ADOPTED_LEGACY="$HAD_LEGACY_INSTALL" \
+TILDE_MANIFEST_AGENTD_UNIT="$INSTALLED_AGENTD_UNIT" \
+TILDE_MANIFEST_WEB_UNIT="$INSTALLED_WEB_UNIT" \
+"$NODE_BIN" -e '
+  const crypto = require("node:crypto");
+  const fs = require("node:fs");
+  const path = require("node:path");
+
+  const prefix = process.env.TILDE_MANIFEST_PREFIX;
+  const libDir = process.env.TILDE_MANIFEST_LIB;
+  const nodeLib = process.env.TILDE_MANIFEST_NODE_LIB;
+  const binDir = process.env.TILDE_MANIFEST_BIN;
+  const nodePath = process.env.TILDE_MANIFEST_NODE_BIN;
+  const runtimeOwned = process.env.TILDE_MANIFEST_RUNTIME_OWNED === "1";
+  const adoptedFromLegacy = process.env.TILDE_MANIFEST_ADOPTED_LEGACY === "1";
+  const agentdUnit = process.env.TILDE_MANIFEST_AGENTD_UNIT || "";
+  const webUnit = process.env.TILDE_MANIFEST_WEB_UNIT || "";
+
+  const uid = typeof process.getuid === "function" ? process.getuid() : 0;
+  const stateDir = prefix === "/" ? "/lib/tilde-runtime" : path.posix.join(prefix, "lib", "tilde-runtime");
+  const manifestPath = path.posix.join(stateDir, "installation.json");
+  const runtimeMetaPath = path.posix.join(stateDir, "runtime.json");
+
+  fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  fs.chmodSync(stateDir, 0o700);
+
+  const hashFile = (filePath) => {
+    const stat = fs.lstatSync(filePath);
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      throw new Error("Expected regular file: " + filePath);
+    }
+    const content = fs.readFileSync(filePath);
+    return {
+      sha256: crypto.createHash("sha256").update(content).digest("hex"),
+      size: content.length,
+      mode: stat.mode & 0o777,
+    };
+  };
+
+  let installationId = "";
+  let installedAt = "";
+  for (const candidate of [manifestPath, runtimeMetaPath]) {
+    try {
+      const stat = fs.lstatSync(candidate);
+      if (stat.isFile() && !stat.isSymbolicLink() && stat.uid === uid && (stat.mode & 0o077) === 0) {
+        const parsed = JSON.parse(fs.readFileSync(candidate, "utf8"));
+        if (!installationId && typeof parsed.installationId === "string" && parsed.installationId.trim()) {
+          installationId = parsed.installationId.trim();
+        }
+        if (!installedAt && typeof parsed.installedAt === "string" && parsed.installedAt.trim()) {
+          installedAt = parsed.installedAt.trim();
+        }
+      }
+    } catch {
+      // Ignore missing or unreadable prior metadata.
+    }
+  }
+
+  const now = new Date().toISOString();
+  if (!installationId) installationId = crypto.randomUUID();
+  if (!installedAt) installedAt = now;
+
+  let version = "0.0.0";
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.posix.join(libDir, "package.json"), "utf8"));
+    if (typeof pkg.version === "string" && pkg.version.trim()) version = pkg.version.trim();
+  } catch {}
+
+  const managedFiles = [
+    { path: path.posix.join(binDir, "tilde"), kind: "launcher", ...hashFile(path.posix.join(binDir, "tilde")) },
+    { path: path.posix.join(binDir, "tilde-agentd"), kind: "launcher", ...hashFile(path.posix.join(binDir, "tilde-agentd")) },
+    { path: path.posix.join(libDir, "package.json"), kind: "app-meta", ...hashFile(path.posix.join(libDir, "package.json")) },
+  ];
+
+  const ownedDirectories = [libDir];
+  let runtimeDigest;
+  if (runtimeOwned) {
+    ownedDirectories.push(nodeLib);
+    try {
+      runtimeDigest = hashFile(nodePath).sha256;
+    } catch {}
+  }
+
+  const ownedUnits = [];
+  if (agentdUnit) {
+    ownedUnits.push({ name: "tilde-agentd.service", path: agentdUnit, sha256: hashFile(agentdUnit).sha256 });
+  }
+  if (webUnit) {
+    ownedUnits.push({ name: "tilde-web.service", path: webUnit, sha256: hashFile(webUnit).sha256 });
+  }
+
+  const manifest = {
+    manifestVersion: 1,
+    installationId,
+    prefix,
+    uid,
+    version,
+    installedAt,
+    updatedAt: now,
+    ownerKind: "managed",
+    runtimeOwned,
+    nodePath,
+    nodeVersion: process.versions.node,
+    ...(runtimeDigest ? { runtimeDigest } : {}),
+    managedFiles,
+    ownedDirectories,
+    ownedUnits,
+    ...(adoptedFromLegacy ? { adoptedFromLegacy: true } : {}),
+  };
+
+  const tmpPath = path.posix.join(stateDir, ".installation.tmp-" + process.pid + "-" + crypto.randomUUID());
+  const fd = fs.openSync(tmpPath, "wx", 0o600);
+  try {
+    fs.writeFileSync(fd, JSON.stringify(manifest, null, 2) + "\n", "utf8");
+    fs.fchmodSync(fd, 0o600);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fs.renameSync(tmpPath, manifestPath);
+  } catch (err) {
+    try { fs.closeSync(fd); } catch {}
+    try { fs.unlinkSync(tmpPath); } catch {}
+    throw err;
+  }
+'
 
 case ":${PATH:-}:" in
   *":$BIN:"*)

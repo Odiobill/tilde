@@ -1,23 +1,76 @@
-import { probeWebService, SERVICE_HINT, webServiceOwns } from '../web-service.js';
-import { inspectExistingBridge } from './web.js';
+import fs from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   checkCrontabPolicy,
   createSystemCrontabRunner,
+  detectDesktopSession,
+  inspectInstallation,
   parseTildeCronMarkers,
   readUserCrontab,
   UserCronError,
+  type InstallationReport,
 } from '@tilde/linux';
-import type { MachineProfile, SchedulesListResult } from '@tilde/protocol';
+import {
+  CURRENT_WORKSPACE_SCHEMA,
+  resolveInstallationPaths,
+  resolvePrefixFromLauncher,
+  type MachineProfile,
+  type SchedulesListResult,
+  type WorkspaceManifest,
+} from '@tilde/protocol';
 import type { CliCommand } from '../args.js';
 import type { DaemonStatus } from '../autostart.js';
 import { DaemonRpcError } from '../client.js';
-import { ExitCode, type CliContext } from '../context.js';
+import { CLI_VERSION, ExitCode, type CliContext } from '../context.js';
+import { resolveVerifiedInstallationId } from '../schedule-runtime.js';
 import { findExecutable, probeSystemdUser, runCommand } from '../system.js';
+import {
+  inspectWebAccessCompatibility,
+  probeWebService,
+  SERVICE_HINT,
+  webServiceOwns,
+  type WebAccessCompatibilityReport,
+} from '../web-service.js';
+import { inspectExistingBridge } from './web.js';
 
 export interface DoctorReport {
+  versions: {
+    cli: string;
+    daemon?: string;
+    web?: string;
+    protocolCompatible: boolean;
+    warnings: string[];
+  };
+  schemas: {
+    expectedWorkspaceSchema: number;
+    daemonWorkspaceSchema?: number;
+    manifestSchema?: number;
+    manifestPhase?: string;
+    compatible: boolean;
+    issue?: string;
+  };
+  installation: {
+    prefix: string;
+    status: InstallationReport['status'];
+    installationId?: string;
+    version?: string;
+    runtimeOwned: boolean;
+    managedRemoval: boolean;
+    adoptionRequired: boolean;
+    modifiedFiles: string[];
+    missingFiles: string[];
+    unsafeFiles: string[];
+    permissionIssues: string[];
+    packageManagerHint?: string;
+    identityMismatch?: boolean;
+    warnings: string[];
+    nextSteps: string[];
+  };
   node: { version: string; ok: boolean };
-  daemon: DaemonStatus & { error?: string };
+  daemon: DaemonStatus & { error?: string; installationId?: string };
   systemd: {
     available: boolean;
     unitInstalled: boolean;
@@ -25,7 +78,16 @@ export interface DoctorReport {
     unitEnabled: boolean;
     linger?: boolean;
   };
-  web: Awaited<ReturnType<typeof probeWebService>> & { running: boolean; bootReady: boolean };
+  web: Awaited<ReturnType<typeof probeWebService>> & {
+    running: boolean;
+    bootReady: boolean;
+    version?: string;
+    accessMode: WebAccessCompatibilityReport['mode'];
+    publicOrigin?: string;
+    restoreClaimPending: boolean;
+    accessCompatible: boolean;
+    accessError?: string;
+  };
   auth: {
     piAuthPath: string;
     piAuthFound: boolean;
@@ -34,11 +96,25 @@ export interface DoctorReport {
     defaultProvider?: string;
     defaultModel?: string;
   };
+  profiles?: {
+    count: number;
+    availableCount: number;
+    unavailableIds: string[];
+  };
   privilege: {
     sudo?: string;
     setsid?: string;
     pkexec?: string;
     tty: boolean;
+  };
+  desktop: {
+    graphicalSession: boolean;
+    sessionType: string;
+    desktop?: string;
+    opener?: string;
+    notifySend?: string;
+    desktopEntryInstalled: boolean;
+    desktopEntryPath?: string;
   };
   memory?: {
     path: string;
@@ -101,6 +177,57 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+function readWebPackageVersion(): string | undefined {
+  try {
+    const require = createRequire(import.meta.url);
+    const pkgPath = require.resolve('@tilde/web/package.json');
+    const pkg = require(pkgPath) as { version?: unknown };
+    return typeof pkg.version === 'string' && pkg.version.trim().length > 0
+      ? pkg.version.trim()
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function resolveDoctorPrefix(env: NodeJS.ProcessEnv, explicitPrefix?: string): string {
+  if (explicitPrefix && path.isAbsolute(explicitPrefix)) {
+    return path.posix.normalize(explicitPrefix);
+  }
+  if (env.TILDE_INSTALL_PREFIX && path.isAbsolute(env.TILDE_INSTALL_PREFIX)) {
+    return path.posix.normalize(env.TILDE_INSTALL_PREFIX);
+  }
+  const selfPath = fileURLToPath(import.meta.url);
+  if (selfPath.includes('/lib/tilde/')) {
+    return resolvePrefixFromLauncher(selfPath);
+  }
+  if (env.HOME && path.isAbsolute(env.HOME)) {
+    return path.posix.join(path.posix.normalize(env.HOME), '.local');
+  }
+  return resolvePrefixFromLauncher(selfPath);
+}
+
+async function readWorkspaceManifestFile(
+  manifestPath: string,
+): Promise<{ schema?: number; phase?: string; error?: string }> {
+  try {
+    const raw = await fs.readFile(manifestPath, 'utf8');
+    const parsed = JSON.parse(raw) as Partial<WorkspaceManifest>;
+    if (typeof parsed.expectedSchema === 'number' && Number.isInteger(parsed.expectedSchema)) {
+      return {
+        schema: parsed.expectedSchema,
+        ...(typeof parsed.phase === 'string' ? { phase: parsed.phase } : {}),
+      };
+    }
+    return { error: 'Workspace manifest is missing expectedSchema' };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return {};
+    }
+    return { error: errorMessage(err) };
+  }
+}
+
 async function probeLinger(env: NodeJS.ProcessEnv): Promise<boolean | undefined> {
   const loginctl = await findExecutable('loginctl', env);
   const user = env.USER?.trim() || env.LOGNAME?.trim() || safeUsername();
@@ -134,31 +261,82 @@ function isInteractiveTty(ctx: CliContext): boolean {
   return stdinIsTty && Boolean(ctx.stdout.isTTY);
 }
 
+export interface CollectDoctorOptions {
+  prefix?: string;
+}
+
 /**
- * Collects Node, daemon, systemd, auth, privilege, and refreshed machine profile diagnostics.
+ * Collects Node, installation ownership, version/schema compatibility, daemon,
+ * systemd, web access, auth/profiles, privilege, desktop, cron, and profile diagnostics
+ * without starting any stopped services or exposing credentials.
  */
-export async function collectDoctorReport(ctx: CliContext): Promise<DoctorReport> {
+export async function collectDoctorReport(
+  ctx: CliContext,
+  options?: CollectDoctorOptions,
+): Promise<DoctorReport> {
   const nodeVersion = process.versions.node;
   const node = {
     version: nodeVersion,
     ok: isNodeVersionSupported(nodeVersion),
   };
 
-  const [systemdProbe, sudo, setsid, pkexec, service, gateway] = await Promise.all([
+  const prefix = resolveDoctorPrefix(ctx.env, options?.prefix);
+  const installPaths = resolveInstallationPaths(prefix);
+  const uid = typeof process.getuid === 'function' ? process.getuid() : os.userInfo().uid;
+
+  const [
+    systemdProbe,
+    sudo,
+    setsid,
+    pkexec,
+    xdgOpen,
+    notifySend,
+    service,
+    gateway,
+    webAccess,
+    installReport,
+    verifiedIdentity,
+    workspaceManifestInfo,
+    desktopEntryPresent,
+  ] = await Promise.all([
     probeSystemdUser(ctx.env),
     findExecutable('sudo', ctx.env),
     findExecutable('setsid', ctx.env),
     findExecutable('pkexec', ctx.env),
+    findExecutable('xdg-open', ctx.env),
+    findExecutable('notify-send', ctx.env),
     probeWebService(ctx.env),
     inspectExistingBridge(ctx.paths).catch(() => undefined),
+    inspectWebAccessCompatibility(ctx.paths, uid),
+    inspectInstallation(prefix, { expectedUid: uid, paths: ctx.paths, env: ctx.env }),
+    resolveVerifiedInstallationId(prefix, uid),
+    readWorkspaceManifestFile(ctx.paths.workspaceManifestPath),
+    fs
+      .lstat(installPaths.desktopEntryPath)
+      .then((st) => st.isFile() && !st.isSymbolicLink())
+      .catch(() => false),
   ]);
 
   const linger = systemdProbe.available ? await probeLinger(ctx.env) : undefined;
-  const web = {
+  const webVersion = readWebPackageVersion();
+  const web: DoctorReport['web'] = {
     ...service,
     running: !!gateway,
-    bootReady: !!(gateway && service.available && service.installed && service.active && service.enabled && linger &&
-      await webServiceOwns(ctx.env, gateway.pid)),
+    bootReady: !!(
+      gateway &&
+      service.available &&
+      service.installed &&
+      service.active &&
+      service.enabled &&
+      linger &&
+      (await webServiceOwns(ctx.env, gateway.pid))
+    ),
+    ...(webVersion ? { version: webVersion } : {}),
+    accessMode: webAccess.mode,
+    ...(webAccess.origin ? { publicOrigin: webAccess.origin } : {}),
+    restoreClaimPending: webAccess.restoreClaimPending,
+    accessCompatible: webAccess.compatible,
+    ...(webAccess.error ? { accessError: webAccess.error } : {}),
   };
   const systemd: DoctorReport['systemd'] = {
     ...systemdProbe,
@@ -172,6 +350,75 @@ export async function collectDoctorReport(ctx: CliContext): Promise<DoctorReport
     tty: isInteractiveTty(ctx),
   };
 
+  const sessionInfo = detectDesktopSession(ctx.env);
+  const graphicalSession =
+    sessionInfo.sessionType === 'wayland' ||
+    sessionInfo.sessionType === 'x11' ||
+    Boolean(ctx.env.DISPLAY || ctx.env.WAYLAND_DISPLAY);
+  const desktop: DoctorReport['desktop'] = {
+    graphicalSession,
+    sessionType: sessionInfo.sessionType,
+    ...(sessionInfo.desktop ? { desktop: sessionInfo.desktop } : {}),
+    ...(xdgOpen ? { opener: xdgOpen } : {}),
+    ...(notifySend ? { notifySend } : {}),
+    desktopEntryInstalled: desktopEntryPresent,
+    ...(desktopEntryPresent ? { desktopEntryPath: installPaths.desktopEntryPath } : {}),
+  };
+
+  const installationWarnings = [...installReport.warnings];
+  if (verifiedIdentity.mismatch) {
+    installationWarnings.push(
+      'Installation manifest ID and cron runtime identity differ; re-run installation or schedule verification.',
+    );
+  }
+  const installation: DoctorReport['installation'] = {
+    prefix: installReport.prefix,
+    status: installReport.status,
+    ...(installReport.installationId ? { installationId: installReport.installationId } : {}),
+    ...(installReport.version ? { version: installReport.version } : {}),
+    runtimeOwned: installReport.runtimeOwned,
+    managedRemoval: installReport.managedRemoval,
+    adoptionRequired: installReport.adoptionRequired,
+    modifiedFiles: installReport.modifiedFiles,
+    missingFiles: installReport.missingFiles,
+    unsafeFiles: installReport.unsafeFiles,
+    permissionIssues: installReport.permissionIssues,
+    ...(installReport.packageManagerHint ? { packageManagerHint: installReport.packageManagerHint } : {}),
+    ...(verifiedIdentity.mismatch ? { identityMismatch: true } : {}),
+    warnings: installationWarnings,
+    nextSteps: installReport.nextSteps,
+  };
+
+  const schemas: DoctorReport['schemas'] = {
+    expectedWorkspaceSchema: CURRENT_WORKSPACE_SCHEMA,
+    ...(workspaceManifestInfo.schema !== undefined
+      ? { manifestSchema: workspaceManifestInfo.schema }
+      : {}),
+    ...(workspaceManifestInfo.phase ? { manifestPhase: workspaceManifestInfo.phase } : {}),
+    compatible:
+      workspaceManifestInfo.error === undefined &&
+      (workspaceManifestInfo.schema === undefined ||
+        workspaceManifestInfo.schema <= CURRENT_WORKSPACE_SCHEMA) &&
+      (workspaceManifestInfo.phase === undefined || workspaceManifestInfo.phase === 'ready'),
+    ...(workspaceManifestInfo.error
+      ? { issue: workspaceManifestInfo.error }
+      : workspaceManifestInfo.schema !== undefined &&
+          workspaceManifestInfo.schema > CURRENT_WORKSPACE_SCHEMA
+        ? {
+            issue: `Workspace schema v${workspaceManifestInfo.schema} is newer than supported v${CURRENT_WORKSPACE_SCHEMA}`,
+          }
+        : workspaceManifestInfo.phase && workspaceManifestInfo.phase !== 'ready'
+          ? { issue: `Workspace migration phase is "${workspaceManifestInfo.phase}"` }
+          : {}),
+  };
+
+  const versions: DoctorReport['versions'] = {
+    cli: CLI_VERSION,
+    ...(webVersion ? { web: webVersion } : {}),
+    protocolCompatible: true,
+    warnings: [],
+  };
+
   let daemon: DoctorReport['daemon'] = {
     running: false,
     socketPath: ctx.paths.socketPath,
@@ -181,33 +428,59 @@ export async function collectDoctorReport(ctx: CliContext): Promise<DoctorReport
     piAuthFound: false,
     configuredProviders: [],
   };
+  let profiles: DoctorReport['profiles'];
   let profile: MachineProfile | undefined;
   let memory: DoctorReport['memory'];
   let schedules: DoctorReport['schedules'];
 
   let client;
   try {
-    client = await ctx.connect({ autostart: true });
+    // Doctor is strictly diagnostic: never start a stopped daemon or gateway.
+    client = await ctx.connect({ autostart: false });
   } catch (err) {
     daemon = {
       running: false,
       socketPath: ctx.paths.socketPath,
       error: errorMessage(err),
     };
-    return { node, daemon, systemd, web, auth, privilege };
+    schedules = await inspectUserCronSchedules(ctx.env, undefined);
+    return {
+      versions,
+      schemas,
+      installation,
+      node,
+      daemon,
+      systemd,
+      web,
+      auth,
+      privilege,
+      desktop,
+      ...(schedules !== undefined ? { schedules } : {}),
+    };
   }
 
   try {
-    const [healthRes, piAuthRes, providersRes, configRes, profileRes, memoryRes, schedulesRes] =
-      await Promise.allSettled([
-        client.call('health', undefined),
-        client.call('auth.detectPi', undefined),
-        client.call('auth.listProviders', undefined),
-        client.call('config.get', undefined),
-        client.call('profile.refresh', undefined),
-        client.call('memory.get', undefined),
-        client.call('schedules.list', undefined),
-      ]);
+    const [
+      healthRes,
+      workspaceRes,
+      piAuthRes,
+      providersRes,
+      configRes,
+      profilesRes,
+      profileRes,
+      memoryRes,
+      schedulesRes,
+    ] = await Promise.allSettled([
+      client.call('health', undefined),
+      client.call('workspace.status', undefined),
+      client.call('auth.detectPi', undefined),
+      client.call('auth.listProviders', undefined),
+      client.call('config.get', undefined),
+      client.call('models.profiles', undefined),
+      client.call('profile.refresh', undefined),
+      client.call('memory.get', undefined),
+      client.call('schedules.list', undefined),
+    ]);
 
     const manager: DaemonStatus['manager'] = systemd.unitActive ? 'systemd' : 'spawned';
     if (healthRes.status === 'fulfilled') {
@@ -217,7 +490,26 @@ export async function collectDoctorReport(ctx: CliContext): Promise<DoctorReport
         version: healthRes.value.version,
         manager,
         socketPath: ctx.paths.socketPath,
+        ...(healthRes.value.installationId
+          ? { installationId: healthRes.value.installationId }
+          : {}),
       };
+      versions.daemon = healthRes.value.version;
+      if (healthRes.value.version !== CLI_VERSION) {
+        versions.warnings.push(
+          `CLI (${CLI_VERSION}) and running daemon (${healthRes.value.version}) versions differ; restart or upgrade tilde-agentd.`,
+        );
+      }
+      if (
+        installation.installationId &&
+        healthRes.value.installationId &&
+        installation.installationId !== healthRes.value.installationId
+      ) {
+        installation.identityMismatch = true;
+        installation.warnings.push(
+          'Running daemon installationId differs from the manifest at this prefix.',
+        );
+      }
     } else if (isMethodNotFoundError(healthRes.reason)) {
       daemon = {
         running: true,
@@ -230,6 +522,19 @@ export async function collectDoctorReport(ctx: CliContext): Promise<DoctorReport
         socketPath: ctx.paths.socketPath,
         error: errorMessage(healthRes.reason),
       };
+    }
+
+    if (workspaceRes.status === 'fulfilled') {
+      schemas.daemonWorkspaceSchema = workspaceRes.value.schema;
+      if (workspaceRes.value.schema > CURRENT_WORKSPACE_SCHEMA) {
+        schemas.compatible = false;
+        schemas.issue = `Daemon workspace schema v${workspaceRes.value.schema} is newer than CLI expected v${CURRENT_WORKSPACE_SCHEMA}`;
+        versions.protocolCompatible = false;
+      }
+    } else if (daemon.running && isMethodNotFoundError(workspaceRes.reason)) {
+      versions.warnings.push(
+        'Running daemon does not report workspace.status (likely a 0.2.x daemon; 0.3 workspace controls unavailable until upgraded).',
+      );
     }
 
     const piAuth = piAuthRes.status === 'fulfilled' ? piAuthRes.value : undefined;
@@ -245,18 +550,32 @@ export async function collectDoctorReport(ctx: CliContext): Promise<DoctorReport
             ? errorMessage(configRes.reason)
             : undefined);
 
+    const configuredProviders = providers
+      .filter((provider) => provider.configured)
+      .map((provider) => provider.providerId);
+
     auth = {
       piAuthPath: piAuth?.path ?? config?.authFile ?? ctx.paths.defaultPiAuthPath,
       piAuthFound: Boolean(piAuth?.found),
       ...(authError !== undefined ? { error: authError } : {}),
-      configuredProviders: providers
-        .filter((provider) => provider.configured)
-        .map((provider) => provider.providerId),
+      configuredProviders,
       ...(config?.defaultProvider !== undefined
         ? { defaultProvider: config.defaultProvider }
         : {}),
       ...(config?.defaultModel !== undefined ? { defaultModel: config.defaultModel } : {}),
     };
+
+    if (profilesRes.status === 'fulfilled' && Array.isArray(profilesRes.value)) {
+      const configuredSet = new Set(configuredProviders);
+      const unavailableIds = profilesRes.value
+        .filter((p) => !configuredSet.has(p.providerId))
+        .map((p) => p.id);
+      profiles = {
+        count: profilesRes.value.length,
+        availableCount: profilesRes.value.length - unavailableIds.length,
+        unavailableIds,
+      };
+    }
 
     if (profileRes.status === 'fulfilled') {
       profile = profileRes.value;
@@ -280,12 +599,17 @@ export async function collectDoctorReport(ctx: CliContext): Promise<DoctorReport
   }
 
   return {
+    versions,
+    schemas,
+    installation,
     node,
     daemon,
     systemd,
     web,
     auth,
+    ...(profiles !== undefined ? { profiles } : {}),
     privilege,
+    desktop,
     ...(memory !== undefined ? { memory } : {}),
     ...(schedules !== undefined ? { schedules } : {}),
     ...(profile !== undefined ? { profile } : {}),
@@ -432,6 +756,30 @@ function formatDoctorReport(ctx: CliContext, report: DoctorReport): string {
   const warn = ctx.style.accent('!');
   const lines: string[] = [];
 
+  lines.push(ctx.style.bold('Installation & compatibility'));
+  lines.push(
+    `  ${report.installation.status === 'managed' ? ok : warn} Prefix: ${report.installation.prefix} (${report.installation.status})`,
+  );
+  lines.push(
+    `  ${ok} Versions: CLI v${report.versions.cli}${report.versions.daemon ? ` · daemon v${report.versions.daemon}` : ''}${report.versions.web ? ` · web v${report.versions.web}` : ''}`,
+  );
+  lines.push(
+    `  ${report.schemas.compatible ? ok : warn} Workspace schema: expected v${report.schemas.expectedWorkspaceSchema}${report.schemas.daemonWorkspaceSchema !== undefined ? ` · daemon v${report.schemas.daemonWorkspaceSchema}` : ''}${report.schemas.manifestSchema !== undefined ? ` · manifest v${report.schemas.manifestSchema}` : ''}`,
+  );
+  lines.push(
+    `  ${ok} Runtime ownership: ${report.installation.runtimeOwned ? 'portable (Tilde-owned)' : 'system / shared'} · managed removal: ${report.installation.managedRemoval ? 'ready' : 'not enabled'}`,
+  );
+  for (const w of [...report.versions.warnings, ...report.installation.warnings, ...report.installation.permissionIssues]) {
+    lines.push(`  ${warn} ${w}`);
+  }
+  if (report.schemas.issue) {
+    lines.push(`  ${warn} ${report.schemas.issue}`);
+  }
+  for (const step of report.installation.nextSteps) {
+    lines.push(`  ${ctx.style.muted('Next:')} ${step}`);
+  }
+
+  lines.push('');
   lines.push(ctx.style.bold('Daemon'));
   if (report.node.ok) {
     lines.push(`  ${ok} Node.js ${report.node.version}`);
@@ -472,15 +820,25 @@ function formatDoctorReport(ctx: CliContext, report: DoctorReport): string {
 
   lines.push('');
   lines.push(ctx.style.bold('Web gateway'));
-  lines.push(`  Gateway ${report.web.running ? 'running' : 'not running'}`);
+  lines.push(
+    `  Gateway ${report.web.running ? 'running' : 'not running'} · access mode: ${report.web.accessMode}${report.web.publicOrigin ? ` (${report.web.publicOrigin})` : ''}`,
+  );
+  if (!report.web.accessCompatible && report.web.accessError) {
+    lines.push(`  ${warn} ${report.web.accessError}`);
+  }
   if (report.web.available && report.web.installed) {
-    lines.push(`  tilde-web.service ${report.web.enabled ? 'enabled' : 'disabled'}, ${report.web.active ? 'active' : 'inactive'}`);
+    lines.push(
+      `  tilde-web.service ${report.web.enabled ? 'enabled' : 'disabled'}, ${report.web.active ? 'active' : 'inactive'}`,
+    );
     lines.push(`  Startup before login: ${report.web.bootReady ? 'ready' : 'not verified'}`);
-    if (!report.systemd.linger) lines.push('  Startup before login requires user lingering (loginctl enable-linger).');
-    if (report.web.enabled && !report.web.running) lines.push('  Check the saved address and port with systemctl --user status tilde-web.service.');
+    if (!report.systemd.linger)
+      lines.push('  Startup before login requires user lingering (loginctl enable-linger).');
+    if (report.web.enabled && !report.web.running)
+      lines.push('  Check the saved address and port with systemctl --user status tilde-web.service.');
   } else {
     lines.push(`  ${SERVICE_HINT}`);
   }
+
   lines.push('');
   lines.push(ctx.style.bold('Model access'));
   if (report.auth.piAuthFound) {
@@ -492,9 +850,7 @@ function formatDoctorReport(ctx: CliContext, report: DoctorReport): string {
     lines.push(`  ${warn} ${report.auth.error}`);
   }
   if (report.auth.configuredProviders.length > 0) {
-    lines.push(
-      `  ${ok} Configured providers: ${report.auth.configuredProviders.join(', ')}`,
-    );
+    lines.push(`  ${ok} Configured providers: ${report.auth.configuredProviders.join(', ')}`);
   } else {
     lines.push(`  ${warn} No providers configured — run: tilde setup`);
   }
@@ -506,9 +862,14 @@ function formatDoctorReport(ctx: CliContext, report: DoctorReport): string {
   } else {
     lines.push(`  ${warn} Default provider not set — run: tilde setup`);
   }
+  if (report.profiles) {
+    lines.push(
+      `  ${report.profiles.unavailableIds.length === 0 ? ok : warn} Saved profiles: ${report.profiles.availableCount}/${report.profiles.count} available`,
+    );
+  }
 
   lines.push('');
-  lines.push(ctx.style.bold('Privileges'));
+  lines.push(ctx.style.bold('Privileges & desktop'));
   for (const [name, resolved] of [
     ['sudo', report.privilege.sudo],
     ['setsid', report.privilege.setsid],
@@ -525,6 +886,9 @@ function formatDoctorReport(ctx: CliContext, report: DoctorReport): string {
   } else {
     lines.push(`  ${warn} No interactive TTY`);
   }
+  lines.push(
+    `  ${report.desktop.graphicalSession ? ok : ctx.style.muted('·')} Desktop session: ${report.desktop.sessionType}${report.desktop.desktop ? ` (${report.desktop.desktop})` : ''} · opener: ${report.desktop.opener ?? 'not found'} · desktop entry: ${report.desktop.desktopEntryInstalled ? 'installed' : 'not installed'}`,
+  );
 
   lines.push('');
   lines.push(ctx.style.bold('Machine & context'));
@@ -594,6 +958,8 @@ export async function runDoctor(
 
   const healthy =
     report.daemon.running &&
+    report.schemas.compatible &&
+    report.web.accessCompatible &&
     report.auth.configuredProviders.length > 0 &&
     Boolean(report.auth.defaultProvider);
   return healthy ? ExitCode.Ok : ExitCode.Error;

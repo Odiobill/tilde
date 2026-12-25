@@ -7,6 +7,7 @@ import {
   appendScheduleDiagnostic,
   assertValidBindingId,
   quoteCronLauncher,
+  readInstallation,
   type ScheduleDiagnosticCode,
 } from '@tilde/linux';
 import {
@@ -253,6 +254,51 @@ export async function readScheduleRuntimeMetadata(
     throw new Error('METADATA_INVALID: Persisted runtime paths do not match protocol derivation');
   }
   return meta;
+}
+
+/**
+ * Resolves the verified installation identity shared between cron runtime metadata
+ * and the installation manifest v1 when either is present for `prefixDir`.
+ */
+export async function resolveVerifiedInstallationId(
+  prefixDir: string,
+  expectedUid: number = currentUid(),
+): Promise<{
+  installationId?: string;
+  source?: 'manifest' | 'schedule-runtime';
+  mismatch?: { manifestId: string; runtimeId: string };
+}> {
+  let manifestId: string | undefined;
+  let runtimeId: string | undefined;
+
+  try {
+    const manifest = await readInstallation(prefixDir, { expectedUid });
+    manifestId = manifest.installationId;
+  } catch {
+    // Manifest may not exist on legacy or development checkouts.
+  }
+
+  try {
+    const meta = await readScheduleRuntimeMetadata(prefixDir, expectedUid);
+    runtimeId = meta.installationId;
+  } catch {
+    // Schedule runtime metadata exists only once schedules are initialized.
+  }
+
+  if (manifestId && runtimeId && manifestId !== runtimeId) {
+    return {
+      installationId: manifestId,
+      source: 'manifest',
+      mismatch: { manifestId, runtimeId },
+    };
+  }
+  if (manifestId) {
+    return { installationId: manifestId, source: 'manifest' };
+  }
+  if (runtimeId) {
+    return { installationId: runtimeId, source: 'schedule-runtime' };
+  }
+  return {};
 }
 
 async function assertSafeSocketDir(socketDir: string, expectedUid: number): Promise<void> {

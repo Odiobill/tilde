@@ -303,4 +303,82 @@ describe('tilde doctor', () => {
       await fs.rm(root, { recursive: true, force: true });
     }
   });
+
+  it('reports versions, schemas, installation ownership, access compatibility, desktop diagnostics without starting services or exposing secrets (M5.1)', async () => {
+    const { root, paths, env } = await makeTempPaths();
+    const customPrefix = path.join(root, 'custom prefix');
+    const binDir = path.join(root, 'fake-bin');
+    const secret = 'sk-secret-doctor-test-987654';
+    await fs.mkdir(binDir, { recursive: true });
+    await fs.mkdir(path.join(customPrefix, 'bin'), { recursive: true });
+    await fs.mkdir(path.join(customPrefix, 'lib', 'tilde'), { recursive: true });
+    await fs.writeFile(
+      path.join(customPrefix, 'lib', 'tilde', 'package.json'),
+      JSON.stringify({ name: 'tilde', version: '0.2.1' }),
+    );
+    await fs.writeFile(path.join(customPrefix, 'bin', 'tilde'), '#!/bin/sh\n', { mode: 0o755 });
+    await fs.writeFile(path.join(binDir, 'systemctl'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    await fs.writeFile(path.join(binDir, 'xdg-open'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
+    // Place a secret in web.json and pi auth to ensure doctor never leaks them
+    await fs.mkdir(paths.socketDir, { recursive: true, mode: 0o700 });
+    await fs.writeFile(
+      paths.webStatePath,
+      JSON.stringify({ pid: 999999, port: 41234, adminSecret: secret }),
+      { mode: 0o600 },
+    );
+    await fs.mkdir(path.dirname(paths.defaultPiAuthPath), { recursive: true, mode: 0o700 });
+    await fs.writeFile(
+      paths.defaultPiAuthPath,
+      JSON.stringify({ openai: { type: 'api_key', key: secret } }),
+      { mode: 0o600 },
+    );
+
+    let autostartFlag: boolean | undefined;
+    const stdout = new PassThrough();
+    const getStdout = captureStream(stdout);
+    const ctx = createCliContext({
+      env: {
+        ...env,
+        PATH: binDir,
+        DISPLAY: ':0',
+        XDG_SESSION_TYPE: 'x11',
+        TILDE_INSTALL_PREFIX: customPrefix,
+        OPENAI_API_KEY: secret,
+        NO_COLOR: '1',
+      },
+      paths,
+      stdout,
+      stderr: new PassThrough(),
+      connect: async (opts) => {
+        autostartFlag = opts?.autostart;
+        throw new Error('daemon offline');
+      },
+    });
+
+    try {
+      const code = await runDoctor(ctx, { kind: 'doctor', json: true });
+      assert.equal(code, ExitCode.Error);
+      assert.equal(autostartFlag, false, 'doctor must never autostart a stopped daemon');
+      const rawJson = getStdout();
+      assert.equal(rawJson.includes(secret), false, 'doctor JSON must never expose credentials or secrets');
+
+      const report = JSON.parse(rawJson) as DoctorReport;
+      assert.ok(report.versions, 'report should include versions section');
+      assert.ok(report.versions.cli.length > 0);
+      assert.ok(report.schemas, 'report should include schemas section');
+      assert.equal(typeof report.schemas.expectedWorkspaceSchema, 'number');
+      assert.ok(report.installation, 'report should include installation inventory');
+      assert.equal(report.installation.prefix, customPrefix);
+      assert.equal(report.installation.status, 'legacy');
+      assert.equal(report.installation.managedRemoval, false);
+      assert.ok(report.desktop, 'report should include desktop diagnostics');
+      assert.equal(report.desktop.graphicalSession, true);
+      assert.equal(report.desktop.opener, path.join(binDir, 'xdg-open'));
+      assert.equal(report.web.accessMode, 'local');
+      assert.equal(report.web.accessCompatible, true);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
 });

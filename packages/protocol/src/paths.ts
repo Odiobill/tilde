@@ -30,6 +30,20 @@ export interface ScheduleInstallPaths {
   diagnosticsPath: string;
 }
 
+export interface InstallationPaths extends ScheduleInstallPaths {
+  libDir: string;
+  portableNodeDir: string;
+  binDir: string;
+  tildeBin: string;
+  agentdBin: string;
+  manifestPath: string;
+  stagingDir: string;
+  upgradeJournalPath: string;
+  rollbackDir: string;
+  desktopEntryPath: string;
+  desktopIconPath: string;
+}
+
 /**
  * Resolves the private per-installation directory (`<prefix>/lib/tilde-runtime`)
  * used to persist verified host runtime identity and redacted cron trigger diagnostics
@@ -44,6 +58,32 @@ export function resolveScheduleInstallPaths(prefixDir: string): ScheduleInstallP
     privateStateDir,
     runtimeMetaPath: path.posix.join(privateStateDir, 'runtime.json'),
     diagnosticsPath: path.posix.join(privateStateDir, 'diagnostics.ndjson'),
+  };
+}
+
+/**
+ * Resolves all managed installation paths under a given installation prefix.
+ */
+export function resolveInstallationPaths(prefixDir: string): InstallationPaths {
+  const base = resolveScheduleInstallPaths(prefixDir);
+  const joinPrefix = (...parts: string[]): string =>
+    base.prefixDir === '/'
+      ? path.posix.join('/', ...parts)
+      : path.posix.join(base.prefixDir, ...parts);
+  const binDir = joinPrefix('bin');
+  return {
+    ...base,
+    libDir: joinPrefix('lib', 'tilde'),
+    portableNodeDir: joinPrefix('lib', 'tilde-node'),
+    binDir,
+    tildeBin: path.posix.join(binDir, 'tilde'),
+    agentdBin: path.posix.join(binDir, 'tilde-agentd'),
+    manifestPath: path.posix.join(base.privateStateDir, 'installation.json'),
+    stagingDir: path.posix.join(base.privateStateDir, 'staging'),
+    upgradeJournalPath: path.posix.join(base.privateStateDir, 'upgrade-journal.json'),
+    rollbackDir: path.posix.join(base.privateStateDir, 'rollback'),
+    desktopEntryPath: joinPrefix('share', 'applications', 'tilde.desktop'),
+    desktopIconPath: joinPrefix('share', 'icons', 'hicolor', 'scalable', 'apps', 'tilde.svg'),
   };
 }
 

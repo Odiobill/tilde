@@ -30,9 +30,11 @@ export {
 export {
   UnsafePrivateDirError,
   ensurePrivateDir,
+  resolveInstallationPaths,
   resolvePrefixFromLauncher,
   resolveRuntimePaths,
   resolveScheduleInstallPaths,
+  type InstallationPaths,
   type RuntimePaths,
   type ScheduleInstallPaths,
 } from './paths.js';
