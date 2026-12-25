@@ -80,3 +80,29 @@ export interface Binding {
   armedAt?: string;
   disarmedAt?: string;
 }
+
+export interface KnownMountInfo {
+  mountPoint: string;
+  fsType: string;
+}
+
+export interface DiskObservation {
+  kind: 'disk_headroom';
+  mountId: string;
+  fsType: string;
+  totalBytes: string;
+  availableBytes: string;
+  expectedBackupBytes: string;
+  fits: boolean;
+  shortfallBytes: string;
+  checkedAt: string;
+}
+
+export interface ReportResult {
+  kind: 'disk_headroom';
+  status: 'ok' | 'insufficient_space';
+  summary: string;
+  markdown: string;
+  observation: DiskObservation;
+  interpretation?: string;
+}

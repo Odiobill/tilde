@@ -106,3 +106,14 @@ export {
   createLinuxCodemodeTools,
   type LinuxCodemodeDeps,
 } from './codemode-namespaces.js';
+export {
+  DiskReportError,
+  collectDisk,
+  listKnownMounts,
+  parseMountInfo,
+  type CollectDiskOptions,
+  type DiskReportErrorCode,
+  type LstatBigIntLike,
+  type MountInfoEntry,
+  type StatFsBigIntLike,
+} from './disk-report.js';
