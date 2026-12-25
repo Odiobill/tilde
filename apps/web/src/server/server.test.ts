@@ -1169,3 +1169,36 @@ it('allows browser skill RPCs and rejects socket-only skills.addRoot over WebSoc
 
   ws.close();
 });
+
+it('rejects socket-only schedule binding RPCs over WebSocket while allowing schedules.propose (M4B.3)', async () => {
+  let daemonBindingCalls = 0;
+  const { server } = await setupServer({
+    handler: async (_conn, method) => {
+      if (method === 'schedules.prepare' || method === 'schedules.arm') {
+        daemonBindingCalls += 1;
+      }
+      return { ok: true };
+    },
+  });
+  const { ws } = await openRawWs(server.port, {
+    Host: `127.0.0.1:${server.port}`,
+    Origin: `http://127.0.0.1:${server.port}`,
+    'Sec-Fetch-Site': 'same-origin',
+  });
+  assert.ok(ws);
+
+  for (const [idx, method] of ['schedules.prepare', 'schedules.arm'].entries()) {
+    ws.sendJson({ jsonrpc: '2.0', id: 600 + idx, method, params: {} });
+    const denied = (await ws.nextJson()) as { id: number; error?: { code: number } };
+    assert.equal(denied.id, 600 + idx);
+    assert.equal(denied.error?.code, -32601, `${method} must be rejected at browser gateway`);
+  }
+  assert.equal(daemonBindingCalls, 0);
+
+  ws.sendJson({ jsonrpc: '2.0', id: 610, method: 'schedules.propose', params: {} });
+  const allowed = (await ws.nextJson()) as { id: number; error?: { code: number } };
+  assert.equal(allowed.id, 610);
+  assert.notEqual(allowed.error?.code, -32601, 'schedules.propose must be forwarded to daemon');
+
+  ws.close();
+});

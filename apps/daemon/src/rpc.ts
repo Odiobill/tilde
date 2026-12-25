@@ -32,6 +32,8 @@ import {
   type JsonRpcResponse,
   type PlanDecision,
   type PlanStatus,
+  type SchedulesArmParams,
+  type SchedulesProposeParams,
   type Stamp,
   type TaskPageFilter,
   type TildeConfig,
@@ -1499,6 +1501,63 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
       const conversationId = requireNonEmptyString(obj, 'conversationId', 'skills.confirmSuccess');
       const submissionId = requireNonEmptyString(obj, 'submissionId', 'skills.confirmSuccess');
       return await deps.engine.confirmSkillSuccess({ conversationId, submissionId });
+    },
+    'schedules.propose': async (params) => {
+      const obj = requiredParamsObject(params, 'schedules.propose');
+      const id = optionalNonEmptyString(obj, 'id', 'schedules.propose');
+      const expectedRevision = optionalNonEmptyString(
+        obj,
+        'expectedRevision',
+        'schedules.propose',
+      );
+      if (!isPlainObject(obj.definition)) {
+        throw new InvalidRpcParamsError('schedules.propose requires object "definition"');
+      }
+      const def = obj.definition as unknown as SchedulesProposeParams['definition'];
+      return await deps.engine.proposeSchedule({
+        ...(id !== undefined ? { id } : {}),
+        definition: def,
+        ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+      });
+    },
+    'schedules.prepare': async (params) => {
+      const obj = requiredParamsObject(params, 'schedules.prepare');
+      const id = requireNonEmptyString(obj, 'id', 'schedules.prepare');
+      const installationId = optionalNonEmptyString(obj, 'installationId', 'schedules.prepare');
+      const launcherPath = optionalNonEmptyString(obj, 'launcherPath', 'schedules.prepare');
+      return await deps.engine.prepareSchedule({
+        id,
+        ...(installationId !== undefined ? { installationId } : {}),
+        ...(launcherPath !== undefined ? { launcherPath } : {}),
+      });
+    },
+    'schedules.arm': async (params) => {
+      const obj = requiredParamsObject(params, 'schedules.arm');
+      if (!isPlainObject(obj.binding)) {
+        throw new InvalidRpcParamsError('schedules.arm requires object "binding"');
+      }
+      const b = obj.binding;
+      const bindingId = requireNonEmptyString(b, 'id', 'schedules.arm');
+      const scheduleId = requireNonEmptyString(b, 'scheduleId', 'schedules.arm');
+      const bindingRevision = requireNonEmptyString(b, 'revision', 'schedules.arm');
+      const installationId = requireNonEmptyString(b, 'installationId', 'schedules.arm');
+      const bindingLauncher = optionalNonEmptyString(b, 'launcherPath', 'schedules.arm');
+      const revision = requireNonEmptyString(obj, 'revision', 'schedules.arm');
+      const cronTableText = optionalString(obj, 'cronTableText', 'schedules.arm');
+      const launcherPath = optionalNonEmptyString(obj, 'launcherPath', 'schedules.arm');
+      const armParams: SchedulesArmParams = {
+        binding: {
+          id: bindingId,
+          scheduleId,
+          revision: bindingRevision,
+          installationId,
+          ...(bindingLauncher !== undefined ? { launcherPath: bindingLauncher } : {}),
+        },
+        revision,
+        ...(cronTableText !== undefined ? { cronTableText } : {}),
+        ...(launcherPath !== undefined ? { launcherPath } : {}),
+      };
+      return await deps.engine.armSchedule(armParams);
     },
   };
 

@@ -230,3 +230,10 @@ export {
   type ValidatedScheduleDefinition,
 } from './occurrences.js';
 export { formatDecimalBytes, renderReport } from './reports.js';
+export {
+  ScheduleError,
+  createScheduleStore,
+  type CreateScheduleStoreOptions,
+  type ScheduleErrorCode,
+  type ScheduleStore,
+} from './schedules.js';

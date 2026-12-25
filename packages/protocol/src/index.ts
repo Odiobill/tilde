@@ -179,12 +179,17 @@ export {
   type Interpretation,
   type InterpretationBudgets,
   type KnownMountInfo,
+  type PinnedSkillPreview,
   type ReportResult,
   type Schedule,
   type ScheduleDefinitionInput,
   type ScheduleOccurrenceStatus,
   type SchedulePauseReason,
   type ScheduleStatus,
+  type SchedulesArmParams,
+  type SchedulesPrepareParams,
+  type SchedulesPrepareResult,
+  type SchedulesProposeParams,
 } from './schedules.js';
 export type {
   ActivityItem,

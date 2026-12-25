@@ -79,6 +79,14 @@ import type {
   SkillsValidateResult,
 } from './skills.js';
 import type {
+  Binding,
+  Schedule,
+  SchedulesArmParams,
+  SchedulesPrepareParams,
+  SchedulesPrepareResult,
+  SchedulesProposeParams,
+} from './schedules.js';
+import type {
   ConversationCancelResult,
   ConversationUpdateParams,
   Draft,
@@ -389,6 +397,18 @@ export interface TildeRpcMethods {
     params: SkillsConfirmSuccessParams;
     result: SkillOffer;
   };
+  'schedules.propose': {
+    params: SchedulesProposeParams;
+    result: Schedule;
+  };
+  'schedules.prepare': {
+    params: SchedulesPrepareParams;
+    result: SchedulesPrepareResult;
+  };
+  'schedules.arm': {
+    params: SchedulesArmParams;
+    result: Schedule;
+  };
   'events.subscribe': {
     params: { conversationId?: string; since?: Stamp } | undefined;
     result: {
@@ -467,6 +487,9 @@ export const RPC_METHOD_EXPOSURE: Readonly<Record<TildeRpcMethod, RpcExposure>> 
   'skills.save': 'browser',
   'skills.discard': 'browser',
   'skills.confirmSuccess': 'browser',
+  'schedules.propose': 'browser',
+  'schedules.prepare': 'socket_only',
+  'schedules.arm': 'socket_only',
   'events.subscribe': 'browser',
 });
 

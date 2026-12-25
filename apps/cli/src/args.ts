@@ -59,6 +59,22 @@ export type CliCommand =
       expectedDigest?: string;
       json?: boolean;
     }
+  | {
+      kind: 'schedule';
+      action: 'create' | 'install' | 'resume' | 'list' | 'show' | 'pause' | 'remove' | 'run';
+      target?: string;
+      mountId?: string;
+      backupBytes?: string;
+      hour?: number;
+      minute?: number;
+      weekdays?: number[];
+      skillId?: string;
+      referenceIds?: string[];
+      providerId?: string;
+      modelId?: string;
+      consent?: boolean;
+      json?: boolean;
+    }
   | { kind: 'daemon'; action: 'start' | 'stop' | 'status' | 'foreground' }
   | (WebOptions & {
       kind: 'web';
@@ -94,6 +110,16 @@ const SKILLS_ACTIONS = new Set([
   'dismiss',
   'suggestions',
   'draft',
+]);
+const SCHEDULE_ACTIONS = new Set([
+  'create',
+  'install',
+  'resume',
+  'list',
+  'show',
+  'pause',
+  'remove',
+  'run',
 ]);
 const ALLOWED_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh']);
 const DAEMON_ACTIONS = new Set(['start', 'stop', 'status', 'foreground']);
@@ -796,6 +822,130 @@ function parseSkills(args: string[]): CliCommand {
   };
 }
 
+function parseSchedule(args: string[]): CliCommand {
+  const { values, positionals } = runParseArgs(
+    args,
+    {
+      mount: { type: 'string' },
+      'backup-bytes': { type: 'string' },
+      time: { type: 'string' },
+      weekdays: { type: 'string' },
+      daily: { type: 'boolean' },
+      skill: { type: 'string' },
+      ref: { type: 'string', multiple: true },
+      provider: { type: 'string' },
+      model: { type: 'string' },
+      consent: { type: 'boolean' },
+      json: { type: 'boolean' },
+      help: { type: 'boolean', short: 'h' },
+    },
+    true,
+  );
+  if (values.help) {
+    return { kind: 'help', topic: 'schedule' };
+  }
+  const action = positionals[0] ?? 'list';
+  if (!SCHEDULE_ACTIONS.has(action)) {
+    throw new UsageError(
+      `Unknown schedule action "${action}". Expected one of: create, install, resume, list, show, pause, remove, run`,
+    );
+  }
+  const rest = positionals.slice(1);
+  if (action === 'list') {
+    if (rest.length > 0) {
+      throw new UsageError(`Unexpected argument "${rest[0]}" for schedule list`);
+    }
+    return { kind: 'schedule', action: 'list', json: Boolean(values.json) };
+  }
+  if (action === 'create') {
+    if (rest.length > 0) {
+      throw new UsageError(`Unexpected argument "${rest[0]}" for schedule create`);
+    }
+    const mountId = typeof values.mount === 'string' ? values.mount.trim() : '';
+    if (!mountId) {
+      throw new UsageError('schedule create requires --mount <path>');
+    }
+    const backupBytes =
+      typeof values['backup-bytes'] === 'string' ? values['backup-bytes'].trim() : '';
+    if (!/^[1-9]\d*$/.test(backupBytes)) {
+      throw new UsageError(
+        'schedule create requires --backup-bytes <positive decimal byte integer>',
+      );
+    }
+    const timeStr = typeof values.time === 'string' ? values.time.trim() : '';
+    const timeMatch = /^(\d{1,2}):(\d{2})$/.exec(timeStr);
+    if (!timeMatch) {
+      throw new UsageError('schedule create requires --time <HH:MM> (24-hour clock)');
+    }
+    const hour = Number.parseInt(timeMatch[1]!, 10);
+    const minute = Number.parseInt(timeMatch[2]!, 10);
+    if (hour < 0 || hour > 23 || minute < 0 || minute > 59) {
+      throw new UsageError('schedule create --time must be between 00:00 and 23:59');
+    }
+    let weekdays: number[];
+    if (values.daily && values.weekdays !== undefined) {
+      throw new UsageError('Cannot combine --daily and --weekdays');
+    }
+    if (values.daily) {
+      weekdays = [0, 1, 2, 3, 4, 5, 6];
+    } else if (typeof values.weekdays === 'string' && values.weekdays.trim().length > 0) {
+      const parts = values.weekdays.split(',').map((s) => s.trim());
+      weekdays = parts.map((p) => {
+        if (!/^[0-6]$/.test(p)) {
+          throw new UsageError(
+            `Invalid weekday "${p}" in --weekdays (expected 0=Sun through 6=Sat)`,
+          );
+        }
+        return Number.parseInt(p, 10);
+      });
+    } else {
+      throw new UsageError('schedule create requires --daily or --weekdays <0-6,...>');
+    }
+    const skillId =
+      typeof values.skill === 'string' && values.skill.trim().length > 0
+        ? values.skill.trim()
+        : undefined;
+    const referenceIds = Array.isArray(values.ref)
+      ? values.ref.filter((r): r is string => typeof r === 'string' && r.trim().length > 0)
+      : undefined;
+    const providerId =
+      typeof values.provider === 'string' && values.provider.trim().length > 0
+        ? values.provider.trim()
+        : undefined;
+    const modelId =
+      typeof values.model === 'string' && values.model.trim().length > 0
+        ? values.model.trim()
+        : undefined;
+    return {
+      kind: 'schedule',
+      action: 'create',
+      mountId,
+      backupBytes,
+      hour,
+      minute,
+      weekdays,
+      ...(skillId ? { skillId } : {}),
+      ...(referenceIds && referenceIds.length > 0 ? { referenceIds } : {}),
+      ...(providerId ? { providerId } : {}),
+      ...(modelId ? { modelId } : {}),
+      consent: Boolean(values.consent),
+      json: Boolean(values.json),
+    };
+  }
+  if (rest.length === 0 || rest[0]!.trim().length === 0) {
+    throw new UsageError(`schedule ${action} requires an id`);
+  }
+  if (rest.length > 1) {
+    throw new UsageError(`Unexpected argument "${rest[1]}" for schedule ${action}`);
+  }
+  return {
+    kind: 'schedule',
+    action: action as 'install' | 'resume' | 'show' | 'pause' | 'remove' | 'run',
+    target: rest[0]!,
+    json: Boolean(values.json),
+  };
+}
+
 function parseHelp(args: string[]): CliCommand {
   const { positionals } = runParseArgs(
     args,
@@ -826,6 +976,7 @@ const SUBCOMMAND_PARSERS: Record<string, (args: string[]) => CliCommand> = {
   memory: parseMemory,
   models: parseModels,
   skills: parseSkills,
+  schedule: parseSchedule,
   daemon: parseDaemon,
   web: parseWeb,
   backup: parseBackup,
@@ -976,6 +1127,25 @@ const TOPIC_HELP: Record<string, string> = {
     '',
     'Manage the background tilde-agentd daemon (defaults to status).',
   ].join('\n'),
+  schedule: [
+    'Usage: tilde schedule [create|install <id>|resume <id>|list|show <id>|pause <id>|remove <id>|run <bindingId>] [options]',
+    '',
+    'Propose, review, install, pause, or remove scheduled disk reports via user cron.',
+    '',
+    'Options (create):',
+    '      --mount <path>         Validated host mount point to inspect',
+    '      --backup-bytes <int>   Expected backup size in positive decimal bytes',
+    '      --time <HH:MM>         Host-local 24-hour time (00:00–23:59)',
+    '      --daily                Run every day (0–6)',
+    '      --weekdays <0-6,...>   Comma-separated weekdays (0=Sun..6=Sat)',
+    '      --skill <id>           Optional enabled skill for report interpretation',
+    '      --ref <path>           Optional approved skill reference path (repeatable)',
+    '      --provider <id>        Explicit destination provider for interpretation',
+    '      --model <id>           Explicit destination model for interpretation',
+    '      --consent              Confirm opt-in model disclosure for interpretation',
+    '      --json                 Emit JSON output',
+    '  -h, --help                 Show this help',
+  ].join('\n'),
   web: [
     'Usage: tilde web [start|stop|status|enable|disable|setup-code|reset-password] [options]',
     '',
@@ -1044,6 +1214,7 @@ export function helpText(topic?: string): string {
     '  doctor                   Check daemon, auth, and system health',
     '  memory [print|edit|path] Inspect or edit persistent machine memory',
     '  skills [action]          Discover, validate, enable, or disable local skills',
+    '  schedule [action]        Manage scheduled disk reports via user cron',
     '  daemon [action]          Manage the background daemon (start|stop|status|foreground)',
     '  web [action]             Manage the local web UI bridge (start|stop|status)',
     '  backup <directory>       Create a verified private offline backup',

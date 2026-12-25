@@ -3029,4 +3029,67 @@ describe('DaemonServer & tilde-agentd IPC', () => {
       await engine.close();
     }
   });
+
+  it('proposes disabled schedules, prepares bindings over socket, and gates arming until dispatch capability exists (M4B.3)', async () => {
+    const { paths } = await makeTestEnv();
+    const config = createConfigStore(paths);
+    const auth = createAuthManager({ paths, config, env: {} });
+    const memory = createMemoryStore(paths.memoryPath);
+    const engine = await createTildeEngine({
+      paths,
+      config,
+      auth,
+      memory,
+      profile: SAMPLE_PROFILE,
+    });
+    await engine.start();
+    const server = createDaemonServer({ paths, engine, config, auth, memory });
+    serversToStop.push(server);
+    await server.start();
+    const client = await connectRpcClient(paths.socketPath);
+    try {
+      const proposed = await client.call<{
+        id: string;
+        revision: string;
+        status: string;
+        zone: string;
+        mountId: string;
+        backupBytes: string;
+      }>('schedules.propose', {
+        definition: {
+          hour: 8,
+          minute: 0,
+          weekdays: [1],
+          mountId: '/',
+          backupBytes: '1000000',
+        },
+      });
+      assert.equal(proposed.status, 'disabled');
+      assert.equal(proposed.mountId, '/');
+      assert.equal(proposed.backupBytes, '1000000');
+
+      const prepared = await client.call<{
+        binding: { id: string; scheduleId: string; revision: string; installationId: string };
+        schedule: { id: string; revision: string };
+        nextExpected?: string;
+      }>('schedules.prepare', { id: proposed.id });
+      assert.equal(prepared.binding.scheduleId, proposed.id);
+      assert.equal(prepared.binding.revision, proposed.revision);
+      assert.match(prepared.binding.id, /^[a-f0-9]{32}$/);
+
+      // Before M4B.5 enables dispatch capability, arming must fail closed on the daemon.
+      await assert.rejects(
+        () =>
+          client.call('schedules.arm', {
+            binding: prepared.binding,
+            revision: proposed.revision,
+          }),
+        (err: unknown) =>
+          err instanceof RpcError && err.message.includes('SCHEDULE_DISPATCH_UNAVAILABLE'),
+      );
+    } finally {
+      await client.close();
+      await engine.close();
+    }
+  });
 });

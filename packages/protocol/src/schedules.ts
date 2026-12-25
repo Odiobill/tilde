@@ -106,3 +106,37 @@ export interface ReportResult {
   observation: DiskObservation;
   interpretation?: string;
 }
+
+export interface SchedulesProposeParams {
+  id?: string;
+  definition: ScheduleDefinitionInput;
+  expectedRevision?: Revision;
+}
+
+export interface SchedulesPrepareParams {
+  id: string;
+  installationId?: string;
+  launcherPath?: string;
+}
+
+export interface PinnedSkillPreview {
+  id: string;
+  name: string;
+  digest: string;
+  instructions: string;
+  references: Array<{ path: string; digest: string; bytes: number }>;
+}
+
+export interface SchedulesPrepareResult {
+  binding: Binding;
+  schedule: Schedule;
+  nextExpected?: string;
+  pinnedSkill?: PinnedSkillPreview;
+}
+
+export interface SchedulesArmParams {
+  binding: Binding;
+  revision: Revision;
+  cronTableText?: string;
+  launcherPath?: string;
+}

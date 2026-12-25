@@ -13,6 +13,7 @@ import { runLogs } from './commands/logs.js';
 import { runMemory } from './commands/memory.js';
 import { runModels } from './commands/models.js';
 import { runRestoreCommand } from './commands/restore.js';
+import { runScheduleCommand } from './commands/schedule.js';
 import { runSetup } from './commands/setup.js';
 import { runSkills } from './commands/skills.js';
 import { runTasks } from './commands/tasks.js';
@@ -52,6 +53,8 @@ async function dispatchCommand(cmd: CliCommand, ctx: CliContext): Promise<number
       return await runModels(ctx, cmd);
     case 'skills':
       return await runSkills(ctx, cmd);
+    case 'schedule':
+      return await runScheduleCommand(ctx, cmd);
     case 'doctor':
       return await runDoctor(ctx, cmd);
     case 'ask':

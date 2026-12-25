@@ -548,3 +548,28 @@ export async function secret(
     ? readSecretTty(io, promptText, options?.signal)
     : readLineNonTty(io, promptText, options?.signal);
 }
+
+/**
+ * Returns true only when both input and output are interactive terminals (TTY).
+ */
+export function hasInteractiveTty(
+  inputStream: NodeJS.ReadableStream,
+  outputStream: NodeJS.WritableStream & { isTTY?: boolean },
+): boolean {
+  return isTtyInput(inputStream) && Boolean(outputStream.isTTY);
+}
+
+/**
+ * Prompts for an explicit interactive host-terminal confirmation; fails closed
+ * immediately when either stream is not a TTY.
+ */
+export async function confirmInteractiveTty(
+  io: PromptIO,
+  question: string,
+  options?: PromptOptions,
+): Promise<boolean> {
+  if (!hasInteractiveTty(io.input, io.output)) {
+    throw new PromptCancelledError('Interactive terminal (TTY) is required for host confirmation');
+  }
+  return await confirm(io, question, false, options);
+}

@@ -84,6 +84,11 @@ import {
   type PlanRow,
   type PlansPageParams,
   type RuntimePaths,
+  type Schedule,
+  type SchedulesArmParams,
+  type SchedulesPrepareParams,
+  type SchedulesPrepareResult,
+  type SchedulesProposeParams,
   type SkillBundle,
   type SkillDraft,
   type SkillOffer,
@@ -186,6 +191,10 @@ import {
   type TaskAcknowledgementStore,
 } from './task-evidence.js';
 import {
+  createScheduleStore,
+  type ScheduleStore,
+} from './schedules.js';
+import {
   createSkillContext,
   type SkillContext,
 } from './skill-context.js';
@@ -250,6 +259,9 @@ export interface CreateTildeEngineOptions {
   modelsFactory?: (providerId: string) => Promise<Models>;
   profile?: MachineProfile;
   pkexecBin?: string;
+  /** Optional schedule store overrides (e.g., host zone or dispatch gate in tests). */
+  scheduleDispatchEnabled?: boolean;
+  scheduleHostZone?: () => string;
   /** Test-only injection hook invoked after reserving a requestId and before Pi commit. */
   onAfterReserveBeforeSubmit?: () => void;
   /** Test-only injection hook invoked after Pi commits a submission and before workspace ack. */
@@ -396,6 +408,10 @@ export interface TildeEngine {
   getSkillRegistry(): SkillRegistry;
   getSkillContext(): SkillContext;
   getSkillProposalStore(): SkillProposalStore;
+  proposeSchedule(params: SchedulesProposeParams): Promise<Schedule>;
+  prepareSchedule(params: SchedulesPrepareParams): Promise<SchedulesPrepareResult>;
+  armSchedule(params: SchedulesArmParams): Promise<Schedule>;
+  getScheduleStore(): ScheduleStore;
   subscribe(listener: (event: DaemonEvent) => void): () => void;
 }
 
@@ -824,6 +840,7 @@ export async function createTildeEngine(
   let skillContext: SkillContext | undefined;
   let skillProposals: SkillProposalStore | undefined;
   let skillDrafts: SkillDraftCoordinator | undefined;
+  let scheduleStore: ScheduleStore | undefined;
   const selectedSkillPromptCache = new Map<string, string>();
   const pendingDispatchByConv = new Map<
     string,
@@ -2900,6 +2917,34 @@ export async function createTildeEngine(
           });
         },
       });
+      scheduleStore = createScheduleStore({
+        workspace,
+        skillRegistry,
+        dispatchEnabled: options.scheduleDispatchEnabled ?? false,
+        ...(options.scheduleHostZone ? { getHostZone: options.scheduleHostZone } : {}),
+        verifyDestination: async (dest, verifyOpts) => {
+          const resolved = await resolveDestination({
+            providerId: dest.providerId,
+            modelId: dest.modelId,
+            config: options.config,
+            auth: options.auth,
+            modelsFactory: options.modelsFactory,
+          });
+          if (
+            !(verifyOpts?.allowResolve && dest.endpointId === 'resolve') &&
+            resolved.endpointId !== dest.endpointId
+          ) {
+            throw new Error(
+              `Destination endpoint mismatch for ${dest.providerId}/${dest.modelId}: expected ${dest.endpointId}, resolved ${resolved.endpointId}`,
+            );
+          }
+          return {
+            providerId: resolved.providerId,
+            modelId: resolved.modelId,
+            endpointId: resolved.endpointId,
+          };
+        },
+      });
       unsubConfigChange = options.config.onChange?.(() => {
         invalidateModelCacheInternal();
       });
@@ -3345,6 +3390,8 @@ export async function createTildeEngine(
         unsubConfigChange = undefined;
         unsubAuthChange?.();
         unsubAuthChange = undefined;
+        scheduleStore?.dispose();
+        scheduleStore = undefined;
         exportPager.clear();
         detachController.abort(new Error('TildeEngine closing'));
         for (const active of activeElevations.values()) {
@@ -4863,6 +4910,29 @@ export async function createTildeEngine(
         throw new Error('SkillProposalStore is not initialized');
       }
       return skillProposals;
+    },
+
+    async proposeSchedule(params: SchedulesProposeParams): Promise<Schedule> {
+      assertStarted();
+      return await scheduleStore!.propose(params);
+    },
+
+    async prepareSchedule(params: SchedulesPrepareParams): Promise<SchedulesPrepareResult> {
+      assertStarted();
+      return await scheduleStore!.prepare(params);
+    },
+
+    async armSchedule(params: SchedulesArmParams): Promise<Schedule> {
+      assertStarted();
+      return await scheduleStore!.arm(params);
+    },
+
+    getScheduleStore(): ScheduleStore {
+      assertStarted();
+      if (!scheduleStore) {
+        throw new Error('ScheduleStore is not initialized');
+      }
+      return scheduleStore;
     },
 
     subscribe(listener: (event: DaemonEvent) => void): () => void {
