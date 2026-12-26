@@ -867,6 +867,43 @@ describe('TildeTuiApp', () => {
     assert.equal(await runPromise, ExitCode.DaemonUnavailable);
   });
 
+  it('frames /switch around wide titles and keeps the selected chat visible after resizing', async () => {
+    const conversations = Array.from({ length: 15 }, (_, i) =>
+      makeSummary({ id: String(i + 1), title: '日本語'.repeat(20) }));
+    const h = makeTuiHarness({ columns: 80, rows: 28, conversations, colorMode: 'truecolor' });
+    const run = h.app.run();
+    try {
+      await waitFor(() => h.terminal.plainOutput().includes('PipeWire is healthy.'));
+      h.terminal.clearOutput();
+      h.terminal.type('/switch');
+      h.terminal.type('\r');
+      await waitFor(() => h.terminal.plainOutput().includes('Switch conversation'));
+      const frame = h.terminal.plainOutput();
+      assert.match(frame, /╭─ Switch conversation ─+╮/);
+      assert.match(frame, /│ Filter .*type to search +│/);
+      assert.match(frame, /│ → \+ New conversation +│/);
+      assert.match(frame, /│ +#1 日本語[^│]* │/);
+      assert.match(frame, /╰─+╯/);
+      for (const [line] of frame.matchAll(/╭─[^╮]+╮|│[^│\r\n]*│|╰─+╯/g)) {
+        assert.equal(visibleWidth(line), 64);
+      }
+
+      for (let i = 0; i < 12; i++) h.terminal.type('\x1b[B');
+      await waitFor(() => h.terminal.plainOutput().includes('→ #12'));
+      h.terminal.clearOutput();
+      h.terminal.resize(60, 12);
+      await waitFor(() => h.terminal.plainOutput().includes('Switch conversation'));
+      const resized = h.terminal.plainOutput();
+      assert.match(resized, /│ → #12 /);
+      assert.match(resized, /│ enter select .* │/);
+      assert.match(resized, /╰─{46}╯/);
+    } finally {
+      h.terminal.type('\x1b');
+      h.terminal.type('\x04');
+      await run;
+    }
+  });
+
   it('ctrl+t switcher loads the selected conversation', async () => {
     const c1 = makeSummary({ id: '1', title: 'First task', updatedAt: '2026-12-18T10:10:00.000Z' });
     const c2 = makeSummary({ id: '2', title: 'Second task', updatedAt: '2026-12-18T10:05:00.000Z' });

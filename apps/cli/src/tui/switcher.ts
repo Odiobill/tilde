@@ -106,8 +106,9 @@ export function createSwitcher(
   theme: TuiTheme,
   onSelect: (value: string) => void,
   onCancel: () => void,
+  maxVisible = SWITCHER_MAX_VISIBLE,
 ): SelectList {
-  const list = new SelectList(items, SWITCHER_MAX_VISIBLE, theme.selectList);
+  const list = new SelectList(items, Math.min(maxVisible, SWITCHER_MAX_VISIBLE), theme.selectList);
   list.onSelect = (item) => onSelect(item.value);
   list.onCancel = onCancel;
   return list;

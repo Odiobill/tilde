@@ -81,6 +81,49 @@ async function startDisposableDaemon(paths, env) {
   }
 }
 
+async function checkHistoryLayout(page) {
+  const toggle = page.locator('.topbar-rail-toggle');
+  const rail = page.locator('.rail');
+  const backdrop = page.locator('.rail-backdrop');
+  const bounds = () => page.evaluate(() => {
+    const rect = (selector) => document.querySelector(selector).getBoundingClientRect().toJSON();
+    return {
+      workspace: rect('.workspace'), bar: rect('.topbar'),
+      rail: rect('.rail'), main: rect('.workspace-main'),
+    };
+  });
+
+  for (const width of [1898, 900]) {
+    await page.setViewportSize({ width, height: 936 });
+    await toggle.click();
+    await rail.waitFor({ state: 'visible' });
+    const { workspace, bar, rail: panel, main } = await bounds();
+    assert.equal(bar.width, workspace.width, 'Toolbar must span the workspace');
+    assert.equal(panel.left, workspace.left);
+    assert.equal(panel.top, bar.bottom);
+    assert.equal(panel.top, main.top);
+    assert.equal(panel.bottom, main.bottom);
+    assert.equal(panel.right, main.left, 'History and chat must occupy adjacent columns');
+    assert.equal(main.right, workspace.right);
+    assert.equal(await backdrop.isVisible(), false);
+
+    await page.locator('.rail-close').click();
+    await rail.waitFor({ state: 'hidden' });
+    const closed = await bounds();
+    assert.equal(closed.main.width, closed.workspace.width);
+  }
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await toggle.click();
+  await backdrop.waitFor({ state: 'visible' });
+  const mobile = await bounds();
+  assert.equal(mobile.rail.top, mobile.bar.bottom);
+  assert.equal(mobile.main.width, mobile.workspace.width);
+  assert.ok(mobile.rail.width > 0 && mobile.rail.width < mobile.workspace.width);
+  await page.mouse.click(mobile.rail.right + 10, mobile.rail.top + 10);
+  await rail.waitFor({ state: 'hidden' });
+}
+
 async function checkWorkspace(page, bridge, peer, connection) {
   page.setDefaultTimeout(10_000);
   const errors = [];
@@ -106,6 +149,9 @@ async function checkWorkspace(page, bridge, peer, connection) {
     width: innerWidth, height: innerHeight, contentWidth: document.documentElement.scrollWidth,
   }));
   assert.deepEqual(viewport, { width: 390, height: 844, contentWidth: 390 });
+
+  await checkHistoryLayout(page);
+  assert.equal(await composer.inputValue(), draft.text);
 
   const palettes = [];
   for (const [scheme, background, ink] of [
@@ -157,7 +203,7 @@ async function checkWorkspace(page, bridge, peer, connection) {
   await conflict.waitFor({ state: 'hidden' });
   assert.deepEqual(errors, []);
   return {
-    viewport, palettes, reducedSeconds, normalSeconds,
+    viewport, historyLayoutVerified: true, palettes, reducedSeconds, normalSeconds,
     focusRestored: true, reconnects: connection.count - priorConnections, draftConflictResolved: true,
   };
 }
@@ -263,7 +309,7 @@ export async function runBrowserQualification(options) {
           version,
           evidence,
           outcome: 'pass',
-          reason: 'Verified colors, motion, portrait width, keyboard focus restoration and conflicting drafts after reconnect',
+          reason: 'Verified colors, motion, portrait width, mobile and desktop history layouts, keyboard focus restoration and conflicting drafts after reconnect',
         });
       } catch (err) {
         results.push({

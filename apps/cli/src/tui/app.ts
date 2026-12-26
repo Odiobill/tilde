@@ -6,6 +6,7 @@ import {
   matchesKey,
   ProcessTerminal,
   TuiMainScreen,
+  visibleWidth,
   type Component,
   type OverlayHandle,
   type SelectList,
@@ -186,19 +187,24 @@ class FooterLine implements Component {
 
 class SwitcherOverlay implements Component {
   private list: SelectList;
-  private readonly theme: TuiTheme;
   private query = '';
   private archived = false;
-  private readonly onFilterChange: (query: string, archived: boolean) => SelectList;
+  private maxVisible: number;
 
   constructor(
-    list: SelectList,
-    theme: TuiTheme,
-    onFilterChange: (query: string, archived: boolean) => SelectList,
+    private readonly theme: TuiTheme,
+    private readonly rows: () => number,
+    private readonly makeList: (
+      query: string, archived: boolean, maxVisible: number, selected?: string,
+    ) => SelectList,
   ) {
-    this.list = list;
-    this.theme = theme;
-    this.onFilterChange = onFilterChange;
+    this.maxVisible = this.listHeight();
+    this.list = this.makeList(this.query, this.archived, this.maxVisible);
+  }
+
+  private listHeight(): number {
+    // Reserve the frame, filter, key hints and SelectList's scroll indicator.
+    return Math.max(1, Math.floor(this.rows() * 0.6) - 5);
   }
 
   invalidate(): void {
@@ -208,51 +214,55 @@ class SwitcherOverlay implements Component {
   handleInput(data: string): void {
     if (data === '\t') {
       this.archived = !this.archived;
-      this.list = this.onFilterChange(this.query, this.archived);
-      this.invalidate();
-      return;
-    }
-    if (data === '\x7f' || data === '\b') {
-      if (this.query.length > 0) {
-        this.query = this.query.slice(0, -1);
-        this.list = this.onFilterChange(this.query, this.archived);
-        this.invalidate();
-      }
-      return;
-    }
-    // Single printable ASCII/UTF-8 character (exclude navigation escape sequences and enter/esc).
-    if (data.length === 1 && data >= ' ' && data !== '\x7f') {
+    } else if (data === '\x7f' || data === '\b') {
+      if (!this.query) return;
+      this.query = this.query.slice(0, -1);
+    } else if (data.length === 1 && data >= ' ') {
       this.query += data;
-      this.list = this.onFilterChange(this.query, this.archived);
-      this.invalidate();
+    } else {
+      this.list.handleInput(data);
       return;
     }
-    this.list.handleInput?.(data);
+    this.list = this.makeList(this.query, this.archived, this.maxVisible);
+    this.invalidate();
   }
 
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
-    return this.list.handleMouse?.(event);
+    // The list starts below the title and filter, inside the padded border.
+    if (event.x < 2 || event.x >= event.width - 2 || event.y < 2 || event.y >= event.height - 2) {
+      return undefined;
+    }
+    return this.list.handleMouse({
+      ...event, x: event.x - 2, y: event.y - 2, width: event.width - 4, height: event.height - 4,
+    });
   }
 
   render(width: number): string[] {
-    if (width <= 0) {
-      return [];
+    if (width <= 0) return [];
+    if (width < 5) return this.list.render(width).map((line) => clampToWidth(line, width));
+    const maxVisible = this.listHeight();
+    if (maxVisible !== this.maxVisible) {
+      this.maxVisible = maxVisible;
+      this.list = this.makeList(this.query, this.archived, maxVisible, this.list.getSelectedItem()?.value);
     }
-    const modeLabel = this.archived ? 'Archived' : 'Active & recent';
-    const filterLine = this.query
-      ? `Filter (${modeLabel}): ${this.query}`
-      : `Filter (${modeLabel}): type to search · tab toggle archive`;
-    const lines: string[] = [
-      this.theme.fg.muted(clampToWidth('Switch conversation', width)),
-      this.theme.fg.ink(clampToWidth(filterLine, width)),
+    const { muted, accent, ink } = this.theme.fg;
+    const inner = width - 4;
+    const row = (text: string): string => {
+      const content = clampToWidth(text, inner);
+      const padding = ' '.repeat(inner - visibleWidth(content));
+      return muted('│ ') + content + padding + muted(' │');
+    };
+    const mode = this.archived ? 'Archived' : 'Active & recent';
+    const filter = `Filter (${mode}): ${this.query || 'type to search'}`;
+    const title = clampToWidth('Switch conversation', inner - 1);
+    const rule = '─'.repeat(inner - 1 - visibleWidth(title));
+    return [
+      muted('╭─ ') + accent(title) + muted(` ${rule}╮`),
+      row(ink(filter)),
+      ...this.list.render(inner).map(row),
+      row(muted('enter select · tab archive · esc close')),
+      muted(`╰${'─'.repeat(inner + 2)}╯`),
     ];
-    for (const line of this.list.render(width)) {
-      lines.push(clampToWidth(line, width));
-    }
-    lines.push(
-      this.theme.fg.muted(clampToWidth('enter select · tab archive · esc close', width)),
-    );
-    return lines;
   }
 }
 
@@ -2168,9 +2178,11 @@ export class TildeTuiApp {
       const allConversations = [...activeConversations, ...archivedConversations];
       this.tasks = tasks;
       this.taskBar.setTasks(this.tasks, this.state?.summary.id);
-      const makeList = (query: string, archived: boolean): SelectList => {
+      const makeList = (
+        query: string, archived: boolean, maxVisible: number, selected?: string,
+      ): SelectList => {
         const items = buildSwitcherItems(tasks, allConversations, { query, archived });
-        return createSwitcher(
+        const list = createSwitcher(
           items,
           this.theme,
           (value) => {
@@ -2185,14 +2197,16 @@ export class TildeTuiApp {
             this.closeSwitcher();
             this.requestRender();
           },
+          maxVisible,
         );
+        if (selected !== undefined) {
+          list.setSelectedIndex(items.findIndex((item) => item.value === selected));
+        }
+        return list;
       };
       this.closeSwitcher();
-      const overlay = new SwitcherOverlay(makeList('', false), this.theme, makeList);
-      this.switcherOverlay = this.tui.showOverlay(overlay, {
-        width: '80%',
-        maxHeight: '60%',
-      });
+      const overlay = new SwitcherOverlay(this.theme, () => this.terminal.rows, makeList);
+      this.switcherOverlay = this.tui.showOverlay(overlay, { width: '80%' });
       this.requestRender();
     } catch (err) {
       if (!this.exiting && !this.reconnecting && seq === this.switcherOpenSeq) {

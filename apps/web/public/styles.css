@@ -131,6 +131,9 @@ a {
   height: 100%;
 }
 
+/* Let the toolbar and history panel occupy their own workspace grid cells. */
+.slot-topbar,
+.slot-rail,
 .slot-settings,
 .slot-onboarding {
   display: contents;
