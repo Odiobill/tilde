@@ -427,6 +427,11 @@ describe('Submission deduplication and acknowledgement recovery', () => {
     assert.equal(send2.submissionId, send1.submissionId);
     assert.equal(acceptedCount, 1);
 
+    await assert.rejects(engine.sendMessage(conv.id, 'first prompt', {
+      requestId: 'req-draft-1', draftRevision: d2.revision,
+    }), RequestConflictError);
+    assert.equal((await engine.getDraft(conv.id)).draft?.text, 'later edit');
+
     // Explicit acknowledgeDraft(id, d1.revision) returns false because current is d2.
     assert.equal(engine.acknowledgeDraft(conv.id, d1.revision), false);
 

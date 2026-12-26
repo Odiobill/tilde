@@ -39,6 +39,7 @@ export interface SubmissionLookupResult {
 }
 
 export interface RequestFingerprintInput {
+  draftRevision?: Revision;
   content: string;
   providerId?: string;
   modelId?: string;
@@ -60,6 +61,9 @@ export function computeRequestFingerprint(input: RequestFingerprintInput): strin
     .update(
       JSON.stringify({
         content: input.content,
+        // Keep pre-existing non-draft fingerprints stable. A retry may never
+        // nominate a different draft for the original submission to clear.
+        ...(input.draftRevision !== undefined ? { draftRevision: input.draftRevision } : {}),
         providerId: input.providerId ?? null,
         modelId: input.modelId ?? null,
         contextRevision: input.contextRevision ?? null,

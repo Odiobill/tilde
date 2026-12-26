@@ -1563,6 +1563,7 @@ describe('TildeTuiApp', () => {
     controller.markSendUncertain('1', prepared.requestId);
     const reconUnknown = await controller.reconcilePendingSend('1');
     assert.equal(reconUnknown.state, 'unknown');
+    assert.throws(() => controller.prepareSend('1', 'drafting text'), /unknown/i);
     assert.equal(controller.getText('1'), 'drafting text', 'Draft must remain on unknown outcome');
     assert.equal(sendCalls, 1);
 

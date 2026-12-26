@@ -73,6 +73,7 @@ export interface WebDraftController {
     conversationId: string,
     contextRevision?: Revision,
   ): void;
+  acknowledgeUncertainty(chatKey: string): void;
   prepareSend(
     chatKey: string,
     text: string,
@@ -366,7 +367,7 @@ export function createWebDraftController(deps: WebDraftControllerDeps): WebDraft
           return;
         }
         entry.serverRevision = res.revision;
-        if (!entry.dirty) {
+        if (!entry.dirty && !entry.pendingSend) {
           entry.text = res.draft?.text ?? '';
           if (res.draft?.contextRevision) {
             entry.contextRevision = res.draft.contextRevision;
@@ -406,6 +407,13 @@ export function createWebDraftController(deps: WebDraftControllerDeps): WebDraft
       notify();
     },
 
+    acknowledgeUncertainty(chatKey: string): void {
+      const entry = entries.get(chatKey);
+      if (entry?.pendingSend?.state !== 'unknown') return;
+      entry.pendingSend = undefined;
+      notify();
+    },
+
     prepareSend(
       chatKey: string,
       text: string,
@@ -413,11 +421,13 @@ export function createWebDraftController(deps: WebDraftControllerDeps): WebDraft
       const entry = getOrCreate(chatKey);
       cancelEntryTimer(entry);
       // Reuse the same requestId if retrying the exact same unacknowledged intent.
-      if (
-        entry.pendingSend &&
-        entry.pendingSend.text === text &&
-        entry.pendingSend.state !== 'unknown'
-      ) {
+      if (entry.pendingSend?.state === 'unknown') {
+        throw new Error('Previous send outcome is unknown. Inspect the conversation first.');
+      }
+      if (entry.pendingSend && entry.pendingSend.text !== text) {
+        throw new Error('Wait for the previous send to finish.');
+      }
+      if (entry.pendingSend) {
         return {
           requestId: entry.pendingSend.requestId,
           ...(entry.pendingSend.draftRevision !== undefined
@@ -510,6 +520,7 @@ export function createWebDraftController(deps: WebDraftControllerDeps): WebDraft
       }
       try {
         const res = await deps.lookupSubmission(conversationId, pending.requestId);
+        if (entry.pendingSend !== pending) return { state: 'none' };
         if (epoch !== sessionEpoch || !entries.has(conversationId)) {
           return { state: 'none' };
         }
@@ -527,6 +538,9 @@ export function createWebDraftController(deps: WebDraftControllerDeps): WebDraft
         notify();
         return { state: 'absent' };
       } catch {
+        if (epoch !== sessionEpoch || entry.pendingSend !== pending) return { state: 'none' };
+        entry.pendingSend = { ...pending, state: 'unknown' };
+        notify();
         return { state: 'unknown' };
       }
     },

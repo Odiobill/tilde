@@ -1059,6 +1059,8 @@ it('web per-chat draft controller debounces 499 vs 500ms, handles reordered save
   // Late send ack preserves newer typing.
   connected = true;
   const intent = controller.prepareSend('c1', 'offline edit');
+  controller.failSend('c1', intent.requestId, true);
+  assert.throws(() => controller.prepareSend('c1', 'offline edit'), /unknown/i);
   controller.setText('c1', 'later edit');
   controller.completeSend('c1', intent.requestId);
   assert.equal(controller.getText('c1'), 'later edit');

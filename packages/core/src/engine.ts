@@ -2575,6 +2575,7 @@ export async function createTildeEngine(
         });
 
         const fingerprint = computeRequestFingerprint({
+          draftRevision: input.draftRevision,
           content: input.content,
           providerId: ensured.destination.providerId || undefined,
           modelId: ensured.destination.modelId || undefined,
@@ -2601,10 +2602,13 @@ export async function createTildeEngine(
           ? await storage.submissionByRequest(piId, input.requestId!, BACKGROUND_CONTEXT)
           : undefined;
         if (existingPiSub) {
+          if (!existingRecord) {
+            throw new RequestConflictError('Cannot prove the original request binding. Check submissions.lookup.');
+          }
           const subId = String(existingPiSub.id);
           submissions!.markAccepted(input.conversationId, input.requestId!, fingerprint, subId);
           if (input.draftRevision && drafts) {
-            const ack = drafts.acknowledgeDraftWithMeta(input.conversationId, input.draftRevision);
+            const ack = drafts.acknowledgeDraftWithMeta(input.conversationId, input.draftRevision, input.content);
             if (ack.cleared && ack.revision && ack.editedAt) {
               emit({
                 type: 'draft_updated',
@@ -2745,7 +2749,7 @@ export async function createTildeEngine(
         }
 
         if (input.draftRevision && drafts) {
-          const ack = drafts.acknowledgeDraftWithMeta(input.conversationId, input.draftRevision);
+          const ack = drafts.acknowledgeDraftWithMeta(input.conversationId, input.draftRevision, input.content);
           if (ack.cleared && ack.revision && ack.editedAt) {
             emit({
               type: 'draft_updated',
@@ -4206,6 +4210,7 @@ export async function createTildeEngine(
         const fingerprint =
           requestId !== undefined
             ? computeRequestFingerprint({
+                draftRevision: sendOptions?.draftRevision,
                 content,
                 providerId: sendOptions?.providerId,
                 modelId: sendOptions?.modelId,
@@ -4235,10 +4240,13 @@ export async function createTildeEngine(
             ? await storage.submissionByRequest(piId, requestId, BACKGROUND_CONTEXT)
             : undefined;
           if (existingPiSub) {
+            if (!existingRecord) {
+              throw new RequestConflictError('Cannot prove the original request binding. Check submissions.lookup.');
+            }
             const subId = String(existingPiSub.id);
             submissions!.markAccepted(conversationId, requestId, fingerprint, subId);
             if (sendOptions?.draftRevision && drafts) {
-              const ack = drafts.acknowledgeDraftWithMeta(conversationId, sendOptions.draftRevision);
+              const ack = drafts.acknowledgeDraftWithMeta(conversationId, sendOptions.draftRevision, content);
               if (ack.cleared && ack.revision && ack.editedAt) {
                 emit({
                   type: 'draft_updated',
@@ -4255,7 +4263,7 @@ export async function createTildeEngine(
 
           if (existingRecord?.state === 'accepted' && existingRecord.submissionId) {
             if (sendOptions?.draftRevision && drafts) {
-              const ack = drafts.acknowledgeDraftWithMeta(conversationId, sendOptions.draftRevision);
+              const ack = drafts.acknowledgeDraftWithMeta(conversationId, sendOptions.draftRevision, content);
               if (ack.cleared && ack.revision && ack.editedAt) {
                 emit({
                   type: 'draft_updated',
@@ -4344,7 +4352,7 @@ export async function createTildeEngine(
         }
 
         if (sendOptions?.draftRevision && drafts) {
-          const ack = drafts.acknowledgeDraftWithMeta(conversationId, sendOptions.draftRevision);
+          const ack = drafts.acknowledgeDraftWithMeta(conversationId, sendOptions.draftRevision, content);
           if (ack.cleared && ack.revision && ack.editedAt) {
             emit({
               type: 'draft_updated',

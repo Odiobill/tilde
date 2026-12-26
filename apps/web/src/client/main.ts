@@ -1389,7 +1389,13 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
       capabilities.raw.includes('send.context_gate') ||
       capabilities.raw.includes('context.policy');
     const supportsModelReview = capabilities.raw.includes('models.review');
-    const prepared = draftController.prepareSend(conversationId, content);
+    let prepared;
+    try {
+      prepared = draftController.prepareSend(conversationId, content);
+    } catch (err) {
+      store.dispatch({ type: 'run_error_set', conversationId, error: errorMessage(err) });
+      return;
+    }
 
     let contextRevision: string | undefined;
     if (supportsContextGate) {
@@ -1452,7 +1458,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
       if (!destroyed) {
         const isDisconnect =
           store.getState().transportStatus !== 'connected' ||
-          (err instanceof Error && /closed|disconnect|replaced/i.test(err.message));
+          (err instanceof Error && /closed|disconnect|replaced|timed? ?out|ECONNRESET/i.test(err.message));
         draftController.failSend(conversationId, prepared.requestId, isDisconnect);
         if (store.getState().activeConversationId === conversationId) {
           syncActiveDraftToComposer();
@@ -2137,6 +2143,14 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
     clearElement(draftNoticeSlot);
     const activeId = store.getState().activeConversationId;
     if (!activeId) return;
+    if (draftController.hasUncertainSend(activeId)) {
+      draftNoticeSlot.appendChild(el(doc, 'button', {
+        className: 'btn btn-secondary',
+        attrs: { type: 'button' },
+        text: 'I checked the conversation. Allow a new send',
+        on: { click: () => draftController.acknowledgeUncertainty(activeId) },
+      }));
+    }
     const conflict = draftController.getConflict(activeId);
     if (conflict) {
       draftNoticeSlot.appendChild(

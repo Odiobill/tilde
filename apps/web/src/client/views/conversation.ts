@@ -424,7 +424,7 @@ export function createPersistentComposer(
   textarea.value = callbacks.composerDraft ?? '';
 
   const submitMessage = (): void => {
-    if (isConversationRunning(latestState) || isActiveConversationArchived(latestState)) {
+    if (latestState.draftUncertainSend || isConversationRunning(latestState) || isActiveConversationArchived(latestState)) {
       return;
     }
     const trimmed = textarea.value.trim();
@@ -562,7 +562,7 @@ export function createPersistentComposer(
       draftStatusNotice.setAttribute('hidden', '');
     }
 
-    if (running || archived) {
+    if (running || archived || state.draftUncertainSend) {
       sendButton.setAttribute('disabled', '');
     } else {
       sendButton.removeAttribute('disabled');

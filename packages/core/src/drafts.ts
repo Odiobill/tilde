@@ -78,7 +78,7 @@ export interface DraftStore {
     expectedRevision: Revision;
   }): { revision: Revision; editedAt: string };
   acknowledgeDraft(conversationId: string, submittedRevision: Revision): boolean;
-  acknowledgeDraftWithMeta(conversationId: string, submittedRevision: Revision): {
+  acknowledgeDraftWithMeta(conversationId: string, submittedRevision: Revision, content?: string): {
     cleared: boolean;
     revision?: Revision;
     editedAt?: string;
@@ -221,11 +221,13 @@ export function createDraftStore(workspace: WorkspaceStore): DraftStore {
     acknowledgeDraftWithMeta(
       conversationId: string,
       submittedRevision: Revision,
+      content?: string,
     ): { cleared: boolean; revision?: Revision; editedAt?: string } {
       const now = new Date().toISOString();
       return workspace.transaction((db) => {
         const existing = selectRow(db, conversationId);
-        if (!existing || existing.tombstone === 1 || existing.revision !== submittedRevision) {
+        if (!existing || existing.tombstone === 1 || existing.revision !== submittedRevision ||
+            (content !== undefined && existing.text?.trim() !== content.trim())) {
           return { cleared: false };
         }
         const nextSeq = existing.rev_seq + 1;

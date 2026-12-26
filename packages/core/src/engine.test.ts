@@ -517,12 +517,15 @@ describe('TildeEngine', () => {
     const conv2 = await engine.createConversation({ title: 'Plan Skip' });
     const pending2 = waitForEvent(events, engine, (e) => e.conversationId === conv2.id, 'plan_pending');
     const done2 = waitForEvent(events, engine, (e) => e.conversationId === conv2.id, 'run_completed');
-    await engine.sendMessage(conv2.id, 'Please skip-plan-check');
+    const skippedInput = await engine.sendMessage(conv2.id, 'Please skip-plan-check');
     const pendingEvt2 = await pending2;
 
+    const skippedSource = { conversationId: conv2.id, submissionId: skippedInput.submissionId };
+    await assert.rejects(engine.confirmSkillSuccess(skippedSource), { code: 'SKILL_INVALID' });
     const skipped = await engine.decidePlan(pendingEvt2.plan.planId, 'skip');
     assert.equal(skipped.status, 'skipped');
     const completedEvt2 = await done2;
+    await assert.rejects(engine.confirmSkillSuccess(skippedSource), { code: 'SKILL_INVALID' });
     assert.match(completedEvt2.message?.content ?? '', /skipped/i);
     await assert.rejects(() => fs.stat(skippedFile), { code: 'ENOENT' });
 
@@ -554,6 +557,9 @@ describe('TildeEngine', () => {
     enginesToClose.push(engineRestarted);
     await engineRestarted.start();
 
+    await assert.rejects(engineRestarted.confirmSkillSuccess(skippedSource), { code: 'SKILL_INVALID' });
+    const source = { conversationId: conv1.id, submissionId: completedEvt1.submissionId! };
+    assert.equal((await engineRestarted.confirmSkillSuccess(source)).submissionId, source.submissionId);
     const reconciled = await planStore.get(crashedPlan.planId);
     assert.equal(reconciled?.status, 'interrupted');
     await assert.rejects(() => fs.stat(crashedMarker), { code: 'ENOENT' });
@@ -2462,13 +2468,26 @@ describe('TildeEngine', () => {
     const events1: DaemonEvent[] = [];
     engine1.subscribe((e) => events1.push(e));
     const done1 = waitForEvent(events1, engine1, (e) => e.conversationId === conv.id, 'run_completed');
-    const sub1 = await engine1.admitSend({
+    const firstDraft = await engine1.saveDraft({
+      conversationId: conv.id, text: 'first message', contextRevision: ctx1.revision,
+      expectedRevision: (await engine1.getDraft(conv.id)).revision,
+    });
+    const input = {
       conversationId: conv.id,
       content: 'first message',
       requestId: 'persisted-dispatch-1',
       contextRevision: ctx1.revision,
-    });
+      draftRevision: firstDraft.revision,
+    };
+    const sub1 = await engine1.admitSend(input);
     await done1;
+    const afterSend = await engine1.getDraft(conv.id);
+    assert.equal(afterSend.draft, null);
+    // A second device can intentionally type the same text again.
+    const newerDraft = await engine1.saveDraft({
+      conversationId: conv.id, text: input.content, contextRevision: ctx1.revision,
+      expectedRevision: afterSend.revision,
+    });
 
     // Update memory policy to false -> contextRevision advances to ctx2.
     const ctx2 = await engine1.updateContext({
@@ -2491,6 +2510,12 @@ describe('TildeEngine', () => {
     });
     enginesToClose.push(engine2);
     await engine2.start();
+
+    await assert.rejects(engine2.admitSend({ ...input, draftRevision: newerDraft.revision }),
+      { code: 'REQUEST_CONFLICT' });
+    assert.equal((await engine2.admitSend(input)).submissionId, sub1.submissionId);
+    assert.equal((await engine2.getDraft(conv.id)).draft?.text, input.content);
+    assert.equal((await engine2.getDraft(conv.id)).revision, newerDraft.revision);
 
     // Rechecking sub1's persisted dispatch context against now-drifted ctx2 MUST throw CONFIRMATION_REQUIRED!
     await assert.rejects(

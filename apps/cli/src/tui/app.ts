@@ -385,10 +385,24 @@ export class TildeTuiApp {
     this.editor.setAutocompleteProvider(
       new CombinedAutocompleteProvider(SLASH_COMMANDS, options.cwd ?? process.cwd()),
     );
+    // pi-tui emits onChange('') immediately before onSubmit. That transient
+    // clear must not discard the bound draft while its send is unresolved.
+    let change = 0;
     this.editor.onSubmit = (text) => {
+      change++;
       void this.handleSubmit(text);
     };
     this.editor.onChange = (text) => {
+      const seq = ++change;
+      if (!text) {
+        const key = this.currentDraftKey();
+        queueMicrotask(() => {
+          if (seq === change && !this.exiting && key === this.currentDraftKey()) {
+            this.draftController.setText(key, '', this.state?.summary.contextRevision);
+          }
+        });
+        return;
+      }
       this.draftController.setText(
         this.currentDraftKey(),
         text,
@@ -522,6 +536,13 @@ export class TildeTuiApp {
       return { consume: true };
     }
 
+    const id = this.state?.summary.id;
+    if (id && this.draftController.hasUncertainSend(id) && matchesKey(data, Key.ctrl('g'))) {
+      this.draftController.acknowledgeUncertainty(id);
+      this.footer.setNotice('You can now send a new request.');
+      this.requestRender();
+      return { consume: true };
+    }
     if (matchesKey(data, Key.ctrl('t'))) {
       if (this.switcherOverlay) {
         this.closeSwitcher();
@@ -822,6 +843,12 @@ export class TildeTuiApp {
         this.requestRender();
       }
 
+      if (this.draftController.hasUncertainSend(conversationId)) {
+        this.editor.setText(text);
+        this.footer.setNotice('Send outcome unknown. Inspect the chat, then Ctrl+G to allow a new send.');
+        this.requestRender();
+        return;
+      }
       let contextRevision: string | undefined;
       if (supportsContextGate) {
         contextRevision =
@@ -854,7 +881,7 @@ export class TildeTuiApp {
         const isDisconnect =
           this.reconnecting ||
           !this.client ||
-          (err instanceof Error && /closed|disconnect|socket|pipe|EPIPE|ECONNRESET/i.test(err.message));
+          (err instanceof Error && /closed|disconnect|socket|pipe|EPIPE|ECONNRESET|timed? ?out/i.test(err.message));
         if (isDisconnect) {
           this.draftController.markSendUncertain(conversationId, prepared.requestId);
         } else {
@@ -2694,7 +2721,10 @@ export class TildeTuiApp {
         this.reconnecting = false;
         this.footer.setNotice(undefined);
         if (targetConversationId && this.capabilities.raw.includes('submissions.idempotent')) {
-          await this.draftController.reconcilePendingSend(targetConversationId);
+          const result = await this.draftController.reconcilePendingSend(targetConversationId);
+          if (result.state === 'unknown') {
+            this.footer.setNotice('Send outcome unknown. Inspect the chat, then Ctrl+G to allow a new send.');
+          }
           if (!this.exiting && this.state?.summary.id === targetConversationId) {
             const reconciledText = this.draftController.getText(targetConversationId);
             if (this.editor.getText() !== reconciledText) {

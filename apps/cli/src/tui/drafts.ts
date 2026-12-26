@@ -70,6 +70,8 @@ export interface TuiDraftController {
     conversationId: string,
     contextRevision?: Revision,
   ): void;
+  hasUncertainSend(chatKey: string): boolean;
+  acknowledgeUncertainty(chatKey: string): void;
   prepareSend(
     chatKey: string,
     text: string,
@@ -314,7 +316,7 @@ export function createTuiDraftController(deps: TuiDraftControllerDeps): TuiDraft
           return;
         }
         entry.serverRevision = res.revision;
-        if (!entry.dirty) {
+        if (!entry.dirty && !entry.pendingSend) {
           entry.text = res.draft?.text ?? '';
           if (res.draft?.contextRevision) {
             entry.contextRevision = res.draft.contextRevision;
@@ -349,14 +351,27 @@ export function createTuiDraftController(deps: TuiDraftControllerDeps): TuiDraft
       deps.onChange?.();
     },
 
+    hasUncertainSend(chatKey: string): boolean {
+      return entries.get(chatKey)?.pendingSend?.state === 'unknown';
+    },
+
+    acknowledgeUncertainty(chatKey: string): void {
+      const entry = entries.get(chatKey);
+      if (entry?.pendingSend?.state !== 'unknown') return;
+      entry.pendingSend = undefined;
+      deps.onChange?.();
+    },
+
     prepareSend(chatKey: string, text: string): { requestId: string; draftRevision?: Revision } {
       const entry = getOrCreate(chatKey);
       cancelTimer(entry);
-      if (
-        entry.pendingSend &&
-        entry.pendingSend.text === text &&
-        entry.pendingSend.state !== 'unknown'
-      ) {
+      if (entry.pendingSend?.state === 'unknown') {
+        throw new Error('Previous send outcome is unknown. Inspect the conversation first.');
+      }
+      if (entry.pendingSend && entry.pendingSend.text !== text) {
+        throw new Error('Wait for the previous send to finish.');
+      }
+      if (entry.pendingSend) {
         return {
           requestId: entry.pendingSend.requestId,
           ...(entry.pendingSend.draftRevision !== undefined
@@ -448,6 +463,7 @@ export function createTuiDraftController(deps: TuiDraftControllerDeps): TuiDraft
       }
       try {
         const res = await deps.lookupSubmission(conversationId, pending.requestId);
+        if (entry.pendingSend !== pending) return { state: 'none' };
         if (epoch !== sessionEpoch || !entries.has(conversationId)) return { state: 'none' };
         if (res.state === 'accepted') {
           this.completeSend(conversationId, pending.requestId);
@@ -462,6 +478,9 @@ export function createTuiDraftController(deps: TuiDraftControllerDeps): TuiDraft
         deps.onChange?.();
         return { state: 'absent' };
       } catch {
+        if (epoch !== sessionEpoch || entry.pendingSend !== pending) return { state: 'none' };
+        entry.pendingSend = { ...pending, state: 'unknown' };
+        deps.onChange?.();
         return { state: 'unknown' };
       }
     },
