@@ -11,6 +11,7 @@ import {
 import {
   assertAvailable,
   isMaintenanceError,
+  type Binding,
   type Destination,
   type DiskObservation,
   type ReportResult,
@@ -99,6 +100,12 @@ interface RawAttemptRow {
   code: string | null;
   summary: string;
   linked_run_id: string | null;
+}
+
+class DispatchBlocked extends Error {
+  constructor(readonly code: string, reason: string) {
+    super(reason);
+  }
 }
 
 const MAX_ATTEMPTS_PER_SCHEDULE = 64;
@@ -308,10 +315,12 @@ export function createReportRunner(options: CreateReportRunnerOptions): ReportRu
   };
 
   const executeOccurrence = async (
-    runId: string,
+    claim: ScheduleOccurrence,
     schedule: Schedule,
+    binding: Binding,
     controller: AbortController,
   ): Promise<void> => {
+    const { runId } = claim;
     const nowIso = () => nowFn().toISOString();
     try {
       if (controller.signal.aborted) {
@@ -406,7 +415,42 @@ export function createReportRunner(options: CreateReportRunnerOptions): ReportRu
             supportsNoRetry: options.supportsNoRetry ?? true,
             knownSecrets: options.knownSecrets,
             onBeforeDispatch: async () => {
-              dispatchedIntent = true;
+              // Collection and model preparation can both yield to revocation. Check the
+              // live line and fence first, then re-read the claim's authority synchronously.
+              try {
+                const text = await readCrontabFn();
+                assertCronEntryMatches(text, schedule, binding, binding.launcherPath!);
+              } catch {
+                throw new DispatchBlocked('CRON_MISMATCH', 'Cannot verify the exact approved cron entry');
+              }
+              try {
+                await assertAvailable(paths);
+              } catch (err) {
+                throw isMaintenanceError(err)
+                  ? new DispatchBlocked('MAINTENANCE_ACTIVE', 'Maintenance started before interpretation')
+                  : new DispatchBlocked('MAINTENANCE_CHECK_FAILED', 'Cannot verify maintenance state');
+              }
+              const current = scheduleStore.get(schedule.id);
+              if (current?.status !== 'armed' || current.revision !== claim.scheduleRevision) {
+                throw new DispatchBlocked('SCHEDULE_CHANGED', 'Schedule was changed, paused or removed');
+              }
+              const live = scheduleStore.getBinding(binding.id);
+              if (
+                live?.state !== 'armed' || live.scheduleId !== current.id ||
+                live.revision !== current.revision || live.installationId !== scheduleStore.installationId ||
+                live.launcherPath !== binding.launcherPath || live.cronLine !== binding.cronLine
+              ) {
+                throw new DispatchBlocked('BINDING_INACTIVE', 'Approved installation or binding changed');
+              }
+              const hostZone = getHostZone();
+              if (!sameTimeZone(current.zone, hostZone)) {
+                scheduleStore.pauseSchedulesForZoneChange(hostZone);
+                throw new DispatchBlocked('ZONE_MISMATCH', 'Host time zone changed before interpretation');
+              }
+              if (intendedDate(current, nowFn(), { hostZone }) !== claim.intendedDate) {
+                throw new DispatchBlocked('OUT_OF_WINDOW', 'Approved occurrence window expired');
+              }
+              controller.signal.throwIfAborted();
               updateOccurrence(
                 runId,
                 {
@@ -416,6 +460,7 @@ export function createReportRunner(options: CreateReportRunnerOptions): ReportRu
                 },
                 schedule,
               );
+              dispatchedIntent = true;
               if (options.onAfterDispatchIntentBeforeContact) {
                 await options.onAfterDispatchIntentBeforeContact(runId);
               }
@@ -478,7 +523,8 @@ export function createReportRunner(options: CreateReportRunnerOptions): ReportRu
           return;
         }
         // Blocked strictly BEFORE provider contact (0 network requests made).
-        const code = err instanceof ReportModelError ? err.code : 'INTERPRETATION_BLOCKED';
+        const code = err instanceof ReportModelError || err instanceof DispatchBlocked
+          ? err.code : 'INTERPRETATION_BLOCKED';
         const reason = err instanceof Error ? err.message : String(err);
         updateOccurrence(
           runId,
@@ -750,7 +796,7 @@ export function createReportRunner(options: CreateReportRunnerOptions): ReportRu
 
     // Start isolated execution asynchronously AFTER durable admission commits.
     const controller = new AbortController();
-    const runPromise = executeOccurrence(runId, schedule, controller);
+    const runPromise = executeOccurrence(claimResult.occurrence, schedule, binding, controller);
     activeRuns.set(runId, { controller, promise: runPromise, scheduleId: schedule.id });
 
     return { status: 'admitted', runId };

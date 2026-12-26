@@ -8,6 +8,7 @@ import { renderCron } from '@tilde/linux';
 import {
   acquireMaintenance,
   resolveRuntimePaths,
+  type Destination,
   type DiskObservation,
 } from '@tilde/protocol';
 import { createReportRunner } from './report-runner.js';
@@ -778,4 +779,110 @@ describe('report-runner (M4B.5)', () => {
       await fs.rm(tmpRoot, { recursive: true, force: true });
     }
   });
+});
+
+describe('scheduled inference authorization at dispatch', () => {
+  for (const [change, code] of [
+    ['removed during collection', 'CRON_MISMATCH'],
+    ['edited during model preparation', 'CRON_MISMATCH'],
+    ['paused', 'SCHEDULE_CHANGED'],
+    ['binding replaced', 'BINDING_INACTIVE'],
+    ['maintenance started', 'MAINTENANCE_ACTIVE'],
+    ['window expired', 'OUT_OF_WINDOW'],
+    ['another scheduled day', 'OUT_OF_WINDOW'],
+    ['zone changed', 'ZONE_MISMATCH'],
+    ['endpoint changed', 'DESTINATION_MISMATCH'],
+  ] as const) {
+    it(`blocks a claimed report when authorization changes (${change})`, async (t) => {
+      const home = await fs.mkdtemp(path.join(os.tmpdir(), 'tilde-report-dispatch-'));
+      const paths = resolveRuntimePaths({ HOME: home, XDG_RUNTIME_DIR: path.join(home, 'run') });
+      const workspace = openWorkspace(paths);
+      const skillRegistry = createSkillRegistry({ workspace, paths });
+      const start = new Date('2026-12-21T07:00:00Z');
+      let now = start;
+      let zone = 'UTC';
+      let endpointId = 'ep:1';
+      const deps = {
+        workspace, skillRegistry,
+        now: () => now,
+        getHostZone: () => zone,
+        verifyDestination: async (dest: Destination) => ({ ...dest, endpointId }),
+      };
+      const store = createScheduleStore({
+        ...deps, dispatchEnabled: true,
+        listMounts: async () => [{ mountPoint: MOCK_OBS.mountId, fsType: MOCK_OBS.fsType }],
+      });
+      let lease: Awaited<ReturnType<typeof acquireMaintenance>> | undefined;
+      t.after(async () => {
+        await lease?.release();
+        store.dispose();
+        workspace.close();
+        await fs.rm(home, { recursive: true, force: true });
+      });
+      const schedule = await store.propose({
+        definition: {
+          hour: 7, minute: 0, weekdays: [1, 2],
+          mountId: MOCK_OBS.mountId, backupBytes: MOCK_OBS.expectedBackupBytes,
+          interpretation: {
+            destination: { providerId: 'faux', modelId: 'test', endpointId },
+            consent: true, referenceIds: [],
+            budgets: { maxInputBytes: 32_768, maxOutputTokens: 1_024, timeoutMs: 30_000 },
+          },
+        },
+      });
+      const launcherPath = '/home/example/bin/tilde';
+      const arm = async () => {
+        const { binding } = await store.prepare({ id: schedule.id, launcherPath });
+        const text = renderCron(schedule, binding, launcherPath) + '\n';
+        await store.arm({ binding, revision: schedule.revision, launcherPath, cronTableText: text });
+        return { binding, text };
+      };
+      const { binding, text } = await arm();
+      let table = text;
+      let calls = 0;
+      const faux = fauxProvider({ provider: 'faux', models: [{ id: 'test', name: 'Test' }] });
+      faux.setResponses([() => { calls++; return fauxAssistantMessage('Unexpected inference'); }]);
+      const models = createModels();
+      models.setProvider(faux.provider);
+      const runner = createReportRunner({
+        ...deps, paths, uid: 1000, scheduleStore: store,
+        readCrontab: async () => table,
+        collectDisk: async () => {
+          if (change === 'removed during collection') table = '';
+          return MOCK_OBS;
+        },
+        modelsFactory: async () => {
+          if (change === 'edited during model preparation') table = text.replace('0 7 *', '0 8 *');
+          if (change === 'paused') store.pause({ id: schedule.id, expectedRevision: schedule.revision });
+          if (change === 'binding replaced') await arm();
+          if (change === 'maintenance started') {
+            lease = await acquireMaintenance(paths);
+          }
+          if (change === 'window expired') now = new Date('2026-12-21T07:06:00Z');
+          if (change === 'another scheduled day') now = new Date('2026-12-22T07:00:00Z');
+          if (change === 'zone changed') zone = 'Europe/Rome';
+          if (change === 'endpoint changed') endpointId = 'ep:2';
+          return models;
+        },
+      });
+      const admitted = await runner.admitReport(binding.id);
+      assert.equal(admitted.status, 'admitted');
+      await runner.whenIdle();
+      const saved = runner.getOccurrence(admitted.runId!);
+      assert.equal(calls, 0);
+      assert.equal(saved?.status, 'blocked');
+      assert.equal(saved.refusalCode, code);
+      assert.ok(saved.refusalReason);
+      assert.equal(saved.modelDispatched, false);
+      assert.equal(saved.dispatchIntentAt, undefined);
+      assert.deepEqual(saved.report?.observation, MOCK_OBS);
+      assert.equal(saved.report?.interpretation, undefined);
+      if (change === 'removed during collection') {
+        table = text;
+        const duplicate = await runner.admitReport(binding.id);
+        assert.equal(duplicate.code, 'ALREADY_CLAIMED');
+        assert.equal(duplicate.runId, admitted.runId);
+      }
+    });
+  }
 });

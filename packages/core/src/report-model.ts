@@ -95,25 +95,28 @@ export async function interpretReport(
     );
   }
 
-  let verifiedDestination: Destination;
-  try {
-    verifiedDestination = await deps.verifyDestination(approved.destination);
-  } catch (err) {
-    throw new ReportModelError(
-      'DESTINATION_MISMATCH',
-      err instanceof Error ? err.message : String(err),
-    );
-  }
-  if (
-    verifiedDestination.providerId !== approved.destination.providerId ||
-    verifiedDestination.modelId !== approved.destination.modelId ||
-    verifiedDestination.endpointId !== approved.destination.endpointId
-  ) {
-    throw new ReportModelError(
-      'DESTINATION_MISMATCH',
-      'Pinned destination endpoint no longer matches live provider configuration',
-    );
-  }
+  const verifyDestination = async (): Promise<void> => {
+    let verifiedDestination: Destination;
+    try {
+      verifiedDestination = await deps.verifyDestination(approved.destination);
+    } catch (err) {
+      throw new ReportModelError(
+        'DESTINATION_MISMATCH',
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+    if (
+      verifiedDestination.providerId !== approved.destination.providerId ||
+      verifiedDestination.modelId !== approved.destination.modelId ||
+      verifiedDestination.endpointId !== approved.destination.endpointId
+    ) {
+      throw new ReportModelError(
+        'DESTINATION_MISMATCH',
+        'Pinned destination endpoint no longer matches live provider configuration',
+      );
+    }
+  };
+  await verifyDestination();
 
   const skillSections: string[] = [];
   if (approved.skill) {
@@ -192,19 +195,33 @@ export async function interpretReport(
     throw new ReportModelError('ABORTED', 'Report interpretation cancelled before dispatch');
   }
 
-  const models = await deps.modelsFactory(verifiedDestination.providerId);
-  const model = models.getModel(verifiedDestination.providerId, verifiedDestination.modelId);
+  const models = await deps.modelsFactory(approved.destination.providerId);
+  const model = models.getModel(approved.destination.providerId, approved.destination.modelId);
   if (!model) {
     throw new ReportModelError(
       'MODEL_UNAVAILABLE',
-      `Pinned model ${verifiedDestination.providerId}/${verifiedDestination.modelId} is unavailable`,
+      `Pinned model ${approved.destination.providerId}/${approved.destination.modelId} is unavailable`,
     );
+  }
+
+  // Loading provider credentials and model metadata may yield to a configuration change.
+  await verifyDestination();
+  if (approved.skill) {
+    try {
+      await deps.skillRegistry.requireApproved(approved.skill);
+    } catch {
+      throw new ReportModelError('SKILL_APPROVAL_FAILED', 'Pinned skill approval changed during preparation');
+    }
   }
 
   // Persist dispatch intent strictly BEFORE contacting the provider so a crash or
   // disconnect during contact settles to "Outcome unknown" without replaying paid work.
   if (deps.onBeforeDispatch) {
     await deps.onBeforeDispatch();
+  }
+
+  if (signal.aborted) {
+    throw new ReportModelError('ABORTED', 'Report interpretation cancelled before dispatch');
   }
 
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
