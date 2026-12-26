@@ -3,14 +3,18 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { pathToFileURL } from 'node:url';
 import {
+  assertRestoreNotPending,
   captureSnapshot,
   checkMaintenanceReadiness,
+  checkSnapshot,
   computeFileSha256,
   inspectInstallation,
   LEGACY_PREFLIGHT_VERIFIED_FILENAME,
   PlanStore,
-  readInstallation,
+  recoverInterruptedRestore,
   restoreSnapshot,
   writeInstallationManifest,
   type InstallationFileRecord,
@@ -20,7 +24,9 @@ import {
 import {
   acquireMaintenance,
   ensurePrivateDir,
+  readMaintenanceMarker,
   resolveInstallationPaths,
+  type InstallationPaths,
   type RuntimePaths,
 } from '@tilde/protocol';
 import { ensureDaemon, probeDaemonStatus, stopDaemon } from './autostart.js';
@@ -63,6 +69,8 @@ export interface UpgradePreflightSummary {
 export type UpgradeJournalPhase =
   | 'quiesced'
   | 'preserved'
+  | 'prior_saved'
+  | 'candidate_placed'
   | 'switched'
   | 'verifying'
   | 'committed'
@@ -83,7 +91,7 @@ export interface UpgradeJournal {
   prevLaunchersDir: string;
   hadPriorLib: boolean;
   hadPriorManifest: boolean;
-  prevManifest?: InstallationManifest;
+  proof: GenerationProof;
   serviceStates: UpgradeServiceStates;
   phase: UpgradeJournalPhase;
   admitted: boolean;
@@ -98,7 +106,7 @@ export interface UpgradeServiceController {
   startDaemon(manager: 'systemd' | 'spawned'): Promise<void>;
   startWeb(manager: 'systemd' | 'spawned'): Promise<void>;
   verifyCliVersion?(appDir: string, nodeBin: string): Promise<string>;
-  verifyDaemonMaintenance(appDir: string, nodeBin: string): Promise<void>;
+  verifyDaemonMaintenance(appDir: string, nodeBin: string, operationId: string, version: string): Promise<void>;
   verifyWebMaintenance(appDir: string, nodeBin: string): Promise<void>;
   flushEligibleDrafts?(): Promise<void>;
   checkActiveSubmissions?(): Promise<number>;
@@ -185,6 +193,7 @@ async function writeJsonAtomicFsync(filePath: string, data: unknown): Promise<vo
     await fh.close();
     fh = undefined;
     await fs.rename(tmpPath, filePath);
+    await syncDirectory(dir);
   } catch (err) {
     if (fh) await fh.close().catch(() => undefined);
     await fs.unlink(tmpPath).catch(() => undefined);
@@ -205,28 +214,178 @@ async function writeLauncherAtomic(targetPath: string, nodeBin: string, entryPat
     await fh.close();
   }
   await fs.rename(tmpPath, targetPath);
+  await syncDirectory(path.dirname(targetPath));
 }
 
 async function pathExists(p: string): Promise<boolean> {
   try {
     await fs.lstat(p);
     return true;
-  } catch {
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     return false;
   }
 }
 
-async function copyFileIfExists(src: string, dest: string): Promise<boolean> {
+interface GenerationProof {
+  dataDir: string;
+  configDir: string;
+  oldDirectory: string | null;
+  newDirectory: string;
+  oldFiles: (string | null)[];
+  savedFiles: (string | null)[];
+  snapshotManifest: string;
+}
+
+async function directoryId(dir: string): Promise<string | null> {
+  const stat = await fs.lstat(dir, { bigint: true }).catch((err: NodeJS.ErrnoException) => {
+    if (err.code !== 'ENOENT') throw err;
+    return null;
+  });
+  if (!stat) return null;
+  if (!stat.isDirectory()) throw new Error(`Expected installation directory at ${dir}`);
+  return `${stat.dev}:${stat.ino}`;
+}
+
+async function fileId(file: string): Promise<string | null> {
+  if (!(await pathExists(file))) return null;
+  const { mode, sha256 } = await computeFileSha256(file);
+  return `${mode}:${sha256}`;
+}
+
+async function syncDirectory(dir: string): Promise<void> {
+  const handle = await fs.open(dir, 'r');
   try {
-    const stat = await fs.lstat(src);
-    if (!stat.isFile() || stat.isSymbolicLink()) return false;
-    await fs.mkdir(path.dirname(dest), { recursive: true, mode: 0o700 });
-    await fs.copyFile(src, dest);
-    await fs.chmod(dest, stat.mode & 0o777);
-    return true;
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return false;
-    throw err;
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
+async function moveDirectory(from: string, to: string): Promise<void> {
+  await fs.rename(from, to);
+  await syncDirectory(path.dirname(from));
+  await syncDirectory(path.dirname(to));
+}
+
+async function copyDurably(from: string, to: string): Promise<void> {
+  const handle = await fs.open(to, 'wx', 0o600);
+  try {
+    await handle.writeFile(await fs.readFile(from));
+    await handle.chmod((await fs.lstat(from)).mode & 0o777);
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
+async function appFiles(dir: string): Promise<(string | null)[]> {
+  const files = ['package.json', 'apps/cli/dist/main.js', 'apps/daemon/dist/main.js', 'apps/web/dist/server/main.js'];
+  const ids = await Promise.all(files.map((file) => fileId(path.join(dir, file))));
+  if (!ids[0]) throw new Error('Prior installation package metadata is missing');
+  return ids;
+}
+
+function savedFiles(install: InstallationPaths, paths: RuntimePaths, bin: string): [string, string][] {
+  return [
+    [install.tildeBin, path.join(bin, 'tilde')],
+    [install.agentdBin, path.join(bin, 'tilde-agentd')],
+    [install.manifestPath, path.join(bin, 'installation.json')],
+    [path.join(paths.configDir, LEGACY_PREFLIGHT_VERIFIED_FILENAME), path.join(bin, 'legacy-marker.json')],
+  ];
+}
+
+async function preserveGeneration(
+  install: InstallationPaths, paths: RuntimePaths, staged: StagedRelease, bin: string, snapshotDir: string,
+): Promise<GenerationProof> {
+  const oldDirectory = await directoryId(install.libDir);
+  const newDirectory = await directoryId(staged.appDir);
+  const snapshotManifest = await fileId(path.join(snapshotDir, 'manifest.json'));
+  if (!newDirectory || !snapshotManifest) throw new Error('Incomplete staged generation or snapshot');
+  const ids = [];
+  await ensurePrivateDir(bin);
+  for (const [source, saved] of savedFiles(install, paths, bin)) {
+    const id = await fileId(source);
+    if (id) await copyDurably(source, saved);
+    if (await fileId(saved) !== id) throw new Error(`Could not preserve ${source}`);
+    ids.push(id);
+  }
+  await syncDirectory(bin);
+  await syncDirectory(path.dirname(bin));
+  await syncDirectory(path.dirname(snapshotDir));
+  await syncDirectory(install.rollbackDir);
+  return {
+    dataDir: paths.dataDir, configDir: paths.configDir,
+    oldDirectory, newDirectory, savedFiles: ids, snapshotManifest,
+    oldFiles: oldDirectory ? await appFiles(install.libDir) : [],
+  };
+}
+
+// A crash can land between a successful rename and its journal update. The two
+// directory identities recorded before either move let us reconcile both sides
+// without deleting the only copy or trusting the last phase alone.
+async function restoreGeneration(
+  journal: UpgradeJournal, paths: RuntimePaths, operationId: string, currentBootId?: string,
+): Promise<void> {
+  const install = resolveInstallationPaths(journal.prefix);
+  const proof = journal.proof;
+  const files = savedFiles(install, paths, journal.prevLaunchersDir);
+  if (!proof || !proof.newDirectory || !proof.snapshotManifest || proof.savedFiles.length !== files.length ||
+      Boolean(proof.oldDirectory) !== journal.hadPriorLib || Boolean(proof.savedFiles[2]) !== journal.hadPriorManifest) {
+    throw new Error('Incomplete prior generation record');
+  }
+  const live = await directoryId(install.libDir);
+  const saved = await directoryId(journal.prevLibDir);
+  const priorInPlace = live === proof.oldDirectory;
+  if ((live !== null && !priorInPlace && live !== proof.newDirectory) ||
+      saved !== (priorInPlace ? null : proof.oldDirectory)) {
+    throw new Error('Cannot identify the prior installation directory');
+  }
+  const verifyApp = async (dir: string) => {
+    if (await directoryId(dir) !== proof.oldDirectory ||
+        (proof.oldDirectory && !isDeepStrictEqual(await appFiles(dir), proof.oldFiles))) {
+      throw new Error('Prior application verification failed');
+    }
+  };
+  await verifyApp(priorInPlace ? install.libDir : journal.prevLibDir);
+  for (const [index, [, backup]] of files.entries()) {
+    if (await fileId(backup) !== proof.savedFiles[index]) {
+      throw new Error(`Missing or changed rollback file ${backup}`);
+    }
+  }
+  const snapshotDir = journal.rollbackStateDir;
+  if (await fileId(path.join(snapshotDir, 'manifest.json')) !== proof.snapshotManifest) {
+    throw new Error('Missing or changed rollback snapshot');
+  }
+  const snapshot = await checkSnapshot(snapshotDir, paths);
+  if (snapshot.mode !== 'rollback') throw new Error('Expected a same-installation rollback snapshot');
+
+  if (live === proof.newDirectory) {
+    await moveDirectory(install.libDir, path.join(journal.rollbackDir, 'rejected-lib'));
+  }
+  if (saved) await moveDirectory(journal.prevLibDir, install.libDir);
+  await recoverInterruptedRestore(paths, { maintenanceOperationId: operationId });
+  await restoreSnapshot(snapshotDir, paths, { maintenanceOperationId: operationId, currentBootId });
+  for (const [index, [target, backup]] of files.entries()) {
+    const expected = proof.savedFiles[index];
+    if (await fileId(target) === expected) continue;
+    if (expected) {
+      const temp = `${target}.restore-${crypto.randomUUID()}`;
+      await copyDurably(backup, temp);
+      await fs.rename(temp, target);
+    } else {
+      await fs.unlink(target);
+    }
+    await syncDirectory(path.dirname(target));
+  }
+
+  await verifyApp(install.libDir);
+  for (const [index, [target]] of files.entries()) {
+    if (await fileId(target) !== proof.savedFiles[index]) throw new Error(`Rollback mismatch at ${target}`);
+  }
+  for (const file of snapshot.files) {
+    const target = path.join(file.root === 'data' ? paths.dataDir : paths.configDir, file.relativePath);
+    if ((await computeFileSha256(target)).sha256 !== file.sha256) throw new Error(`Rollback mismatch at ${target}`);
   }
 }
 
@@ -306,14 +465,34 @@ export function createDefaultServiceController(
       });
       return res.stdout.trim();
     },
-    async verifyDaemonMaintenance(appDir: string, nodeBin: string): Promise<void> {
+    async verifyDaemonMaintenance(appDir: string, nodeBin: string, operationId: string, version: string): Promise<void> {
+      // Only the lease owner may migrate. Load the switched release's migration code
+      // in this process, then have the installed daemon independently check it read-only.
+      await assertRestoreNotPending(paths);
+      const moduleUrl = pathToFileURL(path.join(appDir, 'packages/core/dist/workspace.js'));
+      moduleUrl.searchParams.set('upgrade', operationId);
+      const { openWorkspace } = await import(moduleUrl.href) as typeof import('@tilde/core');
+      const hasLegacyState = await pathExists(paths.stateDbPath);
+      const owner = await readMaintenanceMarker(paths);
+      if (owner.status !== 'live' || owner.marker.reason !== 'upgrade' || owner.marker.phase !== 'active' ||
+          owner.marker.operationId !== operationId || owner.marker.pid !== process.pid) {
+        throw new Error('Cannot migrate without an active upgrade lease owned by this process');
+      }
+      const workspace = openWorkspace(paths, {
+        maintenanceOperationId: operationId,
+        legacyPreflightVerified: hasLegacyState,
+      });
+      const expected = workspace.status();
+      workspace.close();
       const daemonMain = path.join(appDir, 'apps', 'daemon', 'dist', 'main.js');
       const res = await runProcessChecked(nodeBin, [daemonMain, '--verify-maintenance'], {
         ...env,
         TILDE_NO_AUTOSTART: '1',
       });
-      const parsed = JSON.parse(res.stdout.trim()) as { ok?: unknown; maintenanceOnly?: unknown };
-      if (parsed.ok !== true || parsed.maintenanceOnly !== true) {
+      const parsed = JSON.parse(res.stdout.trim()) as Record<string, unknown>;
+      if (parsed.ok !== true || parsed.maintenanceOnly !== true || parsed.phase !== 'ready' ||
+          parsed.version !== version || parsed.workspaceSchema !== expected.schema ||
+          parsed.operationId !== expected.operationId) {
         throw new Error('Daemon maintenance verification returned unexpected payload');
       }
     },
@@ -432,12 +611,8 @@ export async function applyUpgrade(
 
   // Inspect existing installation BEFORE mutating anything.
   const priorReport = await inspectInstallation(staged.prefix, { expectedUid: uid, paths, env });
-  let priorManifest: InstallationManifest | undefined;
-  try {
-    priorManifest = await readInstallation(staged.prefix, { expectedUid: uid });
-  } catch {
-    priorManifest = undefined;
-  }
+  const priorManifest = priorReport.manifest;
+  if (priorReport.manifestError) throw new Error(priorReport.manifestError);
 
   // Acquire exclusive M1 maintenance fence (blocks cron triggers, manual sends, and autostart).
   const lease = await acquireMaintenance(paths, {
@@ -445,49 +620,22 @@ export async function applyUpgrade(
     reason: 'upgrade',
   });
 
-  let serviceStates: UpgradeServiceStates = await controller.probeStates();
+  let serviceStates: UpgradeServiceStates;
   let journal: UpgradeJournal | undefined;
-  let switchedBinaries = false;
-  let hadPriorLib = false;
   let releaseFence = true;
 
   const updateJournal = async (phase: UpgradeJournalPhase, admitted: boolean): Promise<void> => {
     if (!journal) return;
-    journal.phase = phase;
-    journal.admitted = admitted;
-    journal.updatedAt = new Date().toISOString();
-    await writeJsonAtomicFsync(installPaths.upgradeJournalPath, journal);
-  };
-
-  const restorePreviousBinaries = async (): Promise<void> => {
-    if (!switchedBinaries) return;
-    // Remove newly placed lib/tilde and restore prior lib/tilde if it existed.
-    if (await pathExists(installPaths.libDir)) {
-      await fs.rm(installPaths.libDir, { recursive: true, force: true });
-    }
-    if (hadPriorLib && (await pathExists(prevLibDir))) {
-      await fs.rename(prevLibDir, installPaths.libDir);
-    }
-    // Restore previous launchers
-    for (const binName of ['tilde', 'tilde-agentd']) {
-      const saved = path.join(prevLaunchersDir, binName);
-      const target = path.join(installPaths.binDir, binName);
-      if (await pathExists(saved)) {
-        await copyFileIfExists(saved, target);
-      } else {
-        await fs.unlink(target).catch(() => undefined);
-      }
-    }
-    // Restore previous manifest (or remove newly created manifest if prior was legacy)
-    if (priorManifest) {
-      await writeInstallationManifest(priorManifest, uid);
-    } else {
-      await fs.unlink(installPaths.manifestPath).catch(() => undefined);
-    }
-    switchedBinaries = false;
+    const next = { ...journal, phase, admitted, updatedAt: new Date().toISOString() };
+    await writeJsonAtomicFsync(installPaths.upgradeJournalPath, next);
+    journal = next;
   };
 
   try {
+    await assertRestoreNotPending(paths);
+    if (await pathExists(installPaths.upgradeJournalPath)) {
+      throw new Error('Interrupted upgrade found. Recover its journal before starting another upgrade.');
+    }
     // 1. Under maintenance fence: flush eligible drafts, verify zero active work/writers.
     if (controller.flushEligibleDrafts) {
       await controller.flushEligibleDrafts();
@@ -518,31 +666,13 @@ export async function applyUpgrade(
     // 2. Capture private same-installation rollback snapshot (preserves paired web access & revocations!).
     await ensurePrivateDir(rollbackDir, uid);
     await ensurePrivateDir(prevInstallDir, uid);
-    const snapshotManifest = await captureSnapshot(paths, rollbackStateDir, 'rollback', {
+    await captureSnapshot(paths, rollbackStateDir, 'rollback', {
       maintenanceOperationId: operationId,
       currentBootId: options?.currentBootId,
       sourceVersion: priorReport.version ?? '0.2.1',
     });
 
-    // If upgrading a populated legacy 0.2.x root (state.sqlite present, workspace-manifest.json absent),
-    // record the verified pre-migration snapshot marker so maintenance-only verification and daemon startup
-    // can safely initialize workspace.sqlite v12.
-    const hasLegacyState = await pathExists(paths.stateDbPath);
-    const hasWorkspaceManifest = await pathExists(paths.workspaceManifestPath);
-    if (hasLegacyState && !hasWorkspaceManifest) {
-      await ensurePrivateDir(paths.configDir, uid);
-      await writeJsonAtomicFsync(path.join(paths.configDir, LEGACY_PREFLIGHT_VERIFIED_FILENAME), {
-        verifiedAt: new Date().toISOString(),
-        sourceVersion: snapshotManifest.sourceVersion,
-        snapshotMode: snapshotManifest.mode,
-      });
-    }
-
-    // Preserve previous launchers
-    await copyFileIfExists(installPaths.tildeBin, path.join(prevLaunchersDir, 'tilde'));
-    await copyFileIfExists(installPaths.agentdBin, path.join(prevLaunchersDir, 'tilde-agentd'));
-    hadPriorLib = await pathExists(installPaths.libDir);
-
+    const proof = await preserveGeneration(installPaths, paths, staged, prevLaunchersDir, rollbackStateDir);
     const nowIso = new Date().toISOString();
     journal = {
       version: 1,
@@ -556,9 +686,9 @@ export async function applyUpgrade(
       rollbackStateDir,
       prevLibDir,
       prevLaunchersDir,
-      hadPriorLib,
+      hadPriorLib: Boolean(proof.oldDirectory),
       hadPriorManifest: Boolean(priorManifest),
-      ...(priorManifest ? { prevManifest: priorManifest } : {}),
+      proof,
       serviceStates,
       phase: 'preserved',
       admitted: false,
@@ -567,18 +697,18 @@ export async function applyUpgrade(
     };
     await writeJsonAtomicFsync(installPaths.upgradeJournalPath, journal);
 
+    await lease.setPhase('active');
     if (options?.onBeforeSwitch) {
       await options.onBeforeSwitch();
     }
 
     // 3. Switch binaries & launchers atomically while holding the maintenance fence.
-    // Mark switchedBinaries BEFORE moving libDir so partial rename failures roll back cleanly.
-    await fs.mkdir(path.dirname(installPaths.libDir), { recursive: true });
-    switchedBinaries = true;
-    if (hadPriorLib) {
-      await fs.rename(installPaths.libDir, prevLibDir);
+    if (journal.hadPriorLib) {
+      await moveDirectory(installPaths.libDir, prevLibDir);
+      await updateJournal('prior_saved', false);
     }
-    await fs.rename(staged.appDir, installPaths.libDir);
+    await moveDirectory(staged.appDir, installPaths.libDir);
+    await updateJournal('candidate_placed', false);
 
     // Preserve user-edited launchers and carry forward their original installed digest so
     // inspectInstallation and planRemoval continue classifying them as modifiedToPreserve!
@@ -649,18 +779,24 @@ export async function applyUpgrade(
       await options.onBeforeHealth();
     }
 
+    if (await fileId(path.join(rollbackStateDir, 'manifest.json')) !== proof.snapshotManifest) {
+      throw new Error('Rollback snapshot changed before migration');
+    }
+    await checkSnapshot(rollbackStateDir, paths);
     if (controller.verifyCliVersion) {
       const cliVer = await controller.verifyCliVersion(installPaths.libDir, staged.nodeBin);
       if (cliVer !== staged.version) {
         throw new Error(`Switched CLI version "${cliVer}" does not match expected "${staged.version}"`);
       }
     }
-    await controller.verifyDaemonMaintenance(installPaths.libDir, staged.nodeBin);
+    await controller.verifyDaemonMaintenance(installPaths.libDir, staged.nodeBin, operationId, staged.version);
     await controller.verifyWebMaintenance(installPaths.libDir, staged.nodeBin);
 
     // 5. Verification passed! Commit journal, clean up previous binary copy and consumed staging dir,
     //    release fence, and reopen ONLY previously running services (never starting a stopped gateway!).
+    await lease.setPhase('committing');
     await updateJournal('committed', true);
+    await lease.setPhase('draining');
     await fs.rm(prevInstallDir, { recursive: true, force: true }).catch(() => undefined);
     await fs.rm(staged.stageDir, { recursive: true, force: true }).catch(() => undefined);
     await fs.unlink(installPaths.upgradeJournalPath).catch(() => undefined);
@@ -690,21 +826,16 @@ export async function applyUpgrade(
 
     // Pre-admission failure: attempt coherent rollback to the matched prior generation.
     if (journal && !journal.admitted) {
+      serviceStates = journal.serviceStates;
       let rollbackVerified = false;
       try {
-        await restorePreviousBinaries();
-        await fs
-          .unlink(path.join(paths.configDir, LEGACY_PREFLIGHT_VERIFIED_FILENAME))
-          .catch(() => undefined);
-        if (await pathExists(rollbackStateDir)) {
-          await restoreSnapshot(rollbackStateDir, paths, {
-            maintenanceOperationId: operationId,
-            currentBootId: options?.currentBootId,
-          });
-        }
+        await lease.setPhase('recovering');
+        await restoreGeneration(journal, paths, operationId, options?.currentBootId);
         await updateJournal('rolled_back', false);
+        await lease.setPhase('draining');
         await fs.rm(staged.stageDir, { recursive: true, force: true }).catch(() => undefined);
-        await fs.unlink(installPaths.upgradeJournalPath).catch(() => undefined);
+        await fs.unlink(installPaths.upgradeJournalPath);
+        await syncDirectory(installPaths.privateStateDir);
         await lease.release();
         releaseFence = false;
         rollbackVerified = true;
@@ -712,7 +843,7 @@ export async function applyUpgrade(
         // Rollback could not be proved complete: leave execution stopped & fence intact!
         releaseFence = false;
         await updateJournal('stopped_manual_recovery', false).catch(() => undefined);
-        const recoveryCommand = `npm ci --ignore-scripts && npm run build && node scripts/recover.mjs --restore "${rollbackStateDir}"`;
+        const recoveryCommand = `npm ci --ignore-scripts && npm run build && node scripts/recover.mjs --recover --prefix "${dquoteShell(installPaths.prefixDir)}"`;
         return {
           outcome: 'stopped_manual_recovery',
           operationId,
@@ -852,58 +983,32 @@ export async function recoverUpgradeJournal(
     }
   }
 
-  const recoveryOpId = `upgrade-recover-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
+  if (journal.proof?.dataDir !== paths.dataDir || journal.proof.configDir !== paths.configDir) {
+    throw new Error('Upgrade recovery requires the original data and config roots');
+  }
+  if (journal.admitted !== false || !/^upgrade-[0-9]+-[0-9a-f]{8}$/.test(journal.operationId) ||
+      journal.rollbackDir !== path.join(installPaths.rollbackDir, journal.operationId) ||
+      journal.prevLibDir !== path.join(journal.rollbackDir, 'prev-install', 'lib-tilde') ||
+      journal.prevLaunchersDir !== path.join(journal.rollbackDir, 'prev-install', 'bin') ||
+      journal.rollbackStateDir !== path.join(journal.rollbackDir, 'state-snapshot')) {
+    throw new Error('INVALID_UPGRADE_JOURNAL: Invalid recovery paths or admission state');
+  }
   const lease = await acquireMaintenance(paths, {
-    operationId: recoveryOpId,
+    operationId: journal.operationId,
     reason: 'upgrade-recovery',
+    phase: 'recovering',
+    recoverInterruptedUpgrade: true,
   });
 
-  try {
-    // Restore matched previous binaries + state snapshot under maintenance exclusion.
-    if (journal.hadPriorLib) {
-      if (await pathExists(journal.prevLibDir)) {
-        if (await pathExists(installPaths.libDir)) {
-          await fs.rm(installPaths.libDir, { recursive: true, force: true });
-        }
-        await fs.rename(journal.prevLibDir, installPaths.libDir);
-      }
-    } else if (await pathExists(installPaths.libDir)) {
-      await fs.rm(installPaths.libDir, { recursive: true, force: true });
-    }
-
-    for (const binName of ['tilde', 'tilde-agentd']) {
-      const saved = path.join(journal.prevLaunchersDir, binName);
-      const target = path.join(installPaths.binDir, binName);
-      if (await pathExists(saved)) {
-        await copyFileIfExists(saved, target);
-      } else if (!journal.hadPriorLib) {
-        await fs.unlink(target).catch(() => undefined);
-      }
-    }
-    if (journal.prevManifest) {
-      await writeInstallationManifest(journal.prevManifest, uid);
-    } else if (!journal.hadPriorManifest) {
-      await fs.unlink(installPaths.manifestPath).catch(() => undefined);
-    }
-
-    await fs
-      .unlink(path.join(paths.configDir, LEGACY_PREFLIGHT_VERIFIED_FILENAME))
-      .catch(() => undefined);
-
-    if (await pathExists(journal.rollbackStateDir)) {
-      await restoreSnapshot(journal.rollbackStateDir, paths, {
-        maintenanceOperationId: recoveryOpId,
-        currentBootId: options?.currentBootId,
-      });
-    }
-
-    await fs.unlink(installPaths.upgradeJournalPath).catch(() => undefined);
-    return {
-      recovered: true,
-      action: 'rolled_back',
-      detail: `Rolled back interrupted pre-admission upgrade ${journal.operationId} to matched prior generation.`,
-    };
-  } finally {
-    await lease.release().catch(() => undefined);
-  }
+  // Failure must retain both journal and fence until the prior generation is proven.
+  await restoreGeneration(journal, paths, lease.operationId, options?.currentBootId);
+  await lease.setPhase('draining');
+  await fs.unlink(installPaths.upgradeJournalPath);
+  await syncDirectory(installPaths.privateStateDir);
+  await lease.release();
+  return {
+    recovered: true,
+    action: 'rolled_back',
+    detail: `Rolled back interrupted pre-admission upgrade ${journal.operationId} to matched prior generation.`,
+  };
 }

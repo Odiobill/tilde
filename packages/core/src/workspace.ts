@@ -737,6 +737,28 @@ export function readWorkspaceManifest(paths: RuntimePaths): WorkspaceManifest | 
   return parseManifest(raw);
 }
 
+/** Inspect a committed workspace without acquiring writer rights or running migrations. */
+export function verifyReadyWorkspace(paths: RuntimePaths): WorkspaceStatusInfo {
+  const manifest = readWorkspaceManifest(paths);
+  if (!manifest || manifest.phase !== 'ready' || !inspectPrivateFileSync(paths.workspaceDbPath, 'workspace database')) {
+    throw new WorkspaceError('WORKSPACE_INCOMPLETE', 'Workspace migration has not committed');
+  }
+  const db = new DatabaseSync(paths.workspaceDbPath, { readOnly: true });
+  try {
+    db.exec('PRAGMA trusted_schema = OFF;');
+    if (db.prepare('PRAGMA quick_check').get()?.quick_check !== 'ok') {
+      throw new WorkspaceError('WORKSPACE_CORRUPT', 'Workspace failed integrity check');
+    }
+    const schema = readDbSchemaVersion(db);
+    if (schema !== WORKSPACE_SCHEMA_VERSION || schema !== manifest.expectedSchema) {
+      throw new WorkspaceError('WORKSPACE_SCHEMA_MISMATCH', 'Installed daemon requires a matching workspace schema');
+    }
+    return { schema, phase: manifest.phase, operationId: manifest.operationId };
+  } finally {
+    db.close();
+  }
+}
+
 /**
  * Opens or initializes the versioned Tilde-owned `workspace.sqlite` paired with its config manifest.
  * Fails closed on unsupported newer formats, missing post-migration files, interrupted creation,

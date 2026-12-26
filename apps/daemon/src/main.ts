@@ -4,6 +4,7 @@ import {
   createConfigStore,
   createTildeEngine,
   openWorkspace,
+  verifyReadyWorkspace,
   type TildeEngine,
   type WorkspaceStore,
 } from '@tilde/core';
@@ -76,21 +77,17 @@ async function main(): Promise<void> {
   if (verifyMaintenance) {
     // Maintenance-only verification: never binds agentd.sock and never admits client or cron traffic.
     await assertRestoreNotPending(paths);
-    const ws = openWorkspace(paths);
-    try {
-      const status = ws.status();
-      process.stdout.write(
-        `${JSON.stringify({
-          ok: true,
-          version: DAEMON_VERSION,
-          workspaceSchema: status.schema,
-          phase: status.phase,
-          maintenanceOnly: true,
-        })}\n`,
-      );
-    } finally {
-      ws.close();
-    }
+    const status = verifyReadyWorkspace(paths);
+    process.stdout.write(
+      `${JSON.stringify({
+        ok: true,
+        version: DAEMON_VERSION,
+        workspaceSchema: status.schema,
+        phase: status.phase,
+        operationId: status.operationId,
+        maintenanceOnly: true,
+      })}\n`,
+    );
     return;
   }
 

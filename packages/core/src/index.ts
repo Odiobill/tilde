@@ -65,6 +65,7 @@ export {
   WorkspaceError,
   openWorkspace,
   readWorkspaceManifest,
+  verifyReadyWorkspace,
   type OpenWorkspaceOptions,
   type WorkspaceErrorCode,
   type WorkspaceStore,

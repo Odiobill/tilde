@@ -45,6 +45,8 @@ export interface AcquireMaintenanceOptions {
   operationId?: string;
   phase?: MaintenancePhase;
   recoverStalePreMutation?: boolean;
+  /** Atomically take over a dead upgrader only for its matching journal. */
+  recoverInterruptedUpgrade?: boolean;
 }
 
 export interface AssertAvailableOptions {
@@ -540,6 +542,12 @@ export async function recoverStaleMaintenance(
       current.corrupt === true ||
       !current.marker ||
       MUTATING_PHASES.has(current.marker.phase);
+    if (isDirty && current.marker &&
+        (current.marker.reason === 'upgrade' || current.marker.reason === 'upgrade-recovery')) {
+      throw new MaintenanceError('Interrupted upgrade requires scripts/recover.mjs --recover --prefix with its matching journal.', {
+        operationId: current.marker.operationId, phase: current.marker.phase, stale: true,
+      });
+    }
     if (isDirty && !options?.allowDirtyPhase) {
       throw new MaintenanceError(
         current.marker
@@ -603,6 +611,20 @@ export async function acquireMaintenance(
   let created = await tryCreateExclusive(lockPath, initialContent);
   if (!created) {
     const existing = await inspectMaintenanceFile(lockPath);
+    if (options?.recoverInterruptedUpgrade && reason === 'upgrade-recovery' &&
+        currentPhase === 'recovering' && existing.status === 'stale') {
+      const releaseReap = await acquireReapGuard(`${lockPath}.reap`);
+      try {
+        const current = await inspectMaintenanceFile(lockPath);
+        if (current.status === 'stale' && current.marker?.operationId === operationId &&
+            (current.marker.reason === 'upgrade' || current.marker.reason === 'upgrade-recovery')) {
+          await atomicReplace(lockPath, initialContent);
+          created = true;
+        }
+      } finally {
+        await releaseReap();
+      }
+    }
     if (
       options?.recoverStalePreMutation &&
       existing.status === 'stale' &&

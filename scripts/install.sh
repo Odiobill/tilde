@@ -154,10 +154,10 @@ if [ -n "${XDG_CONFIG_HOME:-}" ]; then
 elif [ -n "${HOME:-}" ]; then
   TILDE_CONFIG_DIR="$HOME/.config/tilde"
 fi
-if [ -n "$TILDE_DATA_DIR" ] && [ -e "$TILDE_DATA_DIR/state.sqlite" ] && [ -n "$TILDE_CONFIG_DIR" ] && [ ! -e "$TILDE_CONFIG_DIR/workspace-manifest.json" ] && [ "${TILDE_BACKUP_VERIFIED:-0}" != "1" ]; then
+if [ -n "$TILDE_DATA_DIR" ] && [ -e "$TILDE_DATA_DIR/state.sqlite" ] && [ -n "$TILDE_CONFIG_DIR" ] && [ ! -e "$TILDE_CONFIG_DIR/workspace-manifest.json" ]; then
   printf 'install.sh: found an existing Tilde 0.2.x data root at %s without a 0.3.0 workspace manifest.\n' "$TILDE_DATA_DIR" >&2
-  printf 'Create and verify an offline backup first (for example: tilde backup <dir> && tilde restore --check <dir>),\n' >&2
-  printf 'then re-run with TILDE_BACKUP_VERIFIED=1 once your backup is confirmed.\n' >&2
+  printf 'Build the verified 0.3.0 archive separately. Use its CLI for backup, restore --check and upgrade.\n' >&2
+  printf 'See docs/releases/0.3.0.md for the legacy upgrade instructions.\n' >&2
   exit 1
 fi
 

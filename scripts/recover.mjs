@@ -174,11 +174,6 @@ async function main() {
   }
 
   if (parsed.mode === 'recover') {
-    const restoreRecovery = await linuxMod.recoverInterruptedRestore(paths);
-    const lockRecovery = await protoMod.recoverStaleMaintenance(paths, {
-      allowDirty: parsed.allowDirty,
-    });
-
     let upgradeRecovery = {
       recovered: false,
       action: 'none',
@@ -207,6 +202,13 @@ async function main() {
         ...(currentBootId ? { currentBootId } : {}),
       });
     }
+
+    // A matched upgrade journal takes over its stale fence atomically above.
+    // Never clear a dirty upgrade lock on its own or leave a gap before rollback.
+    const lockRecovery = await protoMod.recoverStaleMaintenance(paths, {
+      allowDirtyPhase: parsed.allowDirty,
+    });
+    const restoreRecovery = await linuxMod.recoverInterruptedRestore(paths);
 
     emit(
       parsed.json,

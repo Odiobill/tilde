@@ -16,12 +16,14 @@ import {
   writeInstallationManifest,
   type TarEntryInput,
 } from '@tilde/linux';
+import { assertAvailable, recoverStaleMaintenance, resolveInstallationPaths } from '@tilde/protocol';
 import { openAccessStore, resolveWebPolicy } from '@tilde/web';
 import { createCliContext, ExitCode } from '../context.js';
 import { runCli } from '../main.js';
 import { makeTempPaths } from '../test-helpers.js';
 import {
   applyUpgrade,
+  createDefaultServiceController,
   recoverUpgradeJournal,
   type UpgradeServiceController,
   type UpgradeServiceStates,
@@ -55,6 +57,151 @@ function makeFixtureBundle(version: string): Buffer {
   ];
   return packUstarTarGz(entries);
 }
+
+const repoRoot = fileURLToPath(new URL('../../../../', import.meta.url));
+
+async function switchFixture() {
+  const { root, paths, env } = await makeTempPaths();
+  const prefix = path.join(root, 'prefix with spaces');
+  const install = resolveInstallationPaths(prefix);
+  await fs.mkdir(install.binDir, { recursive: true });
+  await fs.mkdir(install.libDir, { recursive: true });
+  await fs.mkdir(paths.dataDir, { recursive: true, mode: 0o700 });
+  await fs.mkdir(paths.configDir, { recursive: true, mode: 0o700 });
+  await fs.writeFile(install.tildeBin, 'old cli', { mode: 0o755 });
+  await fs.writeFile(install.agentdBin, 'old daemon', { mode: 0o755 });
+  await fs.writeFile(path.join(install.libDir, 'package.json'), '{"name":"tilde","version":"0.2.1"}');
+  await fs.writeFile(paths.memoryPath, 'old note', { mode: 0o600 });
+  const db = new DatabaseSync(paths.stateDbPath);
+  db.exec('CREATE TABLE legacy(id INTEGER); INSERT INTO legacy VALUES (42)');
+  db.close();
+  await fs.chmod(paths.stateDbPath, 0o600);
+  const bytes = makeFixtureBundle('0.3.0');
+  const archive = path.join(root, 'release.tar.gz');
+  await fs.writeFile(archive, bytes);
+  const staged = await stageRelease(archive, crypto.createHash('sha256').update(bytes).digest('hex'), prefix, {
+    env, runNpmCi: async () => {}, runBuildStep: async () => {},
+  });
+  return { root, paths, env, prefix, install, staged };
+}
+
+describe('upgrade generation boundaries', () => {
+  for (const boundary of ['before-save', 'after-save', 'before-place', 'after-place']) {
+    for (const failure of ['error', 'exit']) {
+      it(`restores the original installation after ${failure} at ${boundary}`, async (t) => {
+        const { root, paths, env, prefix, install, staged } = await switchFixture();
+        t.after(() => fs.rm(root, { recursive: true, force: true }));
+        const previous = await fs.stat(install.libDir);
+        // Terminate inside rename, before any subsequent journal write can run.
+        const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+          import fs from 'node:fs/promises';
+          import { applyUpgrade, createDefaultServiceController } from './apps/cli/dist/upgrade-transaction.js';
+          const { staged, paths, libDir, boundary, failure } = JSON.parse(process.argv[1]);
+          const services = createDefaultServiceController(paths, process.env);
+          services.probeStates = async () => ({
+            daemonRunning: false, daemonManager: 'spawned', daemonEnabled: false,
+            webRunning: false, webManager: 'spawned', webEnabled: false,
+          });
+          delete services.checkActiveSubmissions;
+          const rename = fs.rename;
+          function fault() {
+            fs.rename = rename;
+            if (failure === 'exit') process.exit(77);
+            throw Object.assign(new Error('rename failed'), { code: 'EPERM' });
+          }
+          fs.rename = async (src, dest) => {
+            const move = src === libDir ? 'save' : src === staged.appDir ? 'place' : '';
+            if (boundary === 'before-' + move) fault();
+            await rename(src, dest);
+            if (boundary === 'after-' + move) fault();
+          };
+          const result = await applyUpgrade(staged, paths, { services });
+          console.log(JSON.stringify(result));
+        `, JSON.stringify({ staged, paths, libDir: install.libDir, boundary, failure })], {
+          cwd: repoRoot, env, encoding: 'utf8',
+        });
+        if (failure === 'exit') {
+          assert.equal(child.status, 77, child.stderr);
+          if (boundary === 'after-place') {
+            // The same prefix can be supplied from a different XDG home. It must
+            // never receive another workspace's data or consume its journal.
+            const other = await makeTempPaths();
+            t.after(() => fs.rm(other.root, { recursive: true, force: true }));
+            await assert.rejects(recoverUpgradeJournal(prefix, other.paths));
+            await assert.rejects(fs.access(other.paths.stateDbPath), { code: 'ENOENT' });
+          }
+          if (boundary === 'after-save') {
+            await assert.rejects(recoverStaleMaintenance(paths, { allowDirtyPhase: true }), { code: 'MAINTENANCE' });
+            const journal = JSON.parse(await fs.readFile(install.upgradeJournalPath, 'utf8'));
+            const hidden = path.join(root, 'hidden');
+            await fs.rename(journal.prevLibDir, hidden);
+            const incomplete = spawnSync(process.execPath, ['scripts/recover.mjs', '--recover', '--prefix', prefix], {
+              cwd: repoRoot, env, encoding: 'utf8',
+            });
+            assert.notEqual(incomplete.status, 0);
+            await assert.rejects(assertAvailable(paths), { code: 'MAINTENANCE' });
+            await fs.access(install.upgradeJournalPath);
+            await fs.rename(hidden, journal.prevLibDir);
+          }
+          const recovery = spawnSync(process.execPath, ['scripts/recover.mjs', '--recover', '--prefix', prefix, '--json'], {
+            cwd: repoRoot, env, encoding: 'utf8',
+          });
+          assert.equal(recovery.status, 0, recovery.stderr);
+          assert.equal(JSON.parse(recovery.stdout).upgradeRecovery.action, 'rolled_back');
+        } else {
+          assert.equal(child.status, 0, child.stderr);
+          assert.equal(JSON.parse(child.stdout).outcome, 'rolled_back', child.stdout);
+        }
+        assert.equal((await fs.stat(install.libDir)).ino, previous.ino);
+        assert.equal(JSON.parse(await fs.readFile(path.join(install.libDir, 'package.json'), 'utf8')).version, '0.2.1');
+        assert.equal(await fs.readFile(install.tildeBin, 'utf8'), 'old cli');
+        assert.equal(await fs.readFile(install.agentdBin, 'utf8'), 'old daemon');
+        assert.equal(await fs.readFile(paths.memoryPath, 'utf8'), 'old note');
+        await assert.rejects(fs.access(install.manifestPath), { code: 'ENOENT' });
+        await assert.rejects(fs.access(install.upgradeJournalPath), { code: 'ENOENT' });
+        await assert.rejects(fs.access(paths.maintenancePath), { code: 'ENOENT' });
+      });
+    }
+  }
+
+  it('refuses to migrate a legacy workspace if the upgrader lost its lease', async (t) => {
+    const { root, paths, env, staged } = await switchFixture();
+    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    const services = createDefaultServiceController(paths, env);
+    await assert.rejects(services.verifyDaemonMaintenance(repoRoot, process.execPath, 'absent', staged.version));
+    await assert.rejects(fs.access(paths.workspaceManifestPath), { code: 'ENOENT' });
+    await assert.rejects(fs.access(paths.workspaceDbPath), { code: 'ENOENT' });
+  });
+
+  for (const missing of ['library', 'launcher', 'snapshot']) {
+    it(`keeps services fenced and the journal intact for missing prior ${missing}`, async (t) => {
+      const { root, paths, env, install, staged } = await switchFixture();
+      t.after(() => fs.rm(root, { recursive: true, force: true }));
+      const services = createDefaultServiceController(paths, env);
+      services.probeStates = async () => ({
+        daemonRunning: false, daemonManager: 'spawned', daemonEnabled: false,
+        webRunning: false, webManager: 'spawned', webEnabled: false,
+      });
+      delete services.checkActiveSubmissions;
+      const result = await applyUpgrade(staged, paths, {
+        env, services,
+        onAfterSwitch: async () => {
+          const journal = JSON.parse(await fs.readFile(install.upgradeJournalPath, 'utf8'));
+          await fs.rm({
+            library: journal.prevLibDir,
+            launcher: path.join(journal.prevLaunchersDir, 'tilde'),
+            snapshot: journal.rollbackStateDir,
+          }[missing]!, { recursive: true });
+          throw new Error('injected failure');
+        },
+      });
+      assert.equal(result.outcome, 'stopped_manual_recovery', result.error);
+      assert.equal(result.activeVersion, null);
+      await fs.access(install.upgradeJournalPath);
+      await assert.rejects(assertAvailable(paths), { code: 'MAINTENANCE' });
+    });
+  }
+});
 
 describe('tilde upgrade (M5.2)', () => {
   it('stages a verified local archive via --from and --sha256 without network fetches or stopping services', async () => {
@@ -323,7 +470,7 @@ describe('tilde upgrade (M5.2)', () => {
     await fs.mkdir(paths.socketDir, { recursive: true, mode: 0o700 });
 
     const stateDb = new DatabaseSync(paths.stateDbPath);
-    stateDb.exec('CREATE TABLE t (id INTEGER PRIMARY KEY);');
+    stateDb.exec('CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (42);');
     stateDb.close();
     await fs.chmod(paths.stateDbPath, 0o600);
     await fs.writeFile(
@@ -341,13 +488,13 @@ describe('tilde upgrade (M5.2)', () => {
     };
     let webStartCalls = 0;
     const controller: UpgradeServiceController = {
+      ...createDefaultServiceController(paths, env),
+      checkActiveSubmissions: async () => 0,
       probeStates: async () => ({ ...states }),
       stopWeb: async () => { states.webRunning = false; },
       stopDaemon: async () => { states.daemonRunning = false; },
       startDaemon: async () => { states.daemonRunning = true; },
       startWeb: async () => { webStartCalls += 1; states.webRunning = true; },
-      verifyDaemonMaintenance: async () => {},
-      verifyWebMaintenance: async () => {},
     };
 
     const bundleBytes = makeFixtureBundle('0.3.0');
@@ -361,35 +508,33 @@ describe('tilde upgrade (M5.2)', () => {
         runNpmCi: async () => {},
         runBuildStep: async () => {},
       });
-      const res = await applyUpgrade(staged, paths, { env, services: controller });
-      assert.equal(res.outcome, 'upgraded');
+      // Exercise the real child processes inside the maintenance fence.
+      for (const ws of ['apps/daemon', 'apps/web', 'apps/cli', 'packages/core']) {
+        for (const item of ['dist', 'package.json']) {
+          await fs.cp(path.join(repoRoot, ws, item), path.join(staged.appDir, ws, item), { recursive: true });
+        }
+      }
+      await fs.symlink(path.join(repoRoot, 'node_modules'), path.join(staged.appDir, 'node_modules'));
+      const res = await applyUpgrade(staged, paths, {
+        env, services: controller,
+        onBeforeHealth: async () => {
+          await assert.rejects(assertAvailable(paths), { code: 'MAINTENANCE' });
+          await assert.rejects(fs.access(paths.socketPath), { code: 'ENOENT' });
+        },
+      });
+      assert.equal(res.outcome, 'upgraded', res.error);
+      const manifest = JSON.parse(await fs.readFile(paths.workspaceManifestPath, 'utf8'));
+      assert.equal(manifest.phase, 'ready');
+      assert.equal(manifest.legacyPreflightVerified, true);
+      assert.equal(manifest.expectedSchema, 12);
+      const db = new DatabaseSync(paths.stateDbPath, { readOnly: true });
+      assert.equal(db.prepare('SELECT id FROM t').get()?.id, 42);
+      db.close();
       assert.equal(res.admitted, true);
       assert.equal(res.activeVersion, '0.3.0');
       assert.equal(webStartCalls, 0, 'stopped-but-enabled web gateway must stay stopped');
       assert.equal(states.webRunning, false);
       assert.equal(states.daemonRunning, true);
-
-      // Verify real compiled daemon and web --verify-maintenance flags without opening listeners
-      const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..');
-      const daemonCheck = spawnSync(
-        process.execPath,
-        [path.join(repoRoot, 'apps/daemon/dist/main.js'), '--verify-maintenance'],
-        { encoding: 'utf8', env: { ...process.env, ...env } },
-      );
-      assert.equal(daemonCheck.status, 0, `${daemonCheck.stdout}\n${daemonCheck.stderr}`);
-      const daemonJson = JSON.parse(daemonCheck.stdout.trim()) as { ok: boolean; maintenanceOnly: boolean };
-      assert.equal(daemonJson.ok, true);
-      assert.equal(daemonJson.maintenanceOnly, true);
-
-      const webCheck = spawnSync(
-        process.execPath,
-        [path.join(repoRoot, 'apps/web/dist/server/main.js'), '--verify-maintenance'],
-        { encoding: 'utf8', env: { ...process.env, ...env } },
-      );
-      assert.equal(webCheck.status, 0, `${webCheck.stdout}\n${webCheck.stderr}`);
-      const webJson = JSON.parse(webCheck.stdout.trim()) as { ok: boolean; maintenanceOnly: boolean };
-      assert.equal(webJson.ok, true);
-      assert.equal(webJson.maintenanceOnly, true);
 
       // Post-admission journal must refuse automatic silent rollback
       const journalPath = path.join(prefix, 'lib', 'tilde-runtime', 'upgrade-journal.json');
