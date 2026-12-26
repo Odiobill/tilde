@@ -564,12 +564,6 @@ if [ "$USE_SYSTEMD" -eq 1 ]; then
     chmod 0644 "$WEB_UNIT.new"
     mv -f "$WEB_UNIT.new" "$WEB_UNIT"
     INSTALLED_WEB_UNIT="$WEB_UNIT"
-    systemctl --user daemon-reload
-    systemctl --user enable --now tilde-agentd.service
-    if [ "$WEB_RUNNING" -eq 1 ]; then
-      systemctl --user start tilde-web.service
-    fi
-    printf 'Enabled systemd user unit: %s\n' "$UNIT_PATH"
   else
     printf 'systemd --user not available — tilde starts tilde-agentd on demand.\n'
   fi
@@ -742,6 +736,16 @@ TILDE_MANIFEST_DESKTOP_ICON="$INSTALLED_DESKTOP_ICON" \
     throw err;
   }
 '
+
+# Publish the identity before the first daemon can initialize its scheduler.
+if [ -n "$INSTALLED_AGENTD_UNIT" ]; then
+  systemctl --user daemon-reload
+  systemctl --user enable --now tilde-agentd.service
+  if [ "$WEB_RUNNING" -eq 1 ]; then
+    systemctl --user start tilde-web.service
+  fi
+  printf 'Enabled systemd user unit: %s\n' "$UNIT_PATH"
+fi
 
 case ":${PATH:-}:" in
   *":$BIN:"*)

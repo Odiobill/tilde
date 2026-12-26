@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { fileURLToPath } from 'node:url';
 import {
   createAuthManager,
   createConfigStore,
@@ -8,8 +9,13 @@ import {
   type TildeEngine,
   type WorkspaceStore,
 } from '@tilde/core';
-import { assertRestoreNotPending, createMemoryStore } from '@tilde/linux';
-import { assertAvailable, resolveRuntimePaths } from '@tilde/protocol';
+import {
+  assertRestoreNotPending,
+  createMemoryStore,
+  InstallationError,
+  readInstallation,
+} from '@tilde/linux';
+import { assertAvailable, resolvePrefixFromLauncher, resolveRuntimePaths } from '@tilde/protocol';
 import { acquireDaemonLock, type DaemonLock } from './lock.js';
 import { DAEMON_VERSION } from './rpc.js';
 import {
@@ -48,6 +54,19 @@ function printHelp(): void {
       '',
     ].join('\n'),
   );
+}
+
+// A source checkout must never borrow an unrelated installation from HOME or PATH.
+async function installedIdentity(): Promise<string | undefined> {
+  const entry = fileURLToPath(import.meta.url);
+  if (!entry.endsWith('/lib/tilde/apps/daemon/dist/main.js')) return undefined;
+  try {
+    return (await readInstallation(resolvePrefixFromLauncher(entry))).installationId;
+  } catch (error) {
+    // Unmanaged installations can still use a workspace-local identity.
+    if (error instanceof InstallationError && error.code === 'MANIFEST_MISSING') return undefined;
+    throw error;
+  }
 }
 
 async function main(): Promise<void> {
@@ -144,13 +163,14 @@ async function main(): Promise<void> {
     await assertRestoreNotPending(paths);
     await assertDaemonSocketAvailable(paths);
 
+    const installationId = await installedIdentity();
     // Check and open versioned workspace store before opening any other writable stores.
     workspace = openWorkspace(paths);
 
     const config = createConfigStore(paths);
     const auth = createAuthManager({ paths, config });
     const memory = createMemoryStore(paths.memoryPath);
-    engine = await createTildeEngine({ paths, config, auth, memory, workspace });
+    engine = await createTildeEngine({ paths, config, auth, memory, workspace, installationId });
     await engine.start();
     server = createDaemonServer({
       paths,

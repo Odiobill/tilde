@@ -20,6 +20,7 @@ import { assertAvailable, recoverStaleMaintenance, resolveInstallationPaths } fr
 import { openAccessStore, resolveWebPolicy } from '@tilde/web';
 import { createCliContext, ExitCode } from '../context.js';
 import { runCli } from '../main.js';
+import { writeScheduleRuntimeMetadata } from '../schedule-runtime.js';
 import { makeTempPaths } from '../test-helpers.js';
 import {
   applyUpgrade,
@@ -163,6 +164,41 @@ describe('upgrade generation boundaries', () => {
       });
     }
   }
+
+  it('adopts an existing verified cron identity when creating the first installation manifest', async (t) => {
+    const { root, paths, env, prefix, install, staged } = await switchFixture();
+    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    await writeScheduleRuntimeMetadata({
+      prefixDir: prefix, launcherPath: install.tildeBin, installationId: 'existing-cron-id', env,
+    });
+    const services = createDefaultServiceController(paths, env);
+    services.probeStates = async () => ({
+      daemonRunning: false, daemonManager: 'spawned', daemonEnabled: false,
+      webRunning: false, webManager: 'spawned', webEnabled: false,
+    });
+    delete services.checkActiveSubmissions;
+    delete services.verifyCliVersion;
+    services.verifyDaemonMaintenance = async () => {};
+    services.verifyWebMaintenance = async () => {};
+    const result = await applyUpgrade(staged, paths, { services, env });
+    assert.equal(result.outcome, 'upgraded', result.error);
+    assert.equal((await readInstallation(prefix)).installationId, 'existing-cron-id');
+  });
+
+  it('rejects a cron identity for another workspace before switching the installation', async (t) => {
+    const { root, paths, env, prefix, install, staged } = await switchFixture();
+    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    await writeScheduleRuntimeMetadata({
+      prefixDir: prefix, launcherPath: install.tildeBin, installationId: 'other-cron-id',
+      env: { ...env, XDG_DATA_HOME: path.join(root, 'other') },
+    });
+    const services = createDefaultServiceController(paths, env);
+    delete services.checkActiveSubmissions;
+    services.probeStates = async () => { throw new Error('Already preparing to stop services'); };
+    await assert.rejects(applyUpgrade(staged, paths, { services, env }), /different launcher or workspace/);
+    await assertAvailable(paths);
+    await assert.rejects(fs.access(install.manifestPath), { code: 'ENOENT' });
+  });
 
   it('refuses to migrate a legacy workspace if the upgrader lost its lease', async (t) => {
     const { root, paths, env, staged } = await switchFixture();
@@ -655,6 +691,7 @@ describe('tilde upgrade (M5.2)', () => {
 
       // After upgrade, planRemoval MUST still classify the edited launcher as modifiedToPreserve!
       const afterManifest = await readInstallation(prefix, { expectedUid: uid });
+      assert.equal(afterManifest.installationId, 'inst-c3-test');
       const removalPlan = await planRemoval(afterManifest, { expectedUid: uid, paths, env });
       assert.ok(
         removalPlan.modifiedToPreserve.includes(tildeBin),

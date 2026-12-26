@@ -31,6 +31,7 @@ import {
 } from '@tilde/protocol';
 import { ensureDaemon, probeDaemonStatus, stopDaemon } from './autostart.js';
 import { connectDaemon } from './client.js';
+import { readScheduleRuntimeMetadata } from './schedule-runtime.js';
 import { findExecutable, runCommand, SYSTEMD_UNIT } from './system.js';
 import {
   inspectWebAccessCompatibility,
@@ -654,6 +655,17 @@ export async function applyUpgrade(
       throw new Error(`ACTIVE_WORK: Unresolved plan/writer blockers prevent upgrade: ${ids}`);
     }
 
+    // A legacy prefix may already have verified cron metadata but no manifest.
+    let installationId = priorManifest?.installationId;
+    if (!installationId && (await pathExists(installPaths.runtimeMetaPath))) {
+      const runtime = await readScheduleRuntimeMetadata(staged.prefix, uid);
+      if (runtime.launcherPath !== installPaths.tildeBin ||
+          runtime.configDir !== paths.configDir || runtime.dataDir !== paths.dataDir) {
+        throw new Error('Schedule runtime belongs to a different launcher or workspace');
+      }
+      installationId = runtime.installationId;
+    }
+
     // Re-probe exact service states under the fence before stopping running components.
     serviceStates = await controller.probeStates();
     if (serviceStates.webRunning) {
@@ -747,7 +759,7 @@ export async function applyUpgrade(
 
     const newManifest: InstallationManifest = {
       manifestVersion: 1,
-      installationId: priorManifest?.installationId ?? crypto.randomUUID(),
+      installationId: installationId ?? crypto.randomUUID(),
       prefix: installPaths.prefixDir,
       uid,
       version: staged.version,

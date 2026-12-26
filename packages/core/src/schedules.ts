@@ -170,16 +170,15 @@ function rowToBinding(row: RawBindingRow): Binding {
 }
 
 function getOrCreateInstallationId(workspace: WorkspaceStore, explicit?: string): string {
-  if (explicit && explicit.trim().length > 0) {
-    return explicit.trim();
-  }
+  // Existing bindings belong to this workspace. Keep a conflicting manifest
+  // visible to doctor instead of silently adopting a different installation.
   const existing = workspace.getRevision('schedule.installation_id');
   if (existing && existing.length > 0) {
     return existing;
   }
-  const generated = `inst-${crypto.randomBytes(8).toString('hex')}`;
-  workspace.setRevision('schedule.installation_id', generated);
-  return generated;
+  const initial = explicit?.trim() || `inst-${crypto.randomBytes(8).toString('hex')}`;
+  workspace.setRevision('schedule.installation_id', initial);
+  return initial;
 }
 
 export function createScheduleStore(options: CreateScheduleStoreOptions): ScheduleStore {

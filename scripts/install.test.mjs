@@ -357,6 +357,60 @@ test('rejects portable Node tarball when SHA-256 checksum does not match', async
   });
 });
 
+test('the first systemd start sees the published installation identity', async () => {
+  await withTempInstallEnv(async ({ tmpDir, prefixDir, env }) => {
+    const seen = path.join(tmpDir, 'seen-at-start.json');
+    const manifest = path.join(prefixDir, 'lib/tilde-runtime/installation.json');
+    await fs.writeFile(path.join(tmpDir, 'fake-bin/systemctl'), `#!/bin/sh
+if [ "$*" = "--user enable --now tilde-agentd.service" ]; then
+  cp "${manifest}" "${seen}"
+fi
+`, { mode: 0o755 });
+    const result = runInstall(['--prefix', prefixDir, '--system-node'], env);
+    assert.equal(result.status, 0, result.stderr);
+    const atStart = JSON.parse(await fs.readFile(seen, 'utf8'));
+    assert.ok(atStart.installationId);
+    assert.equal(atStart.installationId, JSON.parse(await fs.readFile(manifest, 'utf8')).installationId);
+  });
+});
+
+test('installed daemon persists its own prefix identity and exposes a foreign manifest on restart', async () => {
+  const { readInstallation, writeInstallationManifest } = await import('@tilde/linux');
+  const { resolveInstallationPaths, resolveRuntimePaths } = await import('@tilde/protocol');
+  const { withDaemon, readFixtureDoctor } = await import('./qualify-upgrades.mjs');
+  await withTempInstallEnv(async ({ tmpDir, prefixDir, env }) => {
+    const install = resolveInstallationPaths(prefixDir + ' with spaces');
+    env = {
+      HOME: env.HOME, XDG_CONFIG_HOME: env.XDG_CONFIG_HOME, XDG_DATA_HOME: env.XDG_DATA_HOME,
+      XDG_RUNTIME_DIR: path.join(tmpDir, 'run'), PATH: env.PATH,
+    };
+    await fs.mkdir(env.XDG_RUNTIME_DIR, { mode: 0o700 });
+    const paths = resolveRuntimePaths(env);
+    for (const name of ['systemctl', 'crontab']) {
+      await fs.writeFile(path.join(tmpDir, 'fake-bin', name), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    }
+    const result = runInstall(['--prefix', install.prefixDir, '--system-node', '--no-systemd'], env);
+    assert.equal(result.status, 0, result.stderr);
+    // The test installer skips npm. Use the already built workspace dependencies.
+    await fs.symlink(path.resolve(SCRIPT_DIR, '../node_modules'), path.join(install.libDir, 'node_modules'));
+    const manifest = await readInstallation(install.prefixDir);
+    const check = async (mismatch) => {
+      await withDaemon(install, paths, env, manifest.version, async (_client, health) => {
+        assert.equal(health.installationId, manifest.installationId);
+        const report = readFixtureDoctor(install, env);
+        assert.equal(report.installation.installationId, mismatch ? 'other-installation' : manifest.installationId);
+        assert.equal(report.daemon.installationId, manifest.installationId);
+        assert.equal(Boolean(report.installation.identityMismatch), mismatch);
+      });
+    };
+    await check(false);
+    await check(false);
+    // Another installation must never silently rebind an existing scheduler.
+    await writeInstallationManifest({ ...manifest, installationId: 'other-installation' });
+    await check(true);
+  });
+});
+
 test('installs a disabled web unit and restores only a running service on upgrade', async () => {
   await withTempInstallEnv(async ({tmpDir, prefixDir, env}) => {
     const unit = path.join(env.XDG_CONFIG_HOME, 'systemd/user/tilde-web.service');

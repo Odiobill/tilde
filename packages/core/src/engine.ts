@@ -272,6 +272,8 @@ export interface CreateTildeEngineOptions {
   memoryJournal?: MemoryJournal;
   storage?: Storage;
   workspace?: WorkspaceStore;
+  /** Verified installation identity for a workspace that has no scheduler ID yet. */
+  installationId?: string;
   legacyPreflightVerified?: boolean;
   modelsFactory?: (providerId: string) => Promise<Models>;
   profile?: MachineProfile;
@@ -2975,6 +2977,7 @@ export async function createTildeEngine(
       };
       scheduleStore = createScheduleStore({
         workspace,
+        installationId: options.installationId,
         skillRegistry,
         dispatchEnabled: options.scheduleDispatchEnabled ?? true,
         ...(options.scheduleHostZone ? { getHostZone: options.scheduleHostZone } : {}),

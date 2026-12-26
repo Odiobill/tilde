@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { validateSourceArchive } from '../packages/linux/dist/index.js';
+import { readInstallation, validateSourceArchive } from '../packages/linux/dist/index.js';
 import { connectDaemon, resolveInstallationPaths, resolveRuntimePaths } from '../packages/protocol/dist/index.js';
 
 const repository = fileURLToPath(new URL('../', import.meta.url));
@@ -17,7 +17,7 @@ const releases = new Map([
 
 // Retain the actual child handle. Never send a signal using a PID read from a
 // socket or probe the account's service manager during a rehearsal.
-async function withDaemon(install, paths, env, version, inspect) {
+export async function withDaemon(install, paths, env, version, inspect) {
   const child = spawn(install.agentdBin, ['--foreground'], {
     cwd: env.HOME, env, stdio: ['ignore', 'ignore', 'pipe'],
   });
@@ -39,7 +39,7 @@ async function withDaemon(install, paths, env, version, inspect) {
     const health = await client.call('health', undefined);
     assert.equal(health.pid, child.pid);
     assert.equal(health.version, version);
-    return await inspect(client);
+    return await inspect(client, health);
   } finally {
     client?.close();
     child.kill('SIGTERM');
@@ -51,6 +51,20 @@ async function withDaemon(install, paths, env, version, inspect) {
       clearTimeout(timer);
     }
   }
+}
+
+// Fixtures have no provider credentials, so doctor returns 1 even on a healthy
+// installation. Check the report itself, including its view of the live daemon.
+export function readFixtureDoctor(install, env) {
+  const result = spawnSync(install.tildeBin, ['doctor', '--json'], {
+    env, cwd: env.HOME, encoding: 'utf8', timeout: 30_000,
+  });
+  if (result.error) throw result.error;
+  const report = JSON.parse(result.stdout);
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(report.auth.configuredProviders.length, 0);
+  assert.ok(report.daemon.running && report.schemas.compatible && report.web.accessCompatible);
+  return report;
 }
 
 async function readState(client) {
@@ -92,7 +106,9 @@ export async function rehearseUpgrade({ tag, fixtureRoot, archivePath, sha256, o
     const legacy = path.join(root, 'legacy');
     const source = path.join(root, 'candidate');
     for (const dir of [home, bin, env.XDG_RUNTIME_DIR, legacy, source]) await fs.mkdir(dir, { mode: 0o700 });
-    await fs.writeFile(path.join(bin, 'systemctl'), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+    for (const name of ['systemctl', 'crontab']) {
+      await fs.writeFile(path.join(bin, name), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+    }
 
     function run(command, args, cwd = root) {
       const result = spawnSync(command, args, { cwd, env, encoding: 'utf8', timeout: 600_000 });
@@ -152,13 +168,23 @@ export async function rehearseUpgrade({ tag, fixtureRoot, archivePath, sha256, o
     assert.equal(result.previousVersion, tag.slice(1));
     assert.equal(result.activeVersion, candidate.version);
     assert.equal(run(install.tildeBin, ['--version']), candidate.version);
-    const after = await withDaemon(install, paths, env, candidate.version, readState);
-    assert.deepEqual(after, before);
+    const manifest = await readInstallation(install.prefixDir);
+    for (const startup of ['first start', 'restart']) {
+      await withDaemon(install, paths, env, candidate.version, async (client, health) => {
+        assert.equal(health.installationId, manifest.installationId, `${tag}: identity on ${startup}`);
+        const doctor = readFixtureDoctor(install, env);
+        assert.equal(doctor.installation.installationId, manifest.installationId);
+        assert.equal(doctor.daemon.installationId, manifest.installationId);
+        assert.ok(!doctor.installation.identityMismatch);
+        assert.deepEqual(await readState(client), before);
+      });
+    }
     await onCandidate?.(install.libDir);
     return {
       sourceTag: tag, sourceCommit: commit, archiveSha256: digest, activeVersion: result.activeVersion,
       upgradeOutcome: result.outcome, snapshotFiles: check.fileCount, backupChecked: check.checked,
-      conversationsPreserved: after.chats.length, idsAndTitlesPreserved: true, memoryPreserved: true,
+      installationIdentityAfterRestart: true,
+      conversationsPreserved: before.chats.length, idsAndTitlesPreserved: true, memoryPreserved: true,
       daemonVersion: candidate.version, offline,
     };
   } finally {
