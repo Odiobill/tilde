@@ -1210,7 +1210,10 @@ describe('DaemonServer & tilde-agentd IPC', () => {
         });
       });
       assert.equal(child2Code, 0);
-      assert.equal(child2Stderr.trim(), `tilde-agentd is already running (pid ${child1.pid})`);
+      assert.equal(child2Stderr.replace(
+        /^\(node:\d+\) ExperimentalWarning: SQLite is an experimental feature and might change at any time\n(?:\(Use `node --trace-warnings \.\.\.` to show where the warning was created\)\n)?/m,
+        '',
+      ).trim(), `tilde-agentd is already running (pid ${child1.pid})`);
 
       const lockPayload = JSON.parse(
         await fs.readFile(path.join(paths.dataDir, 'agentd.lock'), 'utf8'),
@@ -2895,6 +2898,10 @@ describe('DaemonServer & tilde-agentd IPC', () => {
           models: ['local-prov-model'],
           keyless: true,
         },
+        {
+          id: 'remote-prov', name: 'Remote', baseUrl: 'https://remote.example/v1',
+          api: 'openai-completions', models: ['remote-prov-model'], keyless: true,
+        },
       ],
     });
     const auth = createAuthManager({ paths, config, env: {} });
@@ -2905,17 +2912,17 @@ describe('DaemonServer & tilde-agentd IPC', () => {
 
     let draftModelPrompt = '';
     let draftModelToolCount = -1;
-    let callCount = 0;
+    const providersCalled: string[] = [];
     const engine = await createTildeEngine({
       paths,
       config,
       auth,
       memory,
       profile: SAMPLE_PROFILE,
-      modelsFactory: async () =>
-        buildFauxModels('local-prov', (ctx) => {
-          callCount += 1;
-          if (callCount === 1) {
+      modelsFactory: async (providerId) =>
+        buildFauxModels(providerId, (ctx) => {
+          providersCalled.push(providerId);
+          if (providerId === 'local-prov') {
             // Simple completed check (prose only, suggestions will be off)
             return fauxAssistantMessage(`Checked /mnt/data cleanly.`);
           }
@@ -2941,6 +2948,7 @@ describe('DaemonServer & tilde-agentd IPC', () => {
     await server.start();
 
     const client = await connectRpcClient(paths.socketPath);
+    const other = await connectRpcClient(paths.socketPath);
     try {
       // Turn OFF automatic suggestions -> manual Save as skill must STILL work!
       await client.call('skills.setSuggestions', { enabled: false });
@@ -2976,12 +2984,44 @@ describe('DaemonServer & tilde-agentd IPC', () => {
       });
       await done;
 
+      const confirm = (conversationId: string, submissionId: string) =>
+        client.call('skills.confirmSuccess', { conversationId, submissionId });
+      await assert.rejects(confirm('987654321', 'never-submitted'), RpcError);
+      await assert.rejects(confirm(conv.id, '99999999'), RpcError);
+      await client.call('skills.dismiss', { submissionId: completedSubId });
+
       // Manual "Save as skill" via skills.confirmSuccess works even with suggestions off
       const manualOffer = await client.call<{ submissionId: string; conversationId: string }>(
         'skills.confirmSuccess',
         { conversationId: conv.id, submissionId: completedSubId },
       );
       assert.equal(manualOffer.submissionId, completedSubId);
+
+      await assert.rejects(confirm('987654321', completedSubId), RpcError);
+      const reviewParams = {
+        submissionId: completedSubId, evidenceIds: [], contextRevision: ctx0.revision,
+      };
+      await assert.rejects(client.call('skills.draft', { ...reviewParams, consent: true }), RpcError);
+      assert.deepEqual(providersCalled, ['local-prov']);
+      const localReview = await client.call<{ reviewId: string }>('skills.draft', reviewParams);
+
+      const switchReview = await other.call<{ token: string }>('models.previewSwitch', {
+        conversationId: conv.id, expectedRevision: ctx0.revision,
+        destination: { providerId: 'remote-prov', modelId: 'remote-prov-model' },
+      });
+      const switched = await other.call<{ revision: string }>('models.commitSwitch', { token: switchReview.token });
+      providersCalled.length = 0;
+      for (const contextRevision of [ctx0.revision, switched.revision]) {
+        await assert.rejects(client.call('skills.draft', {
+          ...reviewParams, reviewId: localReview.reviewId, contextRevision, consent: true,
+        }), RpcError);
+      }
+      assert.deepEqual(providersCalled, []);
+      const remoteReview = await client.call<{ reviewId: string; destination: { providerId: string } }>(
+        'skills.draft', { ...reviewParams, contextRevision: switched.revision },
+      );
+      assert.equal(remoteReview.destination.providerId, 'remote-prov');
+      assert.deepEqual(providersCalled, []);
 
       // Consent model drafting invokes ONE isolated tool-free request
       const draft = await client.call<{
@@ -2992,9 +3032,11 @@ describe('DaemonServer & tilde-agentd IPC', () => {
       }>('skills.draft', {
         submissionId: completedSubId,
         evidenceIds: [],
-        contextRevision: ctx0.revision,
+        contextRevision: switched.revision,
+        reviewId: remoteReview.reviewId,
         consent: true,
       });
+      assert.deepEqual(providersCalled, ['remote-prov']);
       assert.equal(draft.modelInvoked, true);
       assert.equal(draft.name, 'manual-disk-check');
       assert.equal(draftModelToolCount, 0);
@@ -3025,6 +3067,7 @@ describe('DaemonServer & tilde-agentd IPC', () => {
         RpcError,
       );
     } finally {
+      await other.close();
       await client.close();
       await engine.close();
     }

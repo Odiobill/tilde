@@ -182,10 +182,10 @@ export function createSkillProposalStore(
       const existing = workspace.transaction(
         (db) =>
           db
-            .prepare('SELECT submission_id FROM skill_offers WHERE submission_id = ?')
-            .get(task.submissionId!) as { submission_id?: string } | undefined,
+            .prepare('SELECT conversation_id FROM skill_offers WHERE submission_id = ?')
+            .get(task.submissionId!) as { conversation_id?: string } | undefined,
       );
-      if (existing) {
+      if (existing && (!confirmed || existing.conversation_id)) {
         return null;
       }
 
@@ -211,7 +211,16 @@ export function createSkillProposalStore(
               submission_id, conversation_id, title, reason, evidence_ids_json,
               matching_skill_id, matching_skill_name, matching_skill_state,
               status, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'offered', ?, ?)`,
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(submission_id) DO UPDATE SET
+              conversation_id = excluded.conversation_id,
+              title = excluded.title, reason = excluded.reason,
+              evidence_ids_json = excluded.evidence_ids_json,
+              matching_skill_id = excluded.matching_skill_id,
+              matching_skill_name = excluded.matching_skill_name,
+              matching_skill_state = excluded.matching_skill_state,
+              updated_at = excluded.updated_at
+            WHERE skill_offers.conversation_id = '' AND excluded.status = 'dismissed'`,
           )
           .run(
             task.submissionId!,
@@ -222,6 +231,8 @@ export function createSkillProposalStore(
             matchingSkill?.id ?? null,
             matchingSkill?.name ?? null,
             matchingSkill?.state ?? null,
+            // Manual drafting does not re-enable or broadcast a dismissed suggestion.
+            confirmed ? 'dismissed' : 'offered',
             now,
             now,
           );
@@ -239,10 +250,10 @@ export function createSkillProposalStore(
         reason,
         evidenceIds,
         ...(matchingSkill ? { matchingSkill } : {}),
-        status: 'offered',
+        status: confirmed ? 'dismissed' : 'offered',
         createdAt: now,
       };
-      options.onOfferCreated?.(offer);
+      if (!confirmed) options.onOfferCreated?.(offer);
       return offer;
     },
 

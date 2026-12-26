@@ -188,6 +188,10 @@ export function renderSkillEditorModal(
       className: 'section-hint',
       text: state.draft.usageNotice,
     }),
+    el(doc, 'p', {
+      className: 'section-hint',
+      text: `${state.draft.evidenceTitle} · ${state.draft.destination.providerId} / ${state.draft.destination.modelId} · ${state.draft.destination.endpointId}`,
+    }),
     state.draft.sanitizedEvidence.length > 0
       ? el(
           doc,

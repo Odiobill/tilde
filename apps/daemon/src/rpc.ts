@@ -1462,7 +1462,7 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
       }
       return await deps.engine.setSkillSuggestionsEnabled(enabled);
     },
-    'skills.draft': async (params, _sensitive, conn) => {
+    'skills.draft': async (params, sensitiveInputs, conn) => {
       const obj = requiredParamsObject(params, 'skills.draft');
       const submissionId = requireNonEmptyString(obj, 'submissionId', 'skills.draft');
       const contextRevision = requireNonEmptyString(obj, 'contextRevision', 'skills.draft');
@@ -1476,7 +1476,10 @@ export function createRpcDispatcher(deps: DaemonRpcDeps): RpcDispatcher {
         );
       }
       const consent = optionalBoolean(obj, 'consent', 'skills.draft');
+      const reviewId = consent ? requireNonEmptyString(obj, 'reviewId', 'skills.draft') : undefined;
+      if (reviewId) sensitiveInputs.push(reviewId);
       return await deps.engine.draftSkill(conn.connectionId, {
+        ...(reviewId ? { reviewId } : {}),
         submissionId,
         evidenceIds: [...rawIds],
         contextRevision,

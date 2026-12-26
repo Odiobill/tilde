@@ -208,13 +208,28 @@ describe('tilde skills CLI', () => {
 
   it('supports terminal draft, previewSave, and explicit save disabled/enabled (M4A.5)', async () => {
     const { root, paths, env } = await makeTempPaths();
-    const stdout = new PassThrough();
+    const stdout = Object.assign(new PassThrough(), { isTTY: true });
+    const stdin = Object.assign(new PassThrough(), { isTTY: true });
+    let generation = 0;
+    let changed = false;
+    const answers = ['generate', 'edit 6 Edited instructions.', 'save', 'validate', 'save'];
+    stdout.on('data', (data) => {
+      if (String(data).includes('Review > ')) {
+        const answer = answers.shift() ?? 'discard';
+        setImmediate(() => stdin.write(answer + '\n'));
+      }
+    });
     const stderr = new PassThrough();
     const getStdout = captureStream(stdout);
     const calls: Array<{ method: string; params: unknown }> = [];
 
     const makeFake = () => {
       const fake = new FakeDaemonClient();
+      fake.respond('skills.confirmSuccess', (params) => {
+        calls.push({ method: 'skills.confirmSuccess', params });
+        return { ...params, sourceTitle: 'Disk check', reason: 'Confirmed', evidenceIds: ['act-1'],
+          status: 'dismissed', createdAt: '2026-12-25T09:00:00.000Z' };
+      });
       fake.respond('skills.offers', () => ({
         suggestionsEnabled: true,
         offers: [
@@ -239,10 +254,11 @@ describe('tilde skills CLI', () => {
       fake.respond('skills.draft', (params) => {
         calls.push({ method: 'skills.draft', params });
         return {
-          reviewId: 'rev-1',
+          reviewId: params.consent ? 'rev-generated' : 'rev-1',
           submissionId: 'sub-12',
           conversationId: '4',
           destination: { providerId: 'local', modelId: 'qwen3:8b', endpointId: 'ep1' },
+          contextRevision: 'ctx:4:1', evidenceTitle: 'Disk check',
           usageNotice: 'No model request made yet.',
           sanitizedEvidence: [{ id: 'act-1', summary: 'Checked mount space.' }],
           name: 'disk-headroom',
@@ -250,7 +266,7 @@ describe('tilde skills CLI', () => {
           assumptions: 'Linux host with df.',
           instructions: 'Compare available space.',
           checks: 'Verify exit code 0.',
-          text: '---\nname: disk-headroom\ndescription: Check disk room.\n---\n\nCompare available space.\n',
+          text: `---\nname: disk-headroom\ndescription: Check disk room.\n---\n\n${params.consent ? 'Generated answer ' + ++generation : 'Local procedure.'}\n`,
           expectedDigest: 'sha256:draft1',
           provenance: {
             sourceConversationId: '4',
@@ -261,24 +277,29 @@ describe('tilde skills CLI', () => {
           valid: true,
           errors: [],
           warnings: [],
-          requiresConsent: false,
-          modelInvoked: false,
+          requiresConsent: !params.consent,
+          modelInvoked: Boolean(params.consent),
           expiresAt: '2026-12-25T09:30:00.000Z',
         };
       });
       fake.respond('skills.previewSave', (params) => {
         calls.push({ method: 'skills.previewSave', params });
         return {
-          reviewId: 'rev-1',
-          expectedDigest: 'sha256:draft1',
+          reviewId: params.reviewId,
+          expectedDigest: params.text.includes('Edited') ? 'sha256:edited' : 'sha256:draft1',
           name: 'disk-headroom',
           valid: true,
           errors: [],
           warnings: [],
-          isReplacement: false,
+          isReplacement: changed,
+          ...(changed ? { existingDigest: 'sha256:concurrent', diff: '- Concurrent replacement\n+ Edited instructions.' } : {}),
         };
       });
       fake.respond('skills.save', (params) => {
+        if (!changed) {
+          changed = true;
+          throw Object.assign(new Error('Skill changed'), { code: 'REVISION_CONFLICT' });
+        }
         calls.push({ method: 'skills.save', params });
         return makeSkillView({ enabled: false, state: 'disabled' });
       });
@@ -288,25 +309,38 @@ describe('tilde skills CLI', () => {
     const ctx = createCliContext({
       env: { ...env, NO_COLOR: '1' },
       paths,
-      stdout,
+      stdin, stdout,
       stderr,
       connect: async () => makeFake(),
     });
 
     try {
-      assert.equal(await runCli(['skills', 'draft', 'sub-12', '--save'], ctx), ExitCode.Ok);
-      assert.match(getStdout(), /disk-headroom/);
-      assert.deepEqual(
-        calls.map((c) => c.method),
-        ['skills.draft', 'skills.previewSave', 'skills.save'],
-      );
-      assert.equal((calls[2]!.params as { enable: boolean }).enable, false);
+      assert.equal(await runCli(['skills', 'draft', 'sub-12', '--conversation', '4', '--consent', '--save'], ctx), ExitCode.Ok);
+      assert.match(getStdout(), /Checked mount space/);
+      assert.match(getStdout(), /ep1/);
+      assert.match(getStdout(), /Generated answer 1/);
+      assert.match(getStdout(), /Edited instructions/);
+      assert.match(getStdout(), /- Concurrent replacement/);
+      assert.deepEqual(calls[0], { method: 'skills.confirmSuccess', params: { conversationId: '4', submissionId: 'sub-12' } });
+      assert.deepEqual(calls.filter((c) => c.method === 'skills.draft').at(-1)?.params, {
+        submissionId: 'sub-12', evidenceIds: ['act-1'], contextRevision: 'ctx:4:1',
+        consent: true, reviewId: 'rev-1',
+      });
+      assert.equal(generation, 1);
+      assert.deepEqual(calls.filter((c) => c.method === 'skills.save').map((c) => c.params), [{
+        reviewId: 'rev-generated', expectedDigest: 'sha256:edited',
+        text: '---\nname: disk-headroom\ndescription: Check disk room.\n---\n\nEdited instructions.\n', enable: false,
+      }]);
+      answers.push('discard');
+      assert.equal(await runCli(['skills', 'draft', 'sub-12', '--consent'], ctx), ExitCode.Ok);
+      assert.equal(generation, 1);
+      assert.equal(calls.filter((c) => c.method === 'skills.save').length, 1);
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }
   });
 
-  it('refuses replacement in tilde skills draft --save unless --expected-digest matches (Review #1)', async () => {
+  it('refuses unattended replacement even with a digest for the new text alone', async () => {
     const { root, paths, env } = await makeTempPaths();
     const stdout = new PassThrough();
     const stderr = new PassThrough();
@@ -341,6 +375,7 @@ describe('tilde skills CLI', () => {
         submissionId: 'sub-rep-1',
         conversationId: '4',
         destination: { providerId: 'local', modelId: 'qwen3:8b', endpointId: 'ep1' },
+        contextRevision: 'ctx:4:1', evidenceTitle: 'Disk check',
         usageNotice: 'Local draft.',
         sanitizedEvidence: [],
         name: 'disk-headroom',
@@ -397,15 +432,15 @@ describe('tilde skills CLI', () => {
       const codeFail = await runCli(['skills', 'draft', 'sub-rep-1', '--save'], ctx);
       assert.equal(codeFail, ExitCode.Error);
       assert.equal(saveCalls, 0);
-      assert.match(getStderr(), /--expected-digest/);
+      assert.match(getStderr(), /interactive/i);
 
-      // With matching --expected-digest, replacement save proceeds!
+      // The digest alone cannot bind a prior replacement diff.
       const codeOk = await runCli(
         ['skills', 'draft', 'sub-rep-1', '--save', '--expected-digest', 'sha256:rep-digest'],
         ctx,
       );
-      assert.equal(codeOk, ExitCode.Ok);
-      assert.equal(saveCalls, 1);
+      assert.equal(codeOk, ExitCode.Error);
+      assert.equal(saveCalls, 0);
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }

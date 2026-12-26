@@ -187,9 +187,13 @@ export interface SkillsDraftParams {
   evidenceIds: string[];
   contextRevision: Revision;
   consent?: boolean;
+  /** Required for model generation, scoped to the connection that opened the preview. */
+  reviewId?: string;
 }
 
 export interface SkillDraft {
+  contextRevision: Revision;
+  evidenceTitle: string;
   reviewId: string;
   submissionId: string;
   conversationId: string;

@@ -68,8 +68,13 @@ export async function runTasks(
     if (cmd.attention) {
       let rows: TaskRow[];
       try {
-        const page = await client.call('tasks.page', { filter: 'attention' });
-        rows = page.items;
+        rows = [];
+        let cursor: string | undefined;
+        do {
+          const page = await client.call('tasks.page', { filter: 'attention', ...(cursor ? { cursor } : {}) });
+          rows.push(...page.items);
+          cursor = page.later;
+        } while (cursor);
       } catch (err) {
         if (!isMethodNotFoundError(err)) {
           throw err;

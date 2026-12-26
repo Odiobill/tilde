@@ -56,6 +56,8 @@ import {
 } from './state.js';
 import { buildSwitcherItems, createSwitcher } from './switcher.js';
 import { TaskBar } from './task-bar.js';
+import { SkillReview } from '../skill-review.js';
+import { SkillReviewOverlay } from './skill-review.js';
 import { MemoryOverlay } from './memory.js';
 import { TasksOverlay } from './tasks.js';
 import {
@@ -90,6 +92,7 @@ const SLASH_COMMANDS: SlashCommand[] = [
   { name: 'new', description: 'Start a new conversation' },
   { name: 'switch', description: 'Switch or search conversations' },
   { name: 'tasks', description: 'Open the Task Center' },
+  { name: 'skill', description: 'Select a skill or use /skill draft <submissionId> for this chat' },
   { name: 'memory', description: 'Review living memory, history, undo, or toggle chat memory' },
   { name: 'models', description: 'List model profiles/favorites or switch model with review' },
   { name: 'earlier', description: 'Load earlier messages in this conversation' },
@@ -334,9 +337,7 @@ export class TildeTuiApp {
   private tasks: TaskSummary[] = [];
   private allExpanded = false;
   private selectedSkill: { id: string; name: string; digest: string } | undefined;
-  private pendingSkillDraft:
-    | { reviewId: string; expectedDigest: string; text: string; name: string }
-    | undefined;
+  private skillReview?: SkillReview;
   private watermark: Stamp | undefined;
   private bufferOverflowed = false;
   private loadingEarlier = false;
@@ -724,20 +725,6 @@ export class TildeTuiApp {
       await this.draftSkillOffer(text.slice('/skill draft '.length).trim());
       return;
     }
-    if (text === '/skill save' || text === '/skill save enable') {
-      await this.savePendingSkillDraft(text === '/skill save enable');
-      return;
-    }
-    if (text === '/skill discard') {
-      const reviewId = this.pendingSkillDraft?.reviewId;
-      this.pendingSkillDraft = undefined;
-      if (reviewId && this.client && !this.reconnecting) {
-        await this.client.call('skills.discard', { reviewId }).catch(() => undefined);
-      }
-      this.footer.setNotice('Discarded pending skill draft.');
-      this.requestRender();
-      return;
-    }
     if (text === '/skill' || text.startsWith('/skill ')) {
       await this.handleSkillSelectionSlashCommand(text.slice('/skill'.length).trim());
       return;
@@ -1079,7 +1066,7 @@ export class TildeTuiApp {
     }
     if (event.type === 'skill_offer') {
       this.footer.setNotice(
-        `Save "${event.sourceTitle}" as a skill? · /skill dismiss ${event.submissionId} · tilde skills offers`,
+        `Save "${event.sourceTitle}" as a skill? · /skill draft ${event.submissionId} · /skill dismiss ${event.submissionId}`,
       );
       this.requestRender();
       return;
@@ -1699,77 +1686,32 @@ export class TildeTuiApp {
     }
   }
 
-  private async draftSkillOffer(submissionId: string): Promise<void> {
+  private async draftSkillOffer(submissionId: string, conversationId = this.state?.summary.id): Promise<void> {
     const client = this.client;
-    if (!client || !submissionId || this.exiting || this.reconnecting) {
-      this.footer.setNotice('Specify a submission id to draft.');
-      this.requestRender();
-      return;
-    }
+    if (!client || !submissionId || this.exiting || this.reconnecting) return;
+    const seq = ++this.switcherOpenSeq;
     try {
-      const offersRes = await client.call('skills.offers', undefined);
-      const offer = offersRes.offers.find((o) => o.submissionId === submissionId);
-      if (!offer) {
-        this.footer.setNotice(`No eligible skill offer for ${submissionId}.`);
-        this.requestRender();
+      const review = await SkillReview.open(client, submissionId, conversationId);
+      if (this.exiting || this.client !== client || seq !== this.switcherOpenSeq) {
+        await review.discard();
         return;
       }
-      const ctxView = await client.call('context.get', { conversationId: offer.conversationId });
-      const draft = await client.call('skills.draft', {
-        submissionId: offer.submissionId,
-        evidenceIds: offer.evidenceIds,
-        contextRevision: ctxView.revision,
-      });
-      const preview = await client.call('skills.previewSave', {
-        reviewId: draft.reviewId,
-        text: draft.text,
-      });
-      if (!preview.valid) {
-        await client.call('skills.discard', { reviewId: draft.reviewId }).catch(() => undefined);
-        const firstErr = preview.errors[0]?.message ?? 'validation failed';
-        this.footer.setNotice(`Draft "${draft.name}" invalid: ${firstErr}`);
-        this.requestRender();
-        return;
-      }
-      this.pendingSkillDraft = {
-        reviewId: draft.reviewId,
-        expectedDigest: preview.expectedDigest,
-        text: draft.text,
-        name: preview.name || draft.name,
-      };
-      const replacementNote = preview.isReplacement ? ' [replaces existing skill — inspect with tilde skills draft]' : '';
-      this.footer.setNotice(
-        `Draft "${this.pendingSkillDraft.name}" (${preview.expectedDigest.slice(0, 19)})${replacementNote} · /skill save · /skill save enable · /skill discard`,
+      this.closeSwitcher();
+      this.skillReview = review;
+      const overlay = new SkillReviewOverlay(
+        review, this.tui, this.theme, () => Math.floor(this.terminal.rows * 0.9),
+        (notice, saved) => {
+          if (this.skillReview !== review) return;
+          if (saved) this.skillReview = undefined;
+          this.closeSwitcher();
+          this.footer.setNotice(notice);
+          this.requestRender();
+        },
       );
+      this.switcherOverlay = this.tui.showOverlay(overlay, { width: '95%', maxHeight: '90%' });
       this.requestRender();
     } catch (err) {
       this.footer.setNotice(`Could not draft skill: ${errorMessage(err)}`);
-      this.requestRender();
-    }
-  }
-
-  private async savePendingSkillDraft(enable: boolean): Promise<void> {
-    const client = this.client;
-    const pending = this.pendingSkillDraft;
-    if (!client || !pending || this.exiting || this.reconnecting) {
-      this.footer.setNotice('No pending skill draft. Use /skill draft <submissionId> first.');
-      this.requestRender();
-      return;
-    }
-    try {
-      const saved = await client.call('skills.save', {
-        reviewId: pending.reviewId,
-        expectedDigest: pending.expectedDigest,
-        text: pending.text,
-        enable,
-      });
-      this.pendingSkillDraft = undefined;
-      this.footer.setNotice(
-        `Saved skill "${saved.name}" (${saved.state}, ${saved.digest.slice(0, 19)}).`,
-      );
-      this.requestRender();
-    } catch (err) {
-      this.footer.setNotice(`Could not save skill draft: ${errorMessage(err)}`);
       this.requestRender();
     }
   }
@@ -2089,14 +2031,21 @@ export class TildeTuiApp {
     }
   }
 
-  private async openTasksCenter(): Promise<void> {
+  private async openTasksCenter(
+    attention = false,
+    cursors: string[] = [],
+  ): Promise<void> {
     const client = this.client;
     if (!client || this.exiting || this.reconnecting) {
       return;
     }
     try {
       const page = this.capabilities.workspacePages
-        ? await client.call('tasks.page', { filter: 'all' })
+        ? await client.call('tasks.page', {
+            filter: attention ? 'attention' : 'all',
+            limit: Math.max(1, Math.min(40, Math.floor(this.terminal.rows * 0.7) - 7)),
+            ...(cursors.length ? { cursor: cursors.at(-1) } : {}),
+          })
         : {
             items: (await client.call('tasks.list', undefined)).map((t) => ({
               taskKey: `${t.conversationId}:legacy`,
@@ -2117,11 +2066,20 @@ export class TildeTuiApp {
           };
       if (this.exiting || this.client !== client) return;
       this.closeSwitcher();
+      const later = 'later' in page ? page.later : undefined;
       const overlay = new TasksOverlay(page.items, this.theme, {
+        attentionOnly: attention,
+        onFilter: this.capabilities.workspacePages ? (filter) => void this.openTasksCenter(filter) : undefined,
+        onNext: later ? () => void this.openTasksCenter(attention, [...cursors, later]) : undefined,
+        onPrevious: cursors.length ? () => void this.openTasksCenter(attention, cursors.slice(0, -1)) : undefined,
         onOpen: (task) => {
           this.closeSwitcher();
           void this.openThread(task.conversationId);
         },
+        onSaveAsSkill: this.capabilities.raw.includes('skills.local') ? (task) => {
+          this.closeSwitcher();
+          if (task.submissionId) void this.draftSkillOffer(task.submissionId, task.conversationId);
+        } : undefined,
         onAcknowledge: (task) => {
           if (!task.revision || !this.capabilities.workspacePages) return;
           void client
@@ -2180,6 +2138,9 @@ export class TildeTuiApp {
       });
       this.requestRender();
     } catch (err) {
+      if (cursors.length && isErrorCode(err, 'STALE_CURSOR')) {
+        return this.openTasksCenter(attention);
+      }
       if (!this.exiting && !this.reconnecting) {
         this.footer.setNotice(`Could not open Task Center: ${errorMessage(err)}`);
         this.requestRender();
@@ -2243,6 +2204,10 @@ export class TildeTuiApp {
 
   private closeSwitcher(): void {
     this.switcherOpenSeq += 1;
+    if (this.skillReview) {
+      void this.skillReview.discard();
+      this.skillReview = undefined;
+    }
     if (!this.switcherOverlay) {
       return;
     }
@@ -2643,6 +2608,7 @@ export class TildeTuiApp {
       this.taskRefreshTimer = undefined;
     }
     this.clearCancelConfirm();
+    if (this.skillReview) this.closeSwitcher();
     this.detachClient();
     this.reconnecting = true;
     this.footer.setNotice(RECONNECT_NOTICE);

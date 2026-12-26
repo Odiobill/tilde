@@ -13,6 +13,7 @@ import {
   type SkillWarning,
 } from '@tilde/protocol';
 import { detectSecretPatterns, redactSecrets } from './auth.js';
+import { destinationsEqual } from './destination.js';
 import type { ContextStore } from './context.js';
 import {
   computeSkillDigest,
@@ -48,6 +49,7 @@ export interface CreateSkillDraftCoordinatorOptions {
   draftWithModel?: (
     sanitizedPrompt: string,
     destination: Destination,
+    beforeDispatch: () => void,
   ) => Promise<string>;
   knownSecrets?: () => Promise<Iterable<string>> | Iterable<string>;
   reviewTtlMs?: number;
@@ -70,7 +72,8 @@ interface ActiveDraftReview {
   connectionId: string;
   submissionId: string;
   conversationId: string;
-  evidenceIds: string[];
+  contextRevision: string;
+  promptDigest?: string;
   destination: Destination;
   expectedDigest: string;
   targetName: string;
@@ -397,7 +400,7 @@ export function createSkillDraftCoordinator(
     async draft(connectionId: string, params: SkillsDraftParams): Promise<SkillDraft> {
       pruneExpired();
       const offer = proposals.getOffer(params.submissionId);
-      if (!offer) {
+      if (!offer?.conversationId) {
         throw new SkillApprovalError(
           'SKILL_NOT_FOUND',
           `No eligible completed submission "${params.submissionId}" found for skill drafting.`,
@@ -466,15 +469,46 @@ export function createSkillDraftCoordinator(
       });
       let modelInvoked = false;
 
-      if (params.consent === true && options.draftWithModel) {
-        const isolatedPrompt = [
-          'Draft a strictly local, tool-free Markdown SKILL.md procedure from these sanitized observations only.',
-          'Replace any machine-specific values with explicit user inputs. Do not include secrets, URLs, scripts, hooks, tool grants, or schedules.',
-          `Title: ${sanitizeSkillEvidenceText(offer.sourceTitle, extraSecrets)}`,
-          'Sanitized evidence:',
-          ...sanitizedEvidence.map((e) => `- [${e.id}] ${e.summary}`),
-        ].join('\n');
-        const generated = await options.draftWithModel(isolatedPrompt, ctxView.destination);
+      const evidenceTitle = sanitizeSkillEvidenceText(offer.sourceTitle, extraSecrets);
+      const isolatedPrompt = [
+        'Draft a strictly local, tool-free Markdown SKILL.md procedure from these sanitized observations only.',
+        'Replace any machine-specific values with explicit user inputs. Do not include secrets, URLs, scripts, hooks, tool grants, or schedules.',
+        `Title: ${evidenceTitle}`,
+        'Sanitized evidence:',
+        ...sanitizedEvidence.map((e) => `- [${e.id}] ${e.summary}`),
+      ].join('\n');
+      const promptDigest = crypto.createHash('sha256').update(isolatedPrompt).digest('hex');
+      if (params.consent === true) {
+        const review = getOwnedReview(connectionId, params.reviewId ?? '');
+        const checkReview = (): void => {
+          const current = contextStore.get(offer.conversationId);
+          if (
+            getOwnedReview(connectionId, review.reviewId) !== review ||
+            review.conversationId !== offer.conversationId ||
+            review.submissionId !== offer.submissionId ||
+            review.contextRevision !== params.contextRevision ||
+            review.contextRevision !== current.revision ||
+            !destinationsEqual(review.destination, current.destination) ||
+            !destinationsEqual(review.destination, ctxView.destination) ||
+            review.promptDigest !== promptDigest
+          ) {
+            throw new SkillRevisionConflictError(
+              'Skill evidence or destination changed. Open a fresh review before generating.',
+              current.revision,
+            );
+          }
+        };
+        checkReview();
+        if (!options.draftWithModel) {
+          throw new SkillApprovalError('SKILL_INVALID', 'Model drafting is unavailable.');
+        }
+        // Consume once at the final dispatch boundary, after asynchronous model preparation.
+        const dispatchCheck = () => {
+          checkReview();
+          reviews.delete(review.reviewId);
+        };
+        const generated = await options.draftWithModel(isolatedPrompt, ctxView.destination, dispatchCheck);
+        reviews.delete(review.reviewId);
         if (typeof generated === 'string' && generated.trim().length > 0) {
           text = generated;
           modelInvoked = true;
@@ -516,8 +550,9 @@ export function createSkillDraftCoordinator(
         connectionId,
         submissionId: offer.submissionId,
         conversationId: offer.conversationId,
-        evidenceIds: provenance.evidenceIds,
-        destination: ctxView.destination,
+        contextRevision: ctxView.revision,
+        ...(!params.consent ? { promptDigest } : {}),
+        destination: { ...ctxView.destination },
         expectedDigest,
         targetName: name,
         isReplacement: existing.exists,
@@ -532,6 +567,8 @@ export function createSkillDraftCoordinator(
         submissionId: offer.submissionId,
         conversationId: offer.conversationId,
         destination: ctxView.destination,
+        contextRevision: ctxView.revision,
+        evidenceTitle,
         usageNotice: modelInvoked
           ? `Drafted with one isolated tool-free request to ${ctxView.destination.providerId || 'selected provider'} / ${ctxView.destination.modelId || 'default model'}.`
           : hasModelDraftOption
@@ -659,6 +696,11 @@ export function createSkillDraftCoordinator(
         throw new SkillApprovalError('SKILL_NOT_FOUND', 'Saved skill could not be verified.');
       }
 
+      if (savedView.digest !== written.digest) {
+        throw new SkillRevisionConflictError(
+          'Published skill changed before approval. Review the current revision.', savedView.digest,
+        );
+      }
       if (params.enable) {
         return await registry.setEnabled({
           ref: { id: savedView.id, digest: savedView.digest },

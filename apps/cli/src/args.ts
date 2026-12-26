@@ -57,6 +57,7 @@ export type CliCommand =
       enable?: boolean;
       consent?: boolean;
       expectedDigest?: string;
+      conversationId?: string;
       json?: boolean;
     }
   | {
@@ -762,6 +763,7 @@ function parseSkills(args: string[]): CliCommand {
       enable: { type: 'boolean' },
       consent: { type: 'boolean' },
       'expected-digest': { type: 'string' },
+      conversation: { type: 'string' },
       json: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
@@ -834,6 +836,7 @@ function parseSkills(args: string[]): CliCommand {
       enable: Boolean(values.enable),
       consent: Boolean(values.consent),
       ...(expectedDigest !== undefined ? { expectedDigest } : {}),
+      ...(typeof values.conversation === 'string' ? { conversationId: values.conversation } : {}),
       json: Boolean(values.json),
     };
   }
@@ -1247,6 +1250,10 @@ const TOPIC_HELP: Record<string, string> = {
     'Usage: tilde skills [list|show <name|id>|validate [name|id]|enable <name|id>|disable <name|id>|add-root <path>] [--json]',
     '',
     'Discover, inspect, validate, enable, or disable local Markdown skills, or register a read-only external Pi skills directory on this host.',
+    'tilde skills offers | dismiss <submissionId> | suggestions on|off',
+    'tilde skills draft <submissionId> [--conversation <id>] [--json]',
+    'Use --conversation to confirm a completed result even with suggestions off. A terminal opens an editable review.',
+    'Generation and saving require a decision inside the review. JSON and redirected output only preview a local draft.',
   ].join('\n'),
   daemon: [
     'Usage: tilde daemon [start|stop|status|foreground]',

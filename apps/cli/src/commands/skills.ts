@@ -1,4 +1,7 @@
 import type { DaemonClient, SkillView } from '@tilde/protocol';
+import { SkillReview } from '../skill-review.js';
+import { isErrorCode } from '../pages.js';
+import { hasInteractiveTty, input, PromptCancelledError } from '../prompts.js';
 import type { CliCommand } from '../args.js';
 import { ExitCode, type CliContext } from '../context.js';
 
@@ -230,73 +233,67 @@ export async function runSkills(ctx: CliContext, cmd: SkillsCommand): Promise<nu
     }
 
     if (cmd.action === 'draft') {
-      const offersRes = await client.call('skills.offers', undefined);
-      const offer = offersRes.offers.find((o) => o.submissionId === cmd.target);
-      if (!offer) {
-        throw new Error(`No eligible skill offer found for submission "${cmd.target}".`);
+      const interactive = !cmd.json && hasInteractiveTty(ctx.stdin, ctx.stdout);
+      if (!interactive && (cmd.save || cmd.consent)) {
+        throw new Error('Generating or saving a skill requires an interactive review.');
       }
-      const ctxView = await client.call('context.get', { conversationId: offer.conversationId });
-      const draft = await client.call('skills.draft', {
-        submissionId: offer.submissionId,
-        evidenceIds: offer.evidenceIds,
-        contextRevision: ctxView.revision,
-        ...(cmd.consent ? { consent: true } : {}),
-      });
-      const preview = await client.call('skills.previewSave', {
-        reviewId: draft.reviewId,
-        text: draft.text,
-      });
-
-      if (!cmd.save) {
-        if (cmd.json) {
-          ctx.stdout.write(`${JSON.stringify({ draft, preview }, null, 2)}\n`);
-        } else {
-          ctx.stdout.write(`${ctx.style.bold(draft.name)} (${preview.valid ? 'valid' : 'invalid'})\n`);
-          ctx.stdout.write(`Source: conversation #${draft.provenance.sourceConversationId} · ${draft.provenance.sourceSubmissionId}\n`);
-          ctx.stdout.write(`Usage: ${draft.usageNotice}\n`);
-          ctx.stdout.write(`Digest: ${preview.expectedDigest}\n`);
-          if (preview.diff) {
-            ctx.stdout.write(`\n--- Replacement diff ---\n${preview.diff}\n`);
+      const review = await SkillReview.open(client, cmd.target!, cmd.conversationId);
+      if (!interactive) {
+        ctx.stdout.write(cmd.json
+          ? `${JSON.stringify({ draft: review.draft, preview: review.preview }, null, 2)}\n`
+          : `${review.render()}\n`);
+        return review.preview.valid ? ExitCode.Ok : ExitCode.Error;
+      }
+      const io = { input: ctx.stdin, output: ctx.stdout, style: ctx.style };
+      let saved = false;
+      try {
+        while (true) {
+          ctx.stdout.write(`\n${review.render(true)}\n`);
+          ctx.stdout.write('edit N text · insert N text · delete N · validate\n');
+          ctx.stdout.write(`${review.canGenerate ? 'generate (one model request) · ' : ''}save (disabled) · enable (save and enable) · discard\n`);
+          const answer = await input(io, 'Review > ');
+          if (!answer || answer === 'discard') return ExitCode.Ok;
+          if (answer === 'generate') {
+            await review.generate();
+            continue;
           }
-          ctx.stdout.write(`\n--- Draft SKILL.md ---\n${draft.text}\n`);
-          ctx.stdout.write(
-            `\nRe-run with --save to save disabled, or --save --enable to save and enable.\n`,
-          );
+          if (answer === 'save' || answer === 'enable') {
+            if (!review.preview.valid) continue;
+            if (cmd.expectedDigest && cmd.expectedDigest !== review.preview.expectedDigest) {
+              throw new Error('The reviewed text does not match --expected-digest.');
+            }
+            try {
+              const result = await review.save(answer === 'enable');
+              saved = true;
+              ctx.stdout.write(`Saved skill "${result.name}" (${result.state}).\n`);
+              return ExitCode.Ok;
+            } catch (error) {
+              if (!isErrorCode(error, 'REVISION_CONFLICT')) throw error;
+              ctx.stderr.write('Skill changed. Review the refreshed diff before saving.\n');
+              await review.edit(review.text);
+              continue;
+            }
+          }
+          if (answer === 'validate') {
+            await review.edit(review.text);
+            continue;
+          }
+          const match = /^(edit|insert|delete) ([1-9]\d*)(?: (.*))?$/.exec(answer);
+          const parts = review.text.split('\n');
+          if (!match || Number(match[2]) > parts.length) {
+            ctx.stderr.write('Choose an action or a valid line number.\n');
+            continue;
+          }
+          parts.splice(Number(match[2]) - 1, match[1] === 'insert' ? 0 : 1,
+            ...(match[1] === 'delete' ? [] : [match[3] ?? '']));
+          await review.edit(parts.join('\n'));
         }
-        return preview.valid ? ExitCode.Ok : ExitCode.Error;
+      } catch (err) {
+        if (err instanceof PromptCancelledError) return ExitCode.Interrupted;
+        throw err;
+      } finally {
+        if (!saved) await review.discard();
       }
-
-      if (!preview.valid) {
-        for (const err of preview.errors) {
-          ctx.stderr.write(`${ctx.errStyle.accent('error:')} [${err.code}] ${err.message}\n`);
-        }
-        return ExitCode.Error;
-      }
-
-      if (preview.isReplacement && cmd.expectedDigest !== preview.expectedDigest) {
-        if (preview.diff) {
-          ctx.stderr.write(`--- Replacement diff ---\n${preview.diff}\n`);
-        }
-        ctx.stderr.write(
-          `${ctx.errStyle.accent('tilde:')} Replacing existing skill "${preview.name}" requires reviewing the diff and passing --expected-digest ${preview.expectedDigest}\n`,
-        );
-        return ExitCode.Error;
-      }
-
-      const saved = await client.call('skills.save', {
-        reviewId: draft.reviewId,
-        expectedDigest: preview.expectedDigest,
-        text: draft.text,
-        enable: Boolean(cmd.enable),
-      });
-      if (cmd.json) {
-        ctx.stdout.write(`${JSON.stringify(saved, null, 2)}\n`);
-      } else {
-        ctx.stdout.write(
-          `Saved skill "${saved.name}" (${saved.state}, ${saved.digest.slice(0, 19)}).\n`,
-        );
-      }
-      return ExitCode.Ok;
     }
 
     return ExitCode.Usage;

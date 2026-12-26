@@ -153,6 +153,7 @@ import {
 } from './context.js';
 import {
   ConfirmationRequiredError,
+  destinationsEqual,
   resolveDestination,
   SwitchBlockedError,
 } from './destination.js';
@@ -2875,24 +2876,12 @@ export async function createTildeEngine(
           }
           return results;
         },
-        draftWithModel: async (sanitizedPrompt, destination) => {
+        draftWithModel: async (sanitizedPrompt, destination, beforeDispatch) => {
           const providerId = destination.providerId;
           const modelId = destination.modelId;
           if (!providerId || !modelId) {
             throw new ConfirmationRequiredError(
               'Select a configured provider and model before drafting with a model.',
-            );
-          }
-          const resolved = await resolveDestination({
-            providerId,
-            modelId,
-            config: options.config,
-            auth: options.auth,
-            ...(options.modelsFactory ? { modelsFactory: ensureModelsForProvider } : {}),
-          });
-          if (destination.endpointId && resolved.endpointId !== destination.endpointId) {
-            throw new ConfirmationRequiredError(
-              `Provider "${providerId}" endpoint changed before drafting; start a fresh draft review.`,
             );
           }
           const models = await ensureModelsForProvider(providerId);
@@ -2902,6 +2891,19 @@ export async function createTildeEngine(
               `Model ${providerId}/${modelId} is not available for skill drafting.`,
             );
           }
+          const resolved = await resolveDestination({
+            providerId,
+            modelId,
+            config: options.config,
+            auth: options.auth,
+            ...(options.modelsFactory ? { modelsFactory: ensureModelsForProvider } : {}),
+          });
+          if (!destination.endpointId || !destinationsEqual(resolved, destination)) {
+            throw new ConfirmationRequiredError(
+              `Provider "${providerId}" endpoint changed before drafting; start a fresh draft review.`,
+            );
+          }
+          beforeDispatch();
           const msg = await models.completeSimple(model, {
             systemPrompt:
               'You draft concise, strictly local Markdown SKILL.md files with YAML frontmatter (name, description) and sections ## Assumptions, ## Instructions, ## Checks. Never include tools, scripts, hooks, schedules, credentials, or callback URLs.',
@@ -4956,45 +4958,61 @@ export async function createTildeEngine(
 
     async confirmSkillSuccess(params: SkillsConfirmSuccessParams): Promise<SkillOffer> {
       const activeHarness = assertStarted();
-      const piId = parseConversationId(params.conversationId);
-      if (piId === undefined) {
-        throw new ConversationNotFoundError(params.conversationId);
-      }
-      const existingOffer = skillProposals!.getOffer(params.submissionId);
-      if (existingOffer && existingOffer.status === 'offered') {
-        return existingOffer;
-      }
-      const meta = await activeHarness
-        .snapshot(TildeMetaDoc, piId, BACKGROUND_CONTEXT)
-        .catch(() => undefined);
-      const plans = (await planStore.list(params.conversationId).catch(() => [])).filter(
-        (p) => p.status !== 'pending' && p.status !== 'running' && p.status !== 'awaiting_elevation',
+      const { conversationId, submissionId } = params;
+      const invalid = () => new SkillApprovalError(
+        'SKILL_INVALID', 'Select a successfully completed submission from this conversation.',
       );
-      const now = nowIso();
-      const task = deriveTask({
-        conversationId: params.conversationId,
-        submissionId: params.submissionId,
-        title: meta?.title ?? 'Completed check',
-        submissionState: 'completed',
-        plans,
-        updatedAt: now,
-        completedAt: now,
-      });
-      const cachedEvidence = submissionEvidenceCache.get(params.submissionId) ?? [];
-      const offer = await skillProposals!.offerSkill(task, true, {
-        evidenceIds: cachedEvidence.map((e) => e.id),
-        scheduled: false,
-      });
-      if (!offer) {
-        const after = skillProposals!.getOffer(params.submissionId);
-        if (after) {
-          return after;
-        }
-        throw new SkillApprovalError(
-          'SKILL_INVALID',
-          `Submission "${params.submissionId}" is not eligible to save as a skill.`,
-        );
+      const piId = parseConversationId(conversationId);
+      const id = Number(submissionId);
+      if (!piId || !Number.isSafeInteger(id) || id <= 0 || String(id) !== submissionId) throw invalid();
+      const record = await storage?.submission(id as SubmissionId, BACKGROUND_CONTEXT);
+      if (!record || record.conversationId !== piId || record.type !== 'input' || record.status !== 'done') {
+        throw invalid();
       }
+      const conversation = await activeHarness.conversation(piId, BACKGROUND_CONTEXT);
+      if (!conversation) throw invalid();
+      const task = projector?.getTaskByKey(`${conversationId}:${submissionId}`);
+      if (task && (task.state !== 'completed' || task.outcomeState !== 'known')) throw invalid();
+
+      // The projection can be rebuilt. Recover the exact linked effects from this
+      // submission's durable entries too, never from unrelated plans in the chat.
+      const entries = await readEntryRangeIncremental(conversation, record.entry, record.answer);
+      if (entries[0]?.id !== record.entry || entries.at(-1)?.id !== record.answer) throw invalid();
+      const linked = new Set(task?.planIds);
+      for (const entry of entries) {
+        if (ToolResultEntry.is(entry)) {
+          const message = entry.model?.[0] as ToolResultMessage | undefined;
+          const planId = extractPlanId(message?.details);
+          if (planId) linked.add(planId);
+          if (!message || message.isError || (message.toolName === 'propose_plan' && !planId)) throw invalid();
+        }
+      }
+      const messages = buildMessagesFromEntries(conversationId, entries, undefined, []);
+      const activities = messages.flatMap((message) => message.activities ?? []);
+      if (activities.some((a) => a.status !== 'completed' || (a.exitCode !== undefined && a.exitCode !== 0))) {
+        throw invalid();
+      }
+      const plans: PlanCheckPayload[] = [];
+      for (const planId of linked) {
+        const plan = await planStore.get(planId);
+        if (!plan || plan.conversationId !== conversationId || plan.status !== 'completed' ||
+            plan.exitCode !== 0 || (plan.outcomeState && plan.outcomeState !== 'known') ||
+            (plan.writerState && plan.writerState !== 'gone')) throw invalid();
+        plans.push(plan);
+      }
+      const previous = skillProposals!.getOffer(submissionId);
+      if (previous?.conversationId === conversationId) return previous;
+      const meta = await activeHarness.snapshot(TildeMetaDoc, piId, BACKGROUND_CONTEXT);
+      if (!meta) throw invalid();
+      const completed = deriveTask({
+        conversationId, submissionId, title: task?.title ?? meta.title, submissionState: 'completed',
+        plans, updatedAt: task?.updatedAt ?? meta.updatedAt,
+      });
+      const evidenceIds = (submissionEvidenceCache.get(submissionId) ?? []).map((e) => e.id);
+      const offer = await skillProposals!.offerSkill(completed, true, {
+        evidenceIds: [...evidenceIds, ...plans.map((plan) => `plan:${plan.planId}`)],
+      }) ?? skillProposals!.getOffer(submissionId);
+      if (!offer || offer.conversationId !== conversationId) throw invalid();
       return offer;
     },
 

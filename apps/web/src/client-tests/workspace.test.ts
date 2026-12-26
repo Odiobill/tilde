@@ -1553,6 +1553,11 @@ it('Web Task Center remains visible on empty attention filter and composer Cance
       }
       if (method === 'tasks.page') {
         taskFilterSeen = String(params?.filter ?? 'all');
+        if (params?.cursor === 'next-tasks') {
+          return { items: [{ taskKey: '2:s2', conversationId: '2', title: 'Unresolved older task',
+            state: 'outcome_unknown', needsAttention: true, planIds: [], updatedAt: '2026-12-19' }],
+            revision: 'g1', stamp: {epoch:'ep-tc', sequence:1} };
+        }
         if (taskFilterSeen === 'attention') {
           return { items: [], revision: 'g1', stamp: { epoch: 'ep-tc', sequence: 1 } };
         }
@@ -1569,6 +1574,7 @@ it('Web Task Center remains visible on empty attention filter and composer Cance
               updatedAt: '2026-12-20T01:00:00Z',
             },
           ],
+          later: 'next-tasks',
           revision: 'g1',
           stamp: { epoch: 'ep-tc', sequence: 1 },
         };
@@ -1589,6 +1595,13 @@ it('Web Task Center remains visible on empty attention filter and composer Cance
   t.after(() => app.destroy());
   await new Promise((r) => setImmediate(r));
   await new Promise((r) => setImmediate(r));
+
+  const moreTasks = root.querySelector('[data-action="load-more-tasks"]');
+  assert.ok(moreTasks);
+  click(moreTasks);
+  await new Promise((r) => setImmediate(r));
+  assert.match(root.textContent, /Unresolved older task/);
+  assert.equal(root.querySelector('[data-action="load-more-tasks"]'), null);
 
   // Finding #10: clicking Needs attention when empty must keep Task Center + All filter visible!
   const attnBtn = root.querySelector('[data-task-filter="attention"]');
@@ -2335,7 +2348,14 @@ it('opens Web skill editor on Review draft, revalidates edits via previewSave, a
       if (method === 'auth.detectPi') return { found: false, providers: [] };
       if (method === 'memory.get') return { content: '', revision: 'mem:0' };
       if (method === 'conversations.page') return { items: [], revision: '1' };
-      if (method === 'tasks.page') return { items: [], revision: '1' };
+      if (method === 'tasks.page') return {
+        items: [{ taskKey: '20:88', conversationId: '20', submissionId: '88', title: 'Manual task',
+          state: 'completed', outcomeState: 'known', needsAttention: false, planIds: [] }],
+        revision: '1',
+      };
+      if (method === 'skills.confirmSuccess') {
+        return { conversationId: '20', submissionId: '88', evidenceIds: [] };
+      }
       if (method === 'skills.list') return { items: [], total: 0, roots: [] };
       if (method === 'skills.offers') {
         return {
@@ -2365,6 +2385,7 @@ it('opens Web skill editor on Review draft, revalidates edits via previewSave, a
       if (method === 'skills.draft') {
         return {
           reviewId: 'rev-web-1',
+          contextRevision: 'ctx:20:1',
           submissionId: 'sub-edit-1',
           conversationId: '20',
           destination: { providerId: 'local', modelId: 'qwen3:8b', endpointId: 'ep1' },
@@ -2386,7 +2407,7 @@ it('opens Web skill editor on Review draft, revalidates edits via previewSave, a
           valid: true,
           errors: [],
           warnings: [],
-          requiresConsent: false,
+          requiresConsent: true,
           modelInvoked: false,
           expiresAt: '2026-12-25T09:35:00.000Z',
         };
@@ -2442,6 +2463,16 @@ it('opens Web skill editor on Review draft, revalidates edits via previewSave, a
   assert.ok(root.querySelector('[data-action="skill-editor-save-disabled"]'));
   assert.ok(root.querySelector('[data-action="skill-editor-save-enable"]'));
 
+  assert.match(root.textContent, /ep1/);
+  const contextReads = rpcCalls.filter((c) => c.method === 'context.get').length;
+  root.querySelector('[data-action="skill-editor-consent-model"]')!.dispatchEvent(new FakeEvent('click'));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(rpcCalls.filter((c) => c.method === 'context.get').length, contextReads);
+  assert.deepEqual(rpcCalls.findLast((c) => c.method === 'skills.draft')?.params, {
+    submissionId: 'sub-edit-1', evidenceIds: ['act-1'], contextRevision: 'ctx:20:1',
+    reviewId: 'rev-web-1', consent: true,
+  });
+
   // Edit instructions and revalidate
   const instrInput = root.querySelector('[data-field="skill-draft-instructions"]')!;
   instrInput.value = 'Ask for mount point and planned backup size.';
@@ -2459,6 +2490,14 @@ it('opens Web skill editor on Review draft, revalidates edits via previewSave, a
   assert.ok(saveCall);
   assert.equal(saveCall.params.enable, false);
   assert.equal(saveCall.params.expectedDigest, 'sha256:web2');
+  const manual = root.querySelector('[data-action="save-as-skill"]');
+  assert.ok(manual);
+  manual.dispatchEvent(new FakeEvent('click'));
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(rpcCalls.find((c) => c.method === 'skills.confirmSuccess')?.params, {
+    conversationId: '20', submissionId: '88',
+  });
+  assert.equal(rpcCalls.findLast((c) => c.method === 'skills.draft')?.params.submissionId, '88');
 });
 
 it('pages all enabled skills for Web composer, disables Save in-place on edit, shows replacement diff on open, and calls skills.discard (Review #1, #6, #8, #9)', async (t) => {

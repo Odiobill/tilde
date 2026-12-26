@@ -6,9 +6,11 @@ export type TaskCenterFilter = 'all' | 'attention';
 
 export interface TasksViewCallbacks {
   filter: TaskCenterFilter;
+  onMore?(): void;
   onFilterChange(filter: TaskCenterFilter): void;
   onOpenTask(task: TaskRow): void;
   onAcknowledgeTask(task: TaskRow): void;
+  onSaveAsSkill?(task: TaskRow): void;
   onStopConversation(conversationId: string): void;
   schedules?: SchedulesListResult;
   scheduleCallbacks?: SchedulesViewCallbacks;
@@ -124,6 +126,17 @@ function renderTaskRowItem(
         on: { click: () => callbacks.onOpenTask(task) },
       }),
     );
+  }
+
+  if (callbacks.onSaveAsSkill && task.state === 'completed' && task.outcomeState === 'known' &&
+      task.submissionId && !task.submissionId.startsWith('plan:') && !task.conversationId.startsWith('schedule:')) {
+    actionButtons.push(el(doc, 'button', {
+      className: 'btn btn-secondary task-row-btn',
+      attrs: { type: 'button' },
+      dataset: { action: 'save-as-skill', taskKey: task.taskKey },
+      text: 'Save as skill',
+      on: { click: () => callbacks.onSaveAsSkill?.(task) },
+    }));
   }
 
   return el(
@@ -272,6 +285,13 @@ export function renderTasksView(
                 : 'No tasks recorded yet.',
           }),
         ]),
+    callbacks.onMore ? el(doc, 'button', {
+      className: 'rail-filter-btn',
+      attrs: { type: 'button' },
+      dataset: { action: 'load-more-tasks' },
+      text: 'Load more tasks',
+      on: { click: callbacks.onMore },
+    }) : null,
     callbacks.schedules && callbacks.scheduleCallbacks
       ? renderSchedulesView(doc, callbacks.schedules, callbacks.scheduleCallbacks)
       : null,

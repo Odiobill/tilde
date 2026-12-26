@@ -411,6 +411,57 @@ function makeTuiHarness(options?: {
 const FALLTHROUGH = Symbol('FALLTHROUGH');
 
 describe('TildeTuiApp', () => {
+  it('reviews a manual skill in the TUI with exact text, editable validation, replacement diff and discard', async () => {
+    const h = makeTuiHarness({
+      rows: 48, columns: 112,
+      rpcOverride: (method, params) => {
+        if (method === 'skills.confirmSuccess') return { conversationId: '1', submissionId: '42', evidenceIds: [] };
+        if (method === 'context.get') return { revision: 'ctx:1' };
+        if (method === 'skills.draft') return {
+          conversationId: '1', submissionId: '42', reviewId: 'r1', contextRevision: 'ctx:1',
+          evidenceTitle: 'Audio check', usageNotice: 'Local review', sanitizedEvidence: [],
+          destination: { providerId: 'local', modelId: 'a', endpointId: 'ep-a' },
+          name: 'audio', text: 'Check audio', valid: true, errors: [], warnings: [],
+          isReplacement: true, diff: '- Old wording\n+ Check audio', expectedDigest: 'digest-before',
+        };
+        if (method === 'skills.previewSave') {
+          const text = (params as { text: string }).text;
+          return { name: 'audio', reviewId: 'r1', valid: true, errors: [], warnings: [], isReplacement: true,
+            expectedDigest: text.includes('again') ? 'digest-after' : 'digest-before', diff: '- Old wording\n+ ' + text };
+        }
+        if (method === 'skills.save') return { name: 'audio', state: 'enabled', digest: 'digest-after' };
+        if (method === 'skills.discard') return { discarded: true, ok: true };
+        return FALLTHROUGH;
+      },
+    });
+    const done = h.app.run();
+    await waitFor(() => h.terminal.plainOutput().includes('PipeWire is healthy.'));
+    const client = h.clients[0]!;
+    const open = () => { h.terminal.type('/skill draft 42'); h.terminal.type('\r'); };
+    open();
+    await waitFor(() => h.terminal.plainOutput().includes('- Old wording'));
+    assert.match(h.terminal.plainOutput(), /Check audio/);
+    assert.deepEqual(client.callsFor('skills.confirmSuccess')[0]?.params, { conversationId: '1', submissionId: '42' });
+    h.terminal.type('e');
+    h.terminal.type(' again');
+    h.terminal.type('\r');
+    await waitFor(() => h.terminal.plainOutput().includes('digest-after'));
+    h.terminal.type('y');
+    await waitFor(() => client.callsFor('skills.save').length === 1);
+    assert.deepEqual(client.callsFor('skills.save')[0]?.params, {
+      reviewId: 'r1', text: 'Check audio again', expectedDigest: 'digest-after', enable: true,
+    });
+    h.terminal.clearOutput();
+    open();
+    await waitFor(() => h.terminal.plainOutput().includes('- Old wording'));
+    h.terminal.type('\x1b');
+    await waitFor(() => client.callsFor('skills.discard').length === 1);
+    assert.equal(client.callsFor('skills.save').length, 1);
+    assert.equal(client.callsFor('conversations.send').length, 0);
+    h.terminal.type('\x04');
+    assert.equal(await done, ExitCode.Ok);
+  });
+
   it('subscribes before loading and renders history', async () => {
     const h = makeTuiHarness();
     const runPromise = h.app.run();

@@ -636,6 +636,8 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
   const reviewedPlanRevisions = new Map<string, string>();
   const planReviewBlocked = new Map<string, string>();
   let taskCenterRows: TaskRow[] = [];
+  let taskCenterLater: string | undefined;
+  let taskPageGeneration = 0;
   let schedulesData: SchedulesListResult | undefined;
   let activeScheduleReport: SchedulesShowResult | undefined;
   let taskCenterFilter: TaskCenterFilter = 'all';
@@ -1138,12 +1140,14 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
 
     let tasks: TaskSummary[] | undefined;
     if (tasksRes.status === 'fulfilled') {
-      const val = tasksRes.value as TaskSummary[] | { items: TaskRow[] };
+      const val = tasksRes.value as TaskSummary[] | { items: TaskRow[]; later?: string };
       if (Array.isArray(val)) {
         tasks = val;
         taskCenterRows = [];
       } else if (val && Array.isArray(val.items)) {
         taskCenterRows = val.items;
+        taskCenterLater = val.later;
+        taskPageGeneration++;
         tasks = val.items.map((t) => ({
           conversationId: t.conversationId,
           title: t.title,
@@ -1492,21 +1496,15 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
           };
         },
         onConsentDraft: () => {
-          if (!skillEditorState) return;
-          const activeDraft = skillEditorState.draft;
-          void transport.call('skills.discard', { reviewId: activeDraft.reviewId }).catch(() => undefined);
-          void openSkillDraftReview(
-            {
-              submissionId: activeDraft.submissionId,
-              conversationId: activeDraft.conversationId,
-              sourceTitle: activeDraft.name,
-              reason: '',
-              evidenceIds: activeDraft.provenance.evidenceIds,
-              status: 'offered',
-              createdAt: activeDraft.provenance.draftedAt,
-            },
-            true,
-          );
+          if (!skillEditorState || skillEditorState.saving || skillEditorState.draft !== current.draft) return;
+          const { draft } = current;
+          skillEditorState = { ...skillEditorState, saving: true, errorMessage: undefined };
+          renderSkillEditorSlot();
+          void openSkillDraftReview({
+            conversationId: draft.conversationId,
+            submissionId: draft.submissionId,
+            evidenceIds: draft.provenance.evidenceIds,
+          }, draft);
         },
         onRevalidate: () => {
           if (!skillEditorState) return;
@@ -1606,19 +1604,22 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
     );
   };
 
-  const openSkillDraftReview = async (offer: SkillOffer, consent = false): Promise<void> => {
+  const openSkillDraftReview = async (
+    offer: Pick<SkillOffer, 'conversationId' | 'submissionId' | 'evidenceIds'>,
+    reviewed?: SkillEditorState['draft'],
+  ): Promise<void> => {
     try {
-      const ctxView = await transport.call('context.get', {
+      const contextRevision = reviewed ? reviewed.contextRevision : (await transport.call('context.get', {
         conversationId: offer.conversationId,
-      });
+      })).revision;
       if (destroyed) return;
       const draft = await transport.call('skills.draft', {
         submissionId: offer.submissionId,
         evidenceIds: offer.evidenceIds,
-        contextRevision: ctxView.revision,
-        ...(consent ? { consent: true } : {}),
+        contextRevision,
+        ...(reviewed ? { consent: true, reviewId: reviewed.reviewId } : {}),
       });
-      if (destroyed) return;
+      if (destroyed || (reviewed && skillEditorState?.draft !== reviewed)) return;
       skillEditorState = {
         draft,
         name: draft.name,
@@ -1637,7 +1638,14 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
       };
       renderSkillEditorSlot();
     } catch (err) {
-      if (!destroyed) {
+      if (!destroyed && reviewed && skillEditorState?.draft === reviewed) {
+        skillEditorState = {
+          ...skillEditorState, saving: false,
+          errorMessage: `${errorMessage(err)} Close and reopen the review before generating again.`,
+          draft: { ...reviewed, requiresConsent: false },
+        };
+        renderSkillEditorSlot();
+      } else if (!destroyed) {
         store.dispatch({ type: 'run_error_set', error: errorMessage(err) });
       }
     }
@@ -1821,22 +1829,28 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
     }
   };
 
-  const refreshTaskCenter = async (): Promise<void> => {
+  const refreshTaskCenter = async (cursor?: string): Promise<void> => {
+    const generation = ++taskPageGeneration;
     if (destroyed || !capabilities.workspacePages) return;
     try {
       const [page, schedList] = await Promise.all([
         transport.call('tasks.page', {
+          ...(cursor ? { cursor } : {}),
           filter: taskCenterFilter === 'attention' ? 'attention' : 'all',
         }),
         transport.call('schedules.list', undefined).catch(() => undefined),
       ]);
-      if (destroyed) return;
-      taskCenterRows = page.items;
+      if (destroyed || generation !== taskPageGeneration) return;
+      taskCenterRows = cursor ? [...taskCenterRows, ...page.items] : page.items;
+      taskCenterLater = page.later;
       if (schedList && Array.isArray(schedList.items) && typeof schedList.hostZone === 'string') {
         schedulesData = schedList;
       }
       renderWorkspaceSlot(store.getState());
-    } catch {
+    } catch (err) {
+      if (!destroyed && generation === taskPageGeneration && cursor && isErrorCode(err, 'STALE_CURSOR')) {
+        await refreshTaskCenter();
+      }
       // Keep existing task center rows on transient refresh error.
     }
   };
@@ -2341,6 +2355,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
       railEl.appendChild(
         renderTasksView(doc, taskCenterRows, {
           filter: taskCenterFilter,
+          onMore: taskCenterLater ? () => void refreshTaskCenter(taskCenterLater) : undefined,
           onFilterChange: (nextFilter) => {
             taskCenterFilter = nextFilter;
             void refreshTaskCenter();
@@ -2372,6 +2387,14 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
               }
             });
           },
+          onSaveAsSkill: capabilities.raw.includes('skills.local') ? (task) => {
+            if (!task.submissionId) return;
+            void transport.call('skills.confirmSuccess', {
+              conversationId: task.conversationId, submissionId: task.submissionId,
+            }).then((offer) => openSkillDraftReview(offer)).catch((err) => {
+              if (!destroyed) store.dispatch({ type: 'run_error_set', error: errorMessage(err) });
+            });
+          } : undefined,
           onAcknowledgeTask: (task) => {
             if (!task.revision) return;
             void transport
@@ -2497,7 +2520,7 @@ function mountWorkspace(doc: Document, win: Window | undefined, mountRoot: HTMLE
       bannerSlot.appendChild(
         renderSkillOfferBanner(doc, visibleOffer, {
           onReviewDraft: (offer) => {
-            void openSkillDraftReview(offer, false);
+            void openSkillDraftReview(offer);
           },
           onDismiss: (submissionId) => {
             skillOffers = skillOffers.filter((o) => o.submissionId !== submissionId);

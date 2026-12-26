@@ -3,8 +3,13 @@ import type { TaskRow } from '@tilde/protocol';
 import { clampToWidth, sanitizeSingleLine, type TuiTheme } from './theme.js';
 
 export interface TasksOverlayCallbacks {
+  onNext?(): void;
+  onPrevious?(): void;
+  onFilter?(attention: boolean): void;
+  attentionOnly?: boolean;
   onOpen(task: TaskRow): void;
   onAcknowledge(task: TaskRow): void;
+  onSaveAsSkill?(task: TaskRow): void;
   onStopConversation(conversationId: string): void;
   onClose(): void;
 }
@@ -70,6 +75,7 @@ export class TasksOverlay implements Component {
     theme: TuiTheme,
     callbacks: TasksOverlayCallbacks,
   ) {
+    this.attentionOnly = callbacks.attentionOnly ?? false;
     this.tasks = [...tasks];
     this.theme = theme;
     this.callbacks = callbacks;
@@ -120,7 +126,13 @@ export class TasksOverlay implements Component {
       this.callbacks.onClose();
       return;
     }
+    if (matchesKey(data, 'n')) { this.callbacks.onNext?.(); return; }
+    if (matchesKey(data, 'p')) { this.callbacks.onPrevious?.(); return; }
     if (matchesKey(data, 'a') || data === '\t') {
+      if (this.callbacks.onFilter) {
+        this.callbacks.onFilter(!this.attentionOnly);
+        return;
+      }
       this.attentionOnly = !this.attentionOnly;
       this.selectedIndex = 0;
       this.notice = undefined;
@@ -143,6 +155,15 @@ export class TasksOverlay implements Component {
     if (!selected) return;
     if (matchesKey(data, Key.enter) || data === '\r') {
       this.callbacks.onOpen(selected);
+      return;
+    }
+    if (matchesKey(data, 's') && this.callbacks.onSaveAsSkill) {
+      if (selected.state === 'completed' && selected.outcomeState === 'known' && selected.submissionId &&
+          !selected.submissionId.startsWith('plan:') && !selected.conversationId.startsWith('schedule:')) {
+        this.callbacks.onSaveAsSkill(selected);
+      } else {
+        this.notice = 'Select a completed conversation result to draft a skill.';
+      }
       return;
     }
     if (matchesKey(data, 'c')) {
@@ -190,6 +211,15 @@ export class TasksOverlay implements Component {
       this.theme.bold(this.theme.fg.ink(clampToWidth(`Tasks  ${filterTag}`, width))),
     ];
 
+    if (this.callbacks.onSaveAsSkill) {
+      lines.push(this.theme.fg.muted(clampToWidth('s save completed result as skill', width)));
+    }
+    if (this.callbacks.onPrevious || this.callbacks.onNext) {
+      lines.push(this.theme.fg.muted(clampToWidth([
+        this.callbacks.onPrevious && 'p previous',
+        this.callbacks.onNext && 'n next',
+      ].filter(Boolean).join(' · '), width)));
+    }
     if (totalVisible === 0) {
       lines.push(
         this.theme.fg.muted(

@@ -47,6 +47,96 @@ afterEach(async () => {
 });
 
 describe('skill-draft review, sanitization, and atomic save (M4A.5)', () => {
+  it('requires single-use consent for the exact reviewed destination, revision and evidence', async (t) => {
+    const { paths } = await makeEnv();
+    const workspace = openWorkspace(paths);
+    t.after(() => workspace.close());
+    const contextStore = createContextStore(workspace);
+    const local = contextStore.ensure('1', { providerId: 'local', modelId: 'a', endpointId: 'ep-a' });
+    const registry = createSkillRegistry({ workspace, paths });
+    const proposals = createSkillProposalStore({ workspace, registry });
+    await proposals.offerSkill(deriveTask({
+      conversationId: '1', submissionId: '12', title: 'Disk check', submissionState: 'completed',
+      plans: [], updatedAt: new Date().toISOString(),
+    }), false, { evidenceIds: ['a', 'b'] });
+    const calls: string[] = [];
+    let summary = 'Checked space';
+    let duringPrepare = () => {};
+    const drafts = createSkillDraftCoordinator({
+      paths, registry, proposals, contextStore,
+      resolveEvidence: async (_, ids) => ids.map((id) => ({ id, summary })),
+      draftWithModel: async (_prompt, destination, beforeDispatch?: () => void) => {
+        duringPrepare();
+        beforeDispatch?.();
+        calls.push(destination.providerId);
+        return '---\nname: disk-check\ndescription: Check space.\n---\n\nRead the result.';
+      },
+    });
+    const input = { submissionId: '12', evidenceIds: ['a'], contextRevision: local.revision };
+    const first = await drafts.draft('one', input);
+    const remote = contextStore.update({
+      conversationId: '1', expectedRevision: local.revision,
+      destination: { providerId: 'cloud', modelId: 'b', endpointId: 'ep-b' },
+    });
+    const changed = { ...input, contextRevision: remote.revision };
+    const stale = { ...changed, consent: true, reviewId: first.reviewId };
+    await assert.rejects(drafts.draft('one', stale));
+    await assert.rejects(drafts.draft('one', { ...changed, consent: true }));
+    const second = await drafts.draft('one', changed);
+    const consent = { ...changed, consent: true, reviewId: second.reviewId };
+    await assert.rejects(drafts.draft('two', consent));
+    await assert.rejects(drafts.draft('one', { ...consent, evidenceIds: ['b'] }));
+    summary = 'Different observations';
+    await assert.rejects(drafts.draft('one', consent));
+    const third = await drafts.draft('one', changed);
+    duringPrepare = () => {
+      contextStore.update({
+        conversationId: '1', expectedRevision: remote.revision,
+        destination: { ...remote.destination, endpointId: 'ep-c' },
+      });
+    };
+    const interrupted = { ...consent, reviewId: third.reviewId };
+    await assert.rejects(drafts.draft('one', interrupted));
+    assert.deepEqual(calls, []);
+    duringPrepare = () => {};
+    const current = { ...input, contextRevision: contextStore.get('1').revision };
+    const final = await drafts.draft('one', current);
+    const approved = { ...current, consent: true, reviewId: final.reviewId };
+    await drafts.draft('one', approved);
+    await assert.rejects(drafts.draft('one', approved));
+    assert.deepEqual(calls, ['cloud']);
+  });
+
+  it('never enables a different revision introduced between publication and approval', async (t) => {
+    const { paths } = await makeEnv();
+    const workspace = openWorkspace(paths);
+    t.after(() => workspace.close());
+    const contextStore = createContextStore(workspace);
+    const local = contextStore.ensure('1', { providerId: 'local', modelId: 'a', endpointId: 'ep-a' });
+    const registry = createSkillRegistry({ workspace, paths });
+    const proposals = createSkillProposalStore({ workspace, registry });
+    await proposals.offerSkill(deriveTask({
+      conversationId: '1', submissionId: '12', title: 'Disk check', submissionState: 'completed',
+      plans: [], updatedAt: new Date().toISOString(),
+    }), true);
+    const drafts = createSkillDraftCoordinator({ paths, registry, proposals, contextStore });
+    const draft = await drafts.draft('one', {
+      submissionId: '12', evidenceIds: [], contextRevision: local.revision,
+    });
+    const original = registry.listAll.bind(registry);
+    let scans = 0;
+    registry.listAll = async () => {
+      if (++scans === 2) {
+        await fs.writeFile(path.join(paths.skillsDir, draft.name, 'SKILL.md'), draft.text + 'Unreviewed change.\n');
+      }
+      return original();
+    };
+    await assert.rejects(drafts.save('one', {
+      reviewId: draft.reviewId, expectedDigest: draft.expectedDigest, text: draft.text, enable: true,
+    }), { code: 'REVISION_CONFLICT' });
+    assert.equal((await original()).items[0]?.enabled, false);
+  });
+
   it('discard, sensitive output and stale review write nothing', async () => {
     const { paths } = await makeEnv();
     const workspace = openWorkspace(paths);
@@ -100,7 +190,12 @@ describe('skill-draft review, sanitization, and atomic save (M4A.5)', () => {
     });
 
     // 1. Draft without consent does not call model; with consent calls isolated tool-free drafter with sanitized evidence.
+    const localReview = await drafts.draft('conn-1', {
+      submissionId: 'sub-disk-1', evidenceIds: ['ev-df-1'], contextRevision: ctxView.revision,
+    });
+    const approved = { consent: true, reviewId: localReview.reviewId };
     const draft1 = await drafts.draft('conn-1', {
+      ...approved,
       submissionId: 'sub-disk-1',
       evidenceIds: ['ev-df-1'],
       contextRevision: ctxView.revision,

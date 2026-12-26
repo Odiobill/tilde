@@ -770,6 +770,10 @@ describe('switcher', () => {
     const openedIds: string[] = [];
     const ackedIds: string[] = [];
     const stoppedIds: string[] = [];
+    const drafted: string[] = [];
+    const manualAction = {
+      onSaveAsSkill: (task: { taskKey: string }) => drafted.push(task.taskKey),
+    };
     const unsortedOverlay = new TasksOverlay(
       [
         {
@@ -777,7 +781,7 @@ describe('switcher', () => {
           conversationId: '10',
           submissionId: 'recent',
           title: 'Recent chat',
-          state: 'completed',
+          state: 'completed', outcomeState: 'known',
           needsAttention: false,
           planIds: [],
           updatedAt: '2026-12-20T03:00:00Z',
@@ -800,6 +804,7 @@ describe('switcher', () => {
       ],
       theme,
       {
+        ...manualAction,
         onOpen: (t) => openedIds.push(t.conversationId),
         onAcknowledge: (t) => ackedIds.push(t.conversationId),
         onStopConversation: (id) => stoppedIds.push(id),
@@ -810,7 +815,10 @@ describe('switcher', () => {
     unsortedOverlay.handleInput('\r');
     assert.deepEqual(openedIds, ['20']);
     // Move down to Recent chat (#10) where ack & stop are disabled.
+    unsortedOverlay.handleInput('s');
     unsortedOverlay.handleInput('j');
+    unsortedOverlay.handleInput('s');
+    assert.deepEqual(drafted, ['10:recent']);
     unsortedOverlay.handleInput('c');
     unsortedOverlay.handleInput('x');
     assert.deepEqual(ackedIds, []);

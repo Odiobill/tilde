@@ -45,6 +45,19 @@ async function makeCtx(fake: FakeDaemonClient): Promise<{
 }
 
 describe('tilde tasks', () => {
+  it('walks attention continuations even when a page is short', async () => {
+    const fake = new FakeDaemonClient();
+    fake.respond('tasks.page', ({ cursor } = {}) => ({
+      items: [{ taskKey: cursor ? 'b' : 'a', title: 'Unresolved', conversationId: '1',
+        needsAttention: true, planIds: [], updatedAt: '2026-01-01', state: 'outcome_unknown' }],
+      later: cursor ? undefined : 'more', revision: 'r1', stamp: {epoch:'e', sequence:1},
+    }));
+    const { ctx, getStdout, cleanup } = await makeCtx(fake);
+    try {
+      await runTasks(ctx, { kind: 'tasks', json: true, all: false, attention: true });
+      assert.deepEqual(JSON.parse(getStdout()).map((r: {taskKey:string}) => r.taskKey), ['a','b']);
+    } finally { await cleanup(); }
+  });
   it('prints "No tasks running." when active tasks list is empty and closes client', async () => {
     const fake = new FakeDaemonClient();
     let closeCount = 0;
