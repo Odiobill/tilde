@@ -1513,7 +1513,14 @@ describe('TildeTuiApp', () => {
         return { ok: true, subscribed: true, stamp: { epoch: 'ep-tui', sequence: 1 } };
       }
       if (method === 'tasks.page') {
-        return { items: [], revision: 'g1', stamp: { epoch: 'ep-tui', sequence: 1 } };
+        const task = { conversationId: '2', title: 'Backup timer', updatedAt: '2026-12-20T01:30:00Z' };
+        return {
+          items: [
+            { ...task, taskKey: '2:run', state: 'running' },
+            { ...task, taskKey: '2:plan', state: 'approval_needed', activePlanId: 'p1' },
+          ],
+          revision: 'g1', stamp: { epoch: 'ep-tui', sequence: 1 },
+        };
       }
       if (method === 'conversations.page') {
         const p = params as { query?: string; filter?: string } | undefined;
@@ -1564,6 +1571,12 @@ describe('TildeTuiApp', () => {
     const runP = app.run();
     await waitFor(() => terminal.plainOutput().includes('latest backup check'));
 
+    terminal.clearOutput();
+    terminal.type('\x14');
+    await waitFor(() => terminal.plainOutput().includes('Switch conversation'));
+    const switcher = terminal.plainOutput();
+    terminal.type('\x1b');
+
     // Load earlier page via public loadEarlier()
     await app.loadEarlier();
     await waitFor(() => terminal.plainOutput().includes('earlier prompt'));
@@ -1583,6 +1596,8 @@ describe('TildeTuiApp', () => {
 
     terminal.type('\x04');
     assert.equal(await runP, ExitCode.Ok);
+    assert.equal(switcher.match(/#2 Backup timer/g)?.length, 1);
+    assert.match(switcher, /#2 Backup timer .*needs decision/);
   });
 
   it('TUI per-chat draft controller debounces 500ms, flushes on switch, and reconciles lost send ack', async () => {

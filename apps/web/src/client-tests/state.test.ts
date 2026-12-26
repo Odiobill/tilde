@@ -49,6 +49,19 @@ function makeActivity(overrides: Partial<ActivityItem> = {}): ActivityItem {
 }
 
 describe('state store', () => {
+  it('keeps one summary per chat and prioritizes approval over the running submission', () => {
+    const running = {
+      conversationId: '1', title: 'Updates', status: 'running' as const, updatedAt: '2026-12-24T11:00:00Z',
+    };
+    const plan = { ...running, status: 'awaiting_plan' as const, activePlanId: 'p1' };
+    const other = { ...running, conversationId: '2' };
+    for (const tasks of [[plan, running, other], [running, plan, other]]) {
+      const store = createAppStore();
+      store.dispatch({ type: 'hydrate', snapshot: { tasks } });
+      assert.deepEqual(store.getState().tasks, [plan, other]);
+    }
+  });
+
   it('reduces streaming text deltas, activity output chunks, plan_pending/plan_updated, and conversation_updated without mutating previous state', () => {
     const store = createAppStore({
       activeConversationId: 'conv-1',

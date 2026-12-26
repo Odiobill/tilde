@@ -258,6 +258,20 @@ function setConversationStatus(
   );
 }
 
+// A submission and its Plan Check have separate task rows. Conversation
+// navigation needs a single status, even when the running row arrives first.
+function conversationTasks(tasks: readonly TaskSummary[]): TaskSummary[] {
+  const priority = { awaiting_plan: 3, awaiting_elevation: 2, running: 1, idle: 0, error: 0 };
+  const chats = new Map<string, TaskSummary>();
+  for (const task of tasks) {
+    const current = chats.get(task.conversationId);
+    if (!current || priority[task.status] > priority[current.status]) {
+      chats.set(task.conversationId, task);
+    }
+  }
+  return [...chats.values()];
+}
+
 function upsertTaskStatus(
   tasks: readonly TaskSummary[],
   conversations: readonly ConversationSummary[],
@@ -725,7 +739,7 @@ export function reduceState(state: WebAppState, action: WebAction): WebAppState 
         conversations: snap.conversations
           ? sortConversations(snap.conversations)
           : state.conversations,
-        tasks: snap.tasks ? [...snap.tasks] : state.tasks,
+        tasks: snap.tasks ? conversationTasks(snap.tasks) : state.tasks,
         activeConversationId:
           snap.activeConversationId !== undefined
             ? snap.activeConversationId

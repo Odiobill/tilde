@@ -185,6 +185,20 @@ class FooterLine implements Component {
   }
 }
 
+// A submission and its Plan Check have separate task rows. Conversation
+// navigation needs a single status, even when the running row arrives first.
+function conversationTasks(tasks: readonly TaskSummary[]): TaskSummary[] {
+  const priority = { awaiting_plan: 3, awaiting_elevation: 2, running: 1, idle: 0, error: 0 };
+  const chats = new Map<string, TaskSummary>();
+  for (const task of tasks) {
+    const current = chats.get(task.conversationId);
+    if (!current || priority[task.status] > priority[current.status]) {
+      chats.set(task.conversationId, task);
+    }
+  }
+  return [...chats.values()];
+}
+
 class SwitcherOverlay implements Component {
   private list: SelectList;
   private query = '';
@@ -1134,7 +1148,7 @@ export class TildeTuiApp {
     if (this.capabilities.workspacePages) {
       try {
         const page = await client.call('tasks.page', { filter: 'active' });
-        return page.items.map((t) => ({
+        return conversationTasks(page.items.map((t) => ({
           conversationId: t.conversationId,
           title: t.title,
           status:
@@ -1149,12 +1163,12 @@ export class TildeTuiApp {
                     : 'idle',
           ...(t.activePlanId ? { activePlanId: t.activePlanId } : {}),
           updatedAt: t.updatedAt,
-        }));
+        })));
       } catch (err) {
         if (!isMethodNotFoundError(err)) throw err;
       }
     }
-    return await client.call('tasks.list', undefined);
+    return conversationTasks(await client.call('tasks.list', undefined));
   }
 
   private async fetchConversations(
