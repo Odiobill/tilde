@@ -6,7 +6,7 @@ Guidance for coding agents and ADEs working in the **Tilde** repository.
 
 Tilde is a strictly local, durable Linux personal assistant written in **100% pure TypeScript/ESM** on **Node.js `>=22.19.0`**.
 
-- **Current version / status:** `0.3.0` local candidate on `feat/tilde-0.3.0` (published stable release remains `0.2.1`). Milestones 1–5 are implemented on this branch:
+- **Current version / status:** `0.3.0` (stable). Milestones 1–5 are implemented on this branch:
   - **Core & 0.2.x baseline:** Durable engine (`@earendil-works/pi-durable`, `pi-ai`, `pi-codemode`), Linux tools/profiler/memory/elevation broker, Unix-socket `tilde-agentd`, `tilde` CLI/TUI, pure-TS local/network Web UI gateway (`apps/web`).
   - **0.3.0 M1–M5:** Versioned `workspace.sqlite` (schema v12), bounded pagination & durable request identity, CLI offline backup/restore & `scripts/recover.mjs`, shared drafts & task center, memory revision history & explicit destination-switch review (`CLIENT_UPGRADE_REQUIRED`), digest-pinned local skills & proposals, host-confirmed user-cron scheduled reports with tool-free interpretation, manifest v1 ownership, verified offline `tilde upgrade --from <archive> --sha256 <hex>`, `tilde uninstall`, `tilde open` & opt-in `--desktop-entry`, and qualification/packaging scripts (`scripts/qualify*.mjs`, `scripts/package-release.mjs`).
   - **Deferred outside 0.3.0:** Full message indexing, permanent deletion, online self-downloading updates, optional Tauri v2 desktop wrapper, and additional messaging gateways (Telegram, Discord).

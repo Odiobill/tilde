@@ -30,9 +30,9 @@
     <section class="hero" aria-labelledby="headline">
       <div class="wrap hero-grid">
         <div class="intro">
-          <p class="label release">Tilde 0.2.1 <span>Stable release</span></p>
+          <p class="label release">Tilde 0.3.0 <span>Stable release</span></p>
           <h1 id="headline">Make yourself<br><em>at home</em> <br>on Linux.</h1>
-          <p class="lead">A personal AI assistant that knows your Linux machine and keeps working after you close the terminal.</p>
+          <p class="lead">A personal AI assistant for Linux. Start a task in the terminal, pick it up on your phone and save what worked as a skill.</p>
           <div class="actions">
             <a class="primary" href="#install">Get Tilde <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v15m-6-6 6 6 6-6"/></svg></a>
             <a class="link" href="guide.html">Read the guide <span aria-hidden="true">↗</span></a>
@@ -41,13 +41,13 @@
         <figure class="gallery" aria-label="Tilde screenshots with sample data">
           <div class="preview">
             <a class="shot" href="assets/web.png" aria-label="Enlarge the Web UI screenshot">
-              <img src="assets/web.png" width="1864" height="1212" alt="Web UI with conversation history, a disk usage breakdown, and a draft asking to see the cleanup command." fetchpriority="high">
+              <img src="assets/web.png" width="2048" height="1332" alt="Web UI with conversation history, a backup space check and a draft asking about duplicate files." fetchpriority="high">
             </a>
             <a class="shot" href="assets/terminal.png" aria-label="Enlarge the terminal screenshot" hidden>
-              <img src="assets/terminal.png" width="1910" height="1160" alt="Tilde in a terminal showing a disk usage report and a second task awaiting a decision." loading="lazy">
+              <img src="assets/terminal.png" width="2048" height="1332" alt="Tilde in a terminal showing the conversation switcher and a task awaiting a decision." loading="lazy">
             </a>
             <a class="shot" href="assets/plan-check.png" aria-label="Enlarge the Plan Check screenshot" hidden>
-              <img src="assets/plan-check.png" width="1864" height="1212" alt="Expanded Plan Check showing the journal cleanup command, a deletion warning and the Proceed and Skip controls." loading="lazy">
+              <img src="assets/plan-check.png" width="2048" height="1332" alt="Expanded Plan Check showing the APT cache cleanup command, a download warning and the Proceed and Skip controls." loading="lazy">
             </a>
           </div>
           <figcaption>
@@ -78,22 +78,39 @@
         <p class="small">Replace <code>1</code> with the ID from your task list. For a finished task, read <code>tilde logs 1</code>. The local daemon needs to stay running while you’re away.</p>
       </div>
     </section>
+    <section class="routine" aria-labelledby="routine-title">
+      <div class="wrap section split">
+        <div>
+          <p class="label">New in 0.3.0</p>
+          <h2 id="routine-title">Will tonight’s<br>backup <em>fit?</em></h2>
+          <p>Ask once to find out what’s taking up space. Keep the checklist for next time, or have Tilde check the drive before each backup.</p>
+        </div>
+        <div class="explain">
+          <h3>Save a useful conversation as a skill</h3>
+          <p>After a successful check, choose <strong>Save as skill</strong>. Edit the steps, remove private details and enable the skill when you’re happy with it.</p>
+          <a class="link" href="guide.html#skills">Review a skill <span aria-hidden="true">↗</span></a>
+          <h3>Check free space every evening</h3>
+          <p>Choose the drive, backup size and time. Confirm one cron entry on the host. The default report compares free space with your target without calling a model.</p>
+          <a class="link" href="guide.html#schedules">Schedule a disk report <span aria-hidden="true">↗</span></a>
+        </div>
+      </div>
+    </section>
     <section class="wrap section mobile-tour" id="mobile" aria-labelledby="mobile-title">
       <div class="mobile-copy">
         <p class="label">Phone access</p>
         <h2 id="mobile-title">Pick up where<br>you <em>left off.</em></h2>
-        <p>Start a disk check at your desk. On your phone, open the same conversation, inspect the cleanup command and decide whether to run it.</p>
+        <p>Start a disk check at your desk. Save your draft on the daemon and finish it on your phone. If both devices edit the draft, compare the two versions before choosing what to keep.</p>
         <p>Tilde runs on your Linux machine. Sign in from your browser or add Tilde to your home screen over HTTPS.</p>
         <a class="link" href="guide.html#self-hosting">Set up phone access <span aria-hidden="true">↗</span></a>
       </div>
       <figure class="phones" aria-label="Mobile screenshots with sample data">
         <a href="assets/mobile-chat.png" aria-label="Enlarge the mobile conversation">
           <img src="assets/mobile-chat.png" width="780" height="1688" loading="lazy"
-            alt="Light theme on a phone. Tilde finds 9.6 GB free and suggests clearing the package cache to make room for a backup.">
+            alt="Light theme on a phone. Tilde finds 9.6 GB free and suggests checking temporary exports before a backup.">
         </a>
         <a href="assets/mobile-plan.png" aria-label="Enlarge the mobile Plan Check">
           <img src="assets/mobile-plan.png" width="780" height="1688" loading="lazy"
-            alt="Dark theme on a phone. The expanded Plan Check shows the server, pip cache purge command, deletion warning and Proceed and Skip buttons.">
+            alt="The mobile Plan Check shows the server, APT cache cleanup command, warning and Proceed and Skip buttons.">
         </a>
       </figure>
     </section>
@@ -108,7 +125,7 @@
           <h3>Review privileged changes</h3>
           <p>Open <strong>Inspect</strong> in a Plan Check to see exactly what Tilde proposes. Proceed or skip it. Ordinary shell commands and file operations run with your account’s permissions, without a sandbox.</p>
           <h3>Choose where your model runs</h3>
-          <p>Your history and notes live on your machine. The model receives chat context, tool results, your machine profile and notes. Choose a trusted local endpoint to keep inference local, or use a cloud provider you trust with that data.</p>
+          <p>Your history and notes live on your machine. The model receives chat context, tool results, your machine profile and any enabled notes. Choose a trusted local endpoint to keep inference local, or use a cloud provider you trust with that data.</p>
         </div>
       </div>
     </section>
@@ -116,24 +133,24 @@
       <div>
         <p class="label">Get Tilde</p>
         <h2 id="install-title">Install on <em>Linux.</em></h2>
-        <p>Start with Git and a regular user account. Bring Node.js 22.19.0 or newer and npm, or let the installer fetch a private Node.js runtime on x64 or arm64.</p>
-        <a class="link" href="guide.html#install">Installation options <span aria-hidden="true">↗</span></a>
+        <p>For a fresh install, start with Git and a regular user account. Bring Node.js 22.19.0 or newer and npm, or let the installer fetch a private Node.js runtime on x64 or arm64.</p>
+        <a class="link" href="guide.html#upgrade">Upgrading from 0.2.x? <span aria-hidden="true">↗</span></a>
       </div>
       <div>
-        <pre class="install-code"><code>git clone -b v0.2.1 https://github.com/Odiobill/tilde.git
+        <pre class="install-code"><code>git clone -b v0.3.0 https://github.com/Odiobill/tilde.git
 cd tilde
 ./scripts/install.sh
 export PATH="$HOME/.local/bin:$PATH"
 tilde setup
 tilde</code></pre>
-        <p class="small">These commands install <a href="https://github.com/Odiobill/tilde/releases/tag/v0.2.1">Tilde 0.2.1</a>. Choose a model during setup. On a single-user machine, run <code>tilde web</code> and open the printed URL in your browser.</p>
+        <p class="small">These commands install <a href="https://github.com/Odiobill/tilde/releases/tag/v0.3.0">Tilde 0.3.0</a>. Choose a model during setup. On a single-user machine, run <code>tilde web</code> and open the printed URL in your browser.</p>
         <a class="link" href="guide.html#troubleshooting">Troubleshooting <span aria-hidden="true">↗</span></a>
       </div>
     </section>
   </main>
   <footer class="wrap">
     <span>~ tilde · Screenshots use sample data</span>
-    <nav aria-label="Footer"><a href="https://github.com/Odiobill/tilde/releases/tag/v0.2.1">Release notes</a><a href="guide.html">Guide</a><a href="https://github.com/Odiobill/tilde/blob/main/SECURITY.md">Security</a><a href="https://github.com/Odiobill/tilde/blob/main/LICENSE">MIT License</a></nav>
+    <nav aria-label="Footer"><a href="https://github.com/Odiobill/tilde/releases/tag/v0.3.0">Release notes</a><a href="guide.html">Guide</a><a href="https://github.com/Odiobill/tilde/blob/main/SECURITY.md">Security</a><a href="https://github.com/Odiobill/tilde/blob/main/LICENSE">MIT License</a></nav>
   </footer>
   <dialog aria-label="Screenshot viewer">
     <form method="dialog"><button aria-label="Close screenshot">Close ×</button></form>

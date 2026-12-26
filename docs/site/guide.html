@@ -25,7 +25,7 @@
   </header>
   <main id="main" class="wrap guide">
     <header>
-      <p class="label">Tilde 0.2.1 · Linux guide</p>
+      <p class="label">Tilde 0.3.0 · Linux guide</p>
       <h1>Getting <em>started.</em></h1>
       <p class="lead">From a fresh checkout to a conversation you can leave running.</p>
     </header>
@@ -37,14 +37,17 @@
       <a href="#permissions">05 · Plans &amp; privacy</a>
       <a href="#troubleshooting">06 · Troubleshooting</a>
       <a href="#self-hosting">07 · Phone access</a>
+      <a href="#workspace">08 · Shared workspace</a>
+      <a href="#skills">09 · Local skills</a>
+      <a href="#schedules">10 · Disk reports</a>
     </nav>
     <article>
       <section id="install">
         <h2>Install Tilde</h2>
-        <p>Use a regular Linux account with Git and internet access. These commands install the stable <code>v0.2.1</code> tag. If you already have the 0.2.1 source, start in its root directory and skip the first two lines.</p>
-        <p>Upgrading from 0.2.0? Finish active work, run <code>tilde web stop</code> and <code>tilde daemon stop</code>, then privately back up your config, data and Pi credentials. Run the installer from the 0.2.1 source with your previous prefix and service options.</p>
+        <aside id="upgrade"><strong>Using 0.2.0 or 0.2.1?</strong> Keep your current installation and follow the <a href="https://github.com/Odiobill/tilde/blob/v0.3.0/docs/releases/0.3.0.md#upgrade-from-02x">backup, upgrade and recovery guide</a>. It covers system Node and the portable runtime. Download the named release bundle and SHA256SUMS before stopping services.</aside>
+        <p>For a fresh installation, use a regular Linux account with Git and internet access. These commands install the stable <code>v0.3.0</code> tag.</p>
         <aside>Upgrading from 0.1.x? Read the <a href="https://github.com/Odiobill/tilde/releases/tag/v0.2.0">release notes</a> before you install. Back up your old settings and history. Tilde 0.2.x does not automatically migrate them.</aside>
-        <pre><code>git clone -b v0.2.1 https://github.com/Odiobill/tilde.git
+        <pre><code>git clone -b v0.3.0 https://github.com/Odiobill/tilde.git
 cd tilde
 ./scripts/install.sh
 export PATH="$HOME/.local/bin:$PATH"
@@ -91,14 +94,14 @@ tilde --version</code></pre>
       <section id="permissions">
         <h2>Review a Plan Check</h2>
         <p>Ordinary shell and file tools run as your Linux user without a sandbox. They can read and modify files your account can access. Guardrails cover some destructive operations. Keep sensitive data out of prompts and tool output.</p>
-        <p>For a proposed privileged action, choose <strong>Inspect</strong>. Read the exact commands, target paths and warnings, then choose <strong>Proceed</strong> or <strong>Skip</strong>. In this example, deleting older logs could erase evidence you still need.</p>
+        <p>For a proposed privileged action, choose <strong>Inspect</strong>. Read the exact commands, target paths and warnings, then choose <strong>Proceed</strong> or <strong>Skip</strong>. In this example, clearing cached packages means you may need to download them again.</p>
         <figure>
-          <a href="assets/plan-check.png"><img src="assets/plan-check.png" loading="lazy" width="1864" height="1212" alt="An expanded Plan Check warns that journal entries older than 14 days would be deleted."></a>
+          <a href="assets/plan-check.png"><img src="assets/plan-check.png" loading="lazy" width="2048" height="1332" alt="The expanded Plan Check shows apt-get clean and explains that cached packages may need to be downloaded again."></a>
           <figcaption class="small">A sample plan shown before authorization. Select the screenshot to enlarge it.</figcaption>
         </figure>
         <p>In the terminal, enter your password only at the system <code>sudo</code> prompt. The desktop Web UI uses a polkit prompt through <code>pkexec</code>. On a headless machine, attach from a terminal to authorize a paused plan. Never type credentials into a chat.</p>
         <h3>What goes to the model?</h3>
-        <p>The selected provider receives conversation context, tool results, the machine profile and memory notes. Switching providers in an existing conversation can share earlier messages. Start a new conversation for separate history. Review shared notes with <code>tilde memory print</code> and change them with <code>tilde memory edit</code>.</p>
+        <p>The selected provider receives conversation context, tool results, the machine profile and enabled memory notes. Switching providers in an existing conversation can share earlier messages. Start a new conversation for separate history. Review shared notes with <code>tilde memory print</code> and change them with <code>tilde memory edit</code>.</p>
       </section>
       <section id="troubleshooting">
         <h2>Troubleshooting</h2>
@@ -168,6 +171,38 @@ journalctl --user -u tilde-web.service -b</code></pre>
         <p>Verify the advertised URL from the phone after reboot. If the address is late, check the service retries and restore the address. Without systemd, supervise <code>tilde web --foreground</code> as the same unprivileged user with the same HOME and XDG directories. Use a second interactive terminal for codes.</p>
         <h3>Return to local access</h3>
         <p>Remove the proxy route and firewall exception first. Run <code>tilde web disable</code> for a managed service or stop your supervisor or manual gateway. Disabling retains settings. Clear network settings with <code>tilde web --local</code>. Verify the URL is on 127.0.0.1. Anyone who can reach this local port needs no password.</p>
+      </section>
+      <section id="workspace">
+        <h2>Share a workspace</h2>
+        <p>Connect both clients to the same Linux machine. Open <strong>History &amp; tasks</strong> in the browser or press <kbd>Ctrl</kbd> + <kbd>T</kbd> in the terminal. Search by title or preview. Pin a conversation you revisit often or archive it to clear the list.</p>
+        <h3>Continue a draft on your phone</h3>
+        <p>Choose <strong>Save drafts</strong> to keep unfinished prompts on the daemon. Type a question on the desktop, let it sync, then open the same conversation on your phone. If both clients changed the draft while disconnected, compare the two versions before choosing one. Copy both if you need to combine them.</p>
+        <h3>Check what you share</h3>
+        <p>Use <code>/memory off</code> in a terminal chat to stop including saved machine notes in future requests there. Earlier messages may still contain details from those notes. Review the destination before switching models. Start a new chat for separate history.</p>
+        <pre><code>tilde memory history</code></pre>
+        <p>To export a conversation, replace <code>1</code> with its ID. Default exports omit drafts and raw tool output. Read the transcript before sharing it.</p>
+        <pre><code>tilde export 1 --format markdown</code></pre>
+      </section>
+      <section id="skills">
+        <h2>Keep a useful procedure</h2>
+        <p>Ask Tilde to check whether a 12 GB backup will fit and explain what takes up space. After a successful task, choose <strong>Save as skill</strong> or press <kbd>s</kbd> in the terminal task list. If the task is missing, check <code>tilde skills offers</code>.</p>
+        <p>Review the steps. For example, keep the instruction to compare free space with 12 GB, remove personal paths and ask for a report before any cleanup. Model-assisted drafting requires a separate review of what will be sent and where.</p>
+        <p>If you saved the skill as <code>backup-check</code>, inspect and validate it before enabling it.</p>
+        <pre><code>tilde skills list
+tilde skills show backup-check
+tilde skills validate backup-check
+tilde skills enable backup-check</code></pre>
+        <p>Invoke it with <code>/skill backup-check</code> in the terminal. A skill supplies instructions. It cannot grant permissions or bypass a Plan Check. Review changed files before enabling them again. Use <code>tilde skills suggestions off</code> to stop suggestions.</p>
+      </section>
+      <section id="schedules">
+        <h2>Will the backup fit?</h2>
+        <p>This example checks whether the root filesystem has 12 GB free at 18:00 every day, using the host’s clock. Replace <code>/</code> with the mount point where your backup will go. The report checks space only. It never starts a backup or removes files.</p>
+        <pre><code>tilde schedule create --mount / --backup-bytes 12000000000 --time 18:00 --daily</code></pre>
+        <p>The new schedule starts disabled. Run the following on the host or over SSH. Replace <code>ID</code> with the schedule ID shown by the first command.</p>
+        <pre><code>tilde schedule list</code></pre>
+        <pre><code>tilde schedule install ID</code></pre>
+        <p>Check the time, filesystem and proposed crontab entry before confirming. You need a running cron service and permission to edit your own crontab. Each schedule has its own entry. Timing changes require confirmation on the host.</p>
+        <p>Look up the result with <code>tilde schedule show ID</code>. Use <code>tilde schedule pause ID</code> to stop future reports or <code>tilde schedule remove ID</code> to remove the entry. The default check runs locally without a model. Optional interpretation requires a separate provider choice and consent.</p>
       </section>
     </article>
   </main>

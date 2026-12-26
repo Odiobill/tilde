@@ -76,6 +76,20 @@ test('stable installation instructions and release links match the published sta
   }
 });
 
+test('the 0.3 workspace guide uses supported commands and links to the upgrade drill', async () => {
+  const { parseCli } = await import('../apps/cli/dist/args.js');
+  const html = await fs.readFile(new URL('guide.html', base), 'utf8');
+  for (const command of [
+    'skills list', 'skills validate backup-check', 'skills enable backup-check',
+    'schedule create --mount / --backup-bytes 12000000000 --time 18:00 --daily',
+    'schedule list', 'export 1 --format markdown', 'memory history',
+  ]) {
+    assert.ok(html.includes('tilde ' + command), command);
+    assert.equal(parseCli(command.split(' ')).kind, command.split(' ')[0]);
+  }
+  assert.ok(html.includes('releases/0.3.0.md#upgrade-from-02x'));
+});
+
 test('candidate package metadata aligns across root, workspaces, lockfile, and candidate notes', async () => {
   const rootPkg = JSON.parse(await fs.readFile(new URL('../../package.json', base), 'utf8'));
   const candidateVersion = rootPkg.version;
