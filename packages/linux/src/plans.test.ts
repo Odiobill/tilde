@@ -49,6 +49,15 @@ afterEach(async () => {
 });
 
 describe('PlanStore', () => {
+  it('filters pending evidence by conversation and refreshes the index after a file changes', async () => {
+    const store = new PlanStore(await makeTempDir());
+    const p = await store.create({conversationId:'a',summary:'A',requiresRoot:false,steps:[]});
+    const q = await store.create({conversationId:'b',summary:'B',requiresRoot:false,steps:[]});
+    assert.deepEqual((await store.list('a', ['pending'])).map(v => v.planId), [p.planId]);
+    await fs.writeFile(store.getPlanPath(p.planId), JSON.stringify({...p,status:'completed'}));
+    assert.deepEqual(await store.list('a', ['pending']), []);
+    assert.deepEqual((await store.list('b', ['pending'])).map(v => v.planId), [q.planId]);
+  });
   it('creates and persists a frozen PlanCheckPayload atomically with 0600 mode', async () => {
     const root = await makeTempDir();
     const runsDir = path.join(root, 'runs');

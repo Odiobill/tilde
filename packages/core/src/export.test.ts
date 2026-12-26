@@ -347,6 +347,28 @@ describe('M2.8 ordered transcript export', () => {
     }
   });
 
+  it('exports multi-megabyte Unicode content in 64 KiB windows without splitting characters', async () => {
+    const { createExportPager } = await import('./export.js');
+    const pager = createExportPager();
+    const text = '🦊'.repeat(540000);
+    const summary = { id: '1', title: 'Chat', status: 'idle' as const, createdAt: 't', updatedAt: 't' };
+    let reads = 0;
+    const source = { summary, revision: 'r1', messages: (async function* () {
+      yield { id: 'm', conversationId: '1', role: 'user' as const,
+        get content() { reads++; return text; }, createdAt: 't' };
+    })(), plans: [] };
+    let cursor: string | undefined;
+    let json = '';
+    do {
+      const page = await pager.page({ conversationId:'1', includeTools:false, format:'json', cursor }, source);
+      assert.ok(Buffer.byteLength(page.text) <= 65536);
+      json += page.text;
+      cursor = page.next;
+    } while (cursor);
+    assert.equal(JSON.parse(json).messages[0].content, text);
+    assert.ok(reads < 5, 'The same message should not be read again per chunk');
+  });
+
   it('invalidates export snapshot revision on same-length content changes', async () => {
     const { computeExportRevision } = await import('./export.js');
     const baseSummary = {

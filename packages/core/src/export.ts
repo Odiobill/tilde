@@ -13,7 +13,7 @@ import type {
 import { readUtf8Chunk } from './content.js';
 
 export const EXPORT_SCHEMA_VERSION = 1 as const;
-export const DEFAULT_EXPORT_CHUNK_BYTES = 128 * 1024;
+export const DEFAULT_EXPORT_CHUNK_BYTES = 64 * 1024;
 export const EXPORT_SENSITIVE_WARNING =
   'Warning: This export may contain sensitive commands, file contents, or host details from your conversation. Review carefully before sharing.';
 
@@ -110,45 +110,6 @@ export interface ExportSourceSnapshot {
   summary: ConversationSummary;
   messages: readonly ConversationMessage[];
   plans: readonly PlanCheckPayload[];
-}
-
-interface ExportCursorPayload {
-  v: 1;
-  cid: string;
-  fmt: ExportFormat;
-  tools: boolean;
-  rev: Revision;
-  offset: number;
-}
-
-function encodeExportCursor(payload: ExportCursorPayload): string {
-  return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
-}
-
-function decodeExportCursor(raw: string): ExportCursorPayload {
-  try {
-    const decoded = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as Partial<ExportCursorPayload>;
-    if (
-      decoded.v !== 1 ||
-      typeof decoded.cid !== 'string' ||
-      decoded.cid.length === 0 ||
-      (decoded.fmt !== 'markdown' && decoded.fmt !== 'json') ||
-      typeof decoded.tools !== 'boolean' ||
-      typeof decoded.rev !== 'string' ||
-      decoded.rev.length === 0 ||
-      typeof decoded.offset !== 'number' ||
-      !Number.isInteger(decoded.offset) ||
-      decoded.offset < 0
-    ) {
-      throw new InvalidExportCursorError();
-    }
-    return decoded as ExportCursorPayload;
-  } catch (err) {
-    if (err instanceof InvalidExportCursorError) {
-      throw err;
-    }
-    throw new InvalidExportCursorError();
-  }
 }
 
 /**
@@ -338,33 +299,37 @@ function buildExportObject(
   };
 }
 
-function renderMarkdownFromObject(doc: ExportedTranscriptV1): string {
+function renderMarkdownFromObject(
+  doc: ExportedTranscriptV1,
+  section: 'all' | 'header' | 'messages' | 'plans' | 'following-plan' = 'all',
+): string {
   const lines: string[] = [];
-  lines.push(`# ${escapeHeadingInline(doc.conversation.title || 'Untitled conversation')}`);
-  lines.push('');
-  lines.push(`> ${doc.warning}`);
-  lines.push('');
-  lines.push(`- **Conversation ID:** \`${doc.conversation.id}\``);
-  lines.push(`- **Status:** ${doc.conversation.status}`);
-  lines.push(`- **Created:** ${doc.conversation.createdAt}`);
-  lines.push(`- **Updated:** ${doc.conversation.updatedAt}`);
-  if (doc.conversation.pinnedAt) {
-    lines.push(`- **Pinned:** ${doc.conversation.pinnedAt}`);
+  if (section === 'all' || section === 'header') {
+    lines.push(`# ${escapeHeadingInline(doc.conversation.title || 'Untitled conversation')}`);
+    lines.push('');
+    lines.push(`> ${doc.warning}`);
+    lines.push('');
+    lines.push(`- **Conversation ID:** \`${doc.conversation.id}\``);
+    lines.push(`- **Status:** ${doc.conversation.status}`);
+    lines.push(`- **Created:** ${doc.conversation.createdAt}`);
+    lines.push(`- **Updated:** ${doc.conversation.updatedAt}`);
+    if (doc.conversation.pinnedAt) {
+      lines.push(`- **Pinned:** ${doc.conversation.pinnedAt}`);
+    }
+    if (doc.conversation.archivedAt) {
+      lines.push(`- **Archived:** ${doc.conversation.archivedAt}`);
+    }
+    lines.push(`- **Raw tool output included:** ${doc.options.includeTools ? 'yes' : 'no'}`);
+    lines.push('');
+    lines.push('## Omissions');
+    lines.push('');
+    for (const omission of doc.omissions) {
+      lines.push(`- ${omission}`);
+    }
+    lines.push('');
+    lines.push('## Transcript');
+    lines.push('');
   }
-  if (doc.conversation.archivedAt) {
-    lines.push(`- **Archived:** ${doc.conversation.archivedAt}`);
-  }
-  lines.push(`- **Raw tool output included:** ${doc.options.includeTools ? 'yes' : 'no'}`);
-  lines.push('');
-  lines.push('## Omissions');
-  lines.push('');
-  for (const omission of doc.omissions) {
-    lines.push(`- ${omission}`);
-  }
-  lines.push('');
-  lines.push('## Transcript');
-  lines.push('');
-
   for (const msg of doc.messages) {
     const roleTitle = msg.role.charAt(0).toUpperCase() + msg.role.slice(1);
     lines.push(`### ${roleTitle} (\`${msg.id}\` · ${msg.createdAt})`);
@@ -394,8 +359,10 @@ function renderMarkdownFromObject(doc: ExportedTranscriptV1): string {
   }
 
   if (doc.plans.length > 0) {
-    lines.push('## Plans');
-    lines.push('');
+    if (section !== 'following-plan') {
+      lines.push('## Plans');
+      lines.push('');
+    }
     for (const plan of doc.plans) {
       lines.push(
         `### Plan \`${plan.planId}\` — ${escapeHeadingInline(plan.summary)} (${plan.status})`,
@@ -471,117 +438,105 @@ export function renderExportDocument(
   return renderMarkdownFromObject(obj);
 }
 
+export interface StreamingExportSource {
+  summary: ConversationSummary;
+  messages: AsyncIterable<ConversationMessage>;
+  plans: readonly PlanCheckPayload[];
+  revision: Revision;
+}
+
+type Source = ExportSourceSnapshot | StreamingExportSource;
+
 export interface ExportPager {
-  page(
-    params: ExportsPageParams,
-    snapshot: ExportSourceSnapshot,
-    options?: { maxChunkBytes?: number },
-  ): ExportsPageResult;
+  page(params: ExportsPageParams, source: Source, options?: { maxChunkBytes?: number }): Promise<ExportsPageResult>;
   clear(): void;
 }
 
-const MAX_CACHED_EXPORTS = 4;
-const MAX_CACHED_EXPORT_BYTES = 2 * 1024 * 1024;
+// Keep one entry group in memory at a time. Never split the JSON representation
+// by JS string offsets, which can bisect a surrogate pair.
+async function* renderParts(source: Source, format: ExportFormat, includeTools: boolean) {
+  const { summary, plans } = source;
+  const project = (messages: ConversationMessage[], rows: readonly PlanCheckPayload[]) =>
+    buildExportObject({ summary, messages, plans: rows }, includeTools, summary.updatedAt);
+  const header = project([], []);
+  const json = format === 'json';
+  if (json) {
+    const { messages: _messages, plans: _plans, ...metadata } = header;
+    yield JSON.stringify(metadata).slice(0, -1) + ',"messages":[';
+  } else {
+    yield renderMarkdownFromObject(header, 'header') + '\n';
+  }
+  let first = true;
+  for await (const message of source.messages) {
+    const doc = project([message], []);
+    yield json
+      ? (first ? '' : ',') + JSON.stringify(doc.messages[0])
+      : renderMarkdownFromObject(doc, 'messages') + '\n';
+    first = false;
+  }
+  if (json) yield '],"plans":[';
+  first = true;
+  for (const plan of plans) {
+    const doc = project([], [plan]);
+    yield json
+      ? (first ? '' : ',') + JSON.stringify(doc.plans[0])
+      : renderMarkdownFromObject(doc, first ? 'plans' : 'following-plan') + '\n';
+    first = false;
+  }
+  if (json) yield ']}\n';
+}
 
-/**
- * Creates a bounded snapshot-pinned export pager. Every page verifies that the
- * conversation's export revision still matches the pinned cursor before slicing.
- */
+interface ExportSession {
+  revision: Revision;
+  query: string;
+  parts: AsyncGenerator<string>;
+  part: Buffer;
+  offset: number;
+}
+
 export function createExportPager(): ExportPager {
-  const cache = new Map<string, { revision: Revision; buffer: Buffer }>();
-  let cachedBytes = 0;
-
-  const evictUntilWithinBudget = (incomingBytes: number): void => {
-    while (
-      cache.size > 0 &&
-      (cache.size >= MAX_CACHED_EXPORTS || cachedBytes + incomingBytes > MAX_CACHED_EXPORT_BYTES)
-    ) {
-      const oldestKey = cache.keys().next().value;
-      if (oldestKey === undefined) break;
-      const oldest = cache.get(oldestKey);
-      cache.delete(oldestKey);
-      if (oldest) {
-        cachedBytes -= oldest.buffer.byteLength;
-      }
-    }
-  };
-
-  const getOrRenderBuffer = (
-    snapshot: ExportSourceSnapshot,
-    format: ExportFormat,
-    includeTools: boolean,
-    revision: Revision,
-  ): Buffer => {
-    const key = `${snapshot.summary.id}:${format}:${includeTools ? '1' : '0'}:${revision}`;
-    const existing = cache.get(key);
-    if (existing) {
-      cache.delete(key);
-      cache.set(key, existing);
-      return existing.buffer;
-    }
-    const text = renderExportDocument(snapshot, format, includeTools, snapshot.summary.updatedAt);
-    const buffer = Buffer.from(text, 'utf8');
-    if (buffer.byteLength <= MAX_CACHED_EXPORT_BYTES) {
-      evictUntilWithinBudget(buffer.byteLength);
-      cache.set(key, { revision, buffer });
-      cachedBytes += buffer.byteLength;
-    }
-    return buffer;
-  };
-
+  // Single-use opaque continuations prevent concurrent consumption of a stream.
+  const sessions = new Map<string, ExportSession>();
   return {
-    page(
-      params: ExportsPageParams,
-      snapshot: ExportSourceSnapshot,
-      options?: { maxChunkBytes?: number },
-    ): ExportsPageResult {
-      const maxChunkBytes = Math.max(
-        64,
-        Math.min(DEFAULT_EXPORT_CHUNK_BYTES, options?.maxChunkBytes ?? DEFAULT_EXPORT_CHUNK_BYTES),
-      );
-      const currentRevision = computeExportRevision(snapshot);
-
-      let offset = 0;
+    async page(params, source, options) {
+      const limit = Math.max(64, Math.min(DEFAULT_EXPORT_CHUNK_BYTES,
+        options?.maxChunkBytes ?? DEFAULT_EXPORT_CHUNK_BYTES));
+      const revision = 'revision' in source ? source.revision : computeExportRevision(source);
+      const query = JSON.stringify([params.conversationId, params.format, params.includeTools]);
+      let session: ExportSession;
       if (params.cursor !== undefined) {
-        const decoded = decodeExportCursor(params.cursor);
-        if (
-          decoded.cid !== params.conversationId ||
-          decoded.fmt !== params.format ||
-          decoded.tools !== params.includeTools
-        ) {
-          throw new InvalidExportCursorError(
-            'INVALID_EXPORT_CURSOR: cursor does not match conversationId, format, or includeTools',
-          );
+        const previous = sessions.get(params.cursor);
+        if (!previous || previous.query !== query) throw new InvalidExportCursorError();
+        sessions.delete(params.cursor);
+        if (previous.revision !== revision) {
+          throw new ExportSnapshotInvalidatedError(params.conversationId, revision);
         }
-        if (decoded.rev !== currentRevision) {
-          throw new ExportSnapshotInvalidatedError(params.conversationId, currentRevision);
-        }
-        offset = decoded.offset;
+        session = previous;
+      } else {
+        session = { revision, query, parts: renderParts(source, params.format, params.includeTools),
+          part: Buffer.alloc(0), offset: 0 };
       }
-
-      const buffer = getOrRenderBuffer(snapshot, params.format, params.includeTools, currentRevision);
-      const chunk = readUtf8Chunk(buffer, offset, maxChunkBytes);
-      const next = chunk.eof
-        ? undefined
-        : encodeExportCursor({
-            v: 1,
-            cid: params.conversationId,
-            fmt: params.format,
-            tools: params.includeTools,
-            rev: currentRevision,
-            offset: chunk.nextOffset,
-          });
-
-      return {
-        text: chunk.text,
-        ...(next !== undefined ? { next } : {}),
-        revision: currentRevision,
-      };
+      let remaining = limit;
+      const chunks: string[] = [];
+      while (true) {
+        if (session.offset === session.part.length) {
+          const part = await session.parts.next();
+          if (part.done) return { text: chunks.join(''), revision };
+          session.part = Buffer.from(part.value);
+          session.offset = 0;
+        }
+        // readUtf8Chunk may advance four bytes for a single code point.
+        if (remaining < 4) break;
+        const chunk = readUtf8Chunk(session.part, session.offset, remaining);
+        chunks.push(chunk.text);
+        remaining -= chunk.nextOffset - session.offset;
+        session.offset = chunk.nextOffset;
+      }
+      if (sessions.size >= 4) sessions.delete(sessions.keys().next().value!);
+      const next = crypto.randomUUID();
+      sessions.set(next, session);
+      return { text: chunks.join(''), next, revision };
     },
-
-    clear(): void {
-      cache.clear();
-      cachedBytes = 0;
-    },
+    clear() { sessions.clear(); },
   };
 }

@@ -133,7 +133,7 @@ import {
   truncateUtf8Preview,
   verifyContentRefToken,
 } from './content.js';
-import { createExportPager } from './export.js';
+import { createExportPager, computeExportRevision } from './export.js';
 import {
   computeEntryRevision,
   computePlanRevision,
@@ -3745,14 +3745,42 @@ export async function createTildeEngine(
       }
 
       const plans = await planStore.list(params.conversationId);
-      const [summary, entries, live] = await Promise.all([
+      const [summary, newest, live] = await Promise.all([
         buildSummary(activeHarness, piId, plans),
-        scanAllEntries(conversation),
+        conversation.entries({ order: 'descending' }, 1, undefined, BACKGROUND_CONTEXT),
         activeHarness.snapshot(LiveDoc, piId, BACKGROUND_CONTEXT),
       ]);
-      const messages = buildMessagesFromEntries(params.conversationId, entries, live?.tools, plans);
+      // Pi entries are append-only. Pin their high-water mark and independently
+      // invalidate changes to mutable preferences, live tools and plan evidence.
+      const last = newest.items[0]?.id;
+      const revision = computeExportRevision({ summary, messages: [], plans }) + ':' +
+        crypto.createHash('sha256').update(JSON.stringify([String(last), live?.tools, summary])).digest('hex');
 
-      return exportPager.page(params, { summary, messages, plans }, exportOptions);
+      async function* messages(thread: Conversation) {
+        if (last === undefined) return;
+        let cursor: Parameters<Conversation['entries']>[2];
+        let group: EntryRecord[] = [];
+        do {
+          const page = await thread.entries({ order: 'ascending', maxEntryId: last },
+            SCAN_PAGE_SIZE, cursor, BACKGROUND_CONTEXT);
+          for (const entry of page.items) {
+            // Keep tool calls and results together across Pi page boundaries.
+            if (UserEntry.is(entry) && group.length) {
+              yield* buildMessagesFromEntries(params.conversationId, group, live?.tools, []);
+              group = [];
+            }
+            group.push(entry);
+            if (UserEntry.is(entry) || (AssistantEntry.is(entry) &&
+                !(entry.model?.[0] as AssistantMessage | undefined)?.content.some(b => b.type === 'toolCall'))) {
+              yield* buildMessagesFromEntries(params.conversationId, group, live?.tools, []);
+              group = [];
+            }
+          }
+          cursor = page.next;
+        } while (cursor !== undefined);
+        if (group.length) yield* buildMessagesFromEntries(params.conversationId, group, live?.tools, plans);
+      }
+      return exportPager.page(params, { summary, revision, messages: messages(conversation), plans }, exportOptions);
     },
 
     async pageMessages(
@@ -3768,7 +3796,7 @@ export async function createTildeEngine(
       if (!conversation) {
         throw new ConversationNotFoundError(params.conversationId);
       }
-      const plans = await planStore.list(params.conversationId);
+      const plans = await planStore.list(params.conversationId, ['pending', 'awaiting_elevation', 'running']);
       return await pageConversationMessages(conversation, params.conversationId, params, {
         plans,
         helpers: historyHelpers,
@@ -3783,7 +3811,7 @@ export async function createTildeEngine(
       pageOptions?: { envelopeBudgetBytes?: number; stamp?: Stamp },
     ): Promise<Window<PlanRow>> {
       assertStarted();
-      const plans = await planStore.list(params.conversationId);
+      const plans = await planStore.list(params.conversationId, params.status ? [params.status] : undefined);
       return pageConversationPlans(plans, params, {
         codec: tokenCodec,
         stamp: pageOptions?.stamp ?? { epoch, sequence: eventSequence },

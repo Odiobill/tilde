@@ -400,7 +400,15 @@ export class PlanStore {
     return payload ? structuredClone(payload) : undefined;
   }
 
-  async list(conversationId?: string): Promise<PlanCheckPayload[]> {
+  // The index contains only routing metadata. Re-read applicable payloads from
+  // disk so approval and recovery always see the current frozen steps.
+  private readonly planIndex = new Map<string, {
+    signature: string;
+    conversationId: string;
+    status: PlanStatus;
+  }>();
+
+  async list(conversationId?: string, statuses?: readonly PlanStatus[]): Promise<PlanCheckPayload[]> {
     let entries: string[];
     try {
       entries = await fs.readdir(this.runsDir);
@@ -412,14 +420,26 @@ export class PlanStore {
     }
 
     const plans: PlanCheckPayload[] = [];
+    const present = new Set(entries);
+    for (const name of this.planIndex.keys()) {
+      if (!present.has(name)) this.planIndex.delete(name);
+    }
     for (const entry of entries) {
       if (entry.startsWith('.') || !entry.endsWith('.json')) {
         continue;
       }
       try {
-        const raw = await fs.readFile(path.join(this.runsDir, entry), 'utf8');
-        const parsed = JSON.parse(raw) as PlanCheckPayload;
-        if (conversationId === undefined || parsed.conversationId === conversationId) {
+        const file = path.join(this.runsDir, entry);
+        const info = await fs.stat(file, { bigint: true });
+        const signature = [info.dev, info.ino, info.ctimeNs, info.mtimeNs, info.size].join(':');
+        const known = this.planIndex.get(entry);
+        if (known?.signature === signature &&
+            ((conversationId !== undefined && known.conversationId !== conversationId) ||
+             (statuses && !statuses.includes(known.status)))) continue;
+        const parsed = JSON.parse(await fs.readFile(file, 'utf8')) as PlanCheckPayload;
+        this.planIndex.set(entry, { signature, conversationId: parsed.conversationId, status: parsed.status });
+        if ((conversationId === undefined || parsed.conversationId === conversationId) &&
+            (!statuses || statuses.includes(parsed.status))) {
           plans.push(parsed);
         }
       } catch (err) {

@@ -389,19 +389,19 @@ export function createPagedThreadController(
     const caps = deps.getCapabilities();
     try {
       if (caps.historyPages) {
-        const fetchAllPlanRows = async (): Promise<PlanRow[]> => {
-          const rows: PlanRow[] = [];
-          let cursor: string | undefined;
-          while (true) {
-            const page = await deps.transport.call('plans.page', {
-              conversationId: id,
-              ...(cursor !== undefined ? { cursor } : {}),
-            });
-            rows.push(...page.items);
-            if (!page.later) break;
-            cursor = page.later;
+        const fetchPendingPlans = async () => {
+          const rows = new Map<string, PlanRow>();
+          for (const status of ['pending', 'awaiting_elevation'] as const) {
+            let cursor: string | undefined;
+            do {
+              const page = await deps.transport.call('plans.page', {
+                conversationId: id, status, ...(cursor ? { cursor } : {}),
+              });
+              for (const row of page.items) rows.set(row.planId, row);
+              cursor = page.later;
+            } while (cursor);
           }
-          return rows;
+          return [...rows.values()];
         };
         let plansError: string | undefined;
         const [msgPage, planRows] = await Promise.all([
@@ -409,7 +409,7 @@ export function createPagedThreadController(
             conversationId: id,
             ...(anchor !== undefined ? { anchor } : {}),
           }),
-          fetchAllPlanRows().catch((err: unknown) => {
+          fetchPendingPlans().catch((err: unknown) => {
             plansError = err instanceof Error ? err.message : String(err);
             return [] as PlanRow[];
           }),
