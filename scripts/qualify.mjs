@@ -12,7 +12,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { performance } from 'node:perf_hooks';
+import { measureScale } from './qualify-scale.mjs';
+import { rehearseUpgrade } from './qualify-upgrades.mjs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
@@ -27,10 +28,9 @@ import {
   createAuthManager,
   createConfigStore,
   createTildeEngine,
-  openWorkspace,
 } from '../packages/core/dist/index.js';
 import { resolveRuntimePaths } from '../packages/protocol/dist/index.js';
-import { buildFixtureEnv, captureFixtureBaseline, seedRelease } from './upgrade-fixture.mjs';
+import { buildFixtureEnv, buildSyntheticModels, captureFixtureBaseline, SAMPLE_PROFILE, seedRelease, waitForRunCompleted } from './upgrade-fixture.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -132,14 +132,7 @@ function summarizeRows(rows) {
   return { pass, fail, unrun, total: rows.length };
 }
 
-function percentile(values, p) {
-  if (values.length === 0) return 0;
-  const sorted = [...values].sort((a, b) => a - b);
-  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
-  return Number(sorted[idx].toFixed(2));
-}
-
-async function runUpgradeOriginRehearsal(fixtureRoot, tag, platform, version) {
+async function runSyntheticRestore(fixtureRoot, tag, platform, version) {
   const originRoot = path.join(fixtureRoot, `origin-${tag}`);
   const restoredRoot = path.join(fixtureRoot, `restored-${tag}`);
   const backupDir = path.join(fixtureRoot, `backup-${tag}`);
@@ -183,8 +176,8 @@ async function runUpgradeOriginRehearsal(fixtureRoot, tag, platform, version) {
       throw new Error('Restored memory.md digest mismatch');
     }
     return {
-      id: `upgrade-${tag}`,
-      scenario: `Upgrade & restore rehearsal from ${tag} synthetic fixture`,
+      id: `restore-fixture-${tag}`,
+      scenario: `Snapshot restore using synthetic ${tag} data`,
       platform,
       version,
       evidence: {
@@ -202,59 +195,38 @@ async function runUpgradeOriginRehearsal(fixtureRoot, tag, platform, version) {
   }
 }
 
-async function runScaleAndLatencyWorkload(fixtureRoot, platform, version) {
-  const scaleRoot = path.join(fixtureRoot, 'scale-workload');
-  await fs.mkdir(scaleRoot, { recursive: true, mode: 0o700 });
-  const paths = resolveRuntimePaths(buildFixtureEnv(scaleRoot));
-  await fs.mkdir(paths.dataDir, { recursive: true, mode: 0o700 });
-  await fs.mkdir(paths.configDir, { recursive: true, mode: 0o700 });
-
-  const ws = openWorkspace(paths);
-  const warmOpensMs = [];
+async function measureReplay(fixtureRoot) {
+  const root = await fs.mkdtemp(path.join(fixtureRoot, 'replay-'));
+  const paths = resolveRuntimePaths(buildFixtureEnv(root));
+  const config = createConfigStore(paths);
+  await config.update({ defaultProvider: 'synthetic-legacy', defaultModel: 'synthetic-legacy-model' });
+  let observedProviderCalls = 0;
+  const models = buildSyntheticModels(() => { observedProviderCalls++; });
+  const engine = await createTildeEngine({
+    paths, config, auth: createAuthManager({ paths, config }), profile: SAMPLE_PROFILE,
+    memory: createMemoryStore(paths.memoryPath), modelsFactory: async () => models,
+  });
   try {
-    const seedStart = performance.now();
-    // Seed 200 synthetic workspace preferences with equal timestamps to verify deterministic ordering & low latency.
-    const sameTs = '2026-12-25T12:00:00.000Z';
-    ws.transaction((db) => {
-      const stmt = db.prepare(
-        'INSERT INTO conversation_preferences (conversation_id, explicit_title, pinned_at, archived_at, rev_seq, revision, updated_at) VALUES (?, ?, NULL, NULL, 1, ?, ?)',
-      );
-      for (let i = 1; i <= 200; i += 1) {
-        stmt.run(String(i), `Synthetic thread ${i}`, `rev-${i}`, sameTs);
-      }
-    });
-    const seedMs = Number((performance.now() - seedStart).toFixed(2));
-
-    // Measure 30 warm preference/context lookups (separate from inference latency)
-    for (let i = 1; i <= 30; i += 1) {
-      const t0 = performance.now();
-      ws.transaction((db) =>
-        db.prepare('SELECT * FROM conversation_preferences WHERE conversation_id = ?').get(String(i)),
-      );
-      warmOpensMs.push(performance.now() - t0);
-    }
-
-    const mem = process.memoryUsage();
-    return {
-      id: 'scale-latency-baseline',
-      scenario: 'Deterministic workspace lookup latency and memory baseline (separate from inference)',
-      platform,
-      version,
-      evidence: {
-        seededConversations: 200,
-        seedMs,
-        warmLookupSamples: warmOpensMs.length,
-        warmLookupP95Ms: percentile(warmOpensMs, 95),
-        rssBytes: mem.rss,
-        heapUsedBytes: mem.heapUsed,
-        inferenceLatencyExcluded: true,
-      },
-      outcome: 'pass',
-      reason: 'Measured deterministic workspace lookup p95 and memory usage without model latency',
+    await engine.start();
+    const chat = await engine.createConversation({ title: 'Measure retry' });
+    const input = {
+      conversationId: chat.id, content: 'Single synthetic request', requestId: 'qualification-replay',
+      contextRevision: (await engine.getContext(chat.id)).revision,
     };
-  } finally {
-    ws.close();
-  }
+    const done = waitForRunCompleted(engine, chat.id);
+    const first = await engine.admitSend(input);
+    await done;
+    const second = await engine.admitSend(input);
+    const { messages } = await engine.getConversation(chat.id);
+    const recorded = messages.filter(m => m.role === 'user' && m.content === input.content).length;
+    if (recorded === 0 || first.submissionId !== second.submissionId) {
+      throw new Error('Replay lost or changed the submission');
+    }
+    return {
+      expectedProviderCalls: 1, observedProviderCalls, recordedUserMessages: recorded,
+      duplicateEffects: recorded - 1, unintendedRequests: Math.max(0, observedProviderCalls - 1),
+    };
+  } finally { await engine.close(); }
 }
 
 async function runRecoveryWithoutLauncherCheck(fixtureRoot, platform, version) {
@@ -302,8 +274,7 @@ export async function runQualification(options) {
   const platform = `${process.platform}-${process.arch}-node-${process.versions.node}`;
   const secretsToRedact = [...(options?.secretsToRedact ?? [])];
   const results = [];
-  let duplicateEffects = 0;
-  let unintendedRequests = 0;
+  let metrics = { duplicateEffects: null, unintendedRequests: null };
 
   const runCheck = async (id, scenario, fn) => {
     try {
@@ -322,18 +293,50 @@ export async function runQualification(options) {
     }
   };
 
-  await runCheck('upgrade-v0.2.0', 'Upgrade & restore rehearsal from v0.2.0', () =>
-    runUpgradeOriginRehearsal(fixtureRoot, 'v0.2.0', platform, version),
-  );
-  await runCheck('upgrade-v0.2.1', 'Upgrade & restore rehearsal from v0.2.1', () =>
-    runUpgradeOriginRehearsal(fixtureRoot, 'v0.2.1', platform, version),
-  );
+  let baseline, candidate, scaleError;
+  for (const tag of ['v0.2.0', 'v0.2.1']) {
+    await runCheck('restore-fixture-' + tag, 'Synthetic snapshot restore ' + tag, () =>
+      runSyntheticRestore(fixtureRoot, tag, platform, version));
+    const id = 'upgrade-' + tag;
+    const scenario = 'Real published installer and candidate upgrade from ' + tag;
+    if (!options.realUpgrades) {
+      results.push({ id, scenario, platform, version, evidence: {}, outcome: 'unrun',
+        reason: 'Requires --real-upgrades, marked fixture, published local tags and verified archive' });
+      continue;
+    }
+    await runCheck(id, scenario, async () => {
+      const evidence = await rehearseUpgrade({
+        tag, fixtureRoot, archivePath: options.archivePath, sha256: options.sha256,
+        offline: options.offline ?? true,
+        onBaseline: options.scale && tag === 'v0.2.1' ? async dir => {
+          // A failed measurement must not short-circuit the actual migration.
+          try { baseline = await measureScale(fixtureRoot, dir, true); }
+          catch (error) { scaleError = error; }
+        } : undefined,
+        onCandidate: options.scale && tag === 'v0.2.1' ? async dir => {
+          try { candidate = await measureScale(fixtureRoot, dir, false); }
+          catch (error) { scaleError = error; }
+        } : undefined,
+      });
+      return { id, scenario, platform, version, evidence, outcome: 'pass',
+        reason: 'Installed published tag and verified preserved state using the upgraded daemon' };
+    });
+  }
   await runCheck('recovery-without-launcher', 'Recovery without installed launcher', () =>
     runRecoveryWithoutLauncherCheck(fixtureRoot, platform, version),
   );
-  await runCheck('scale-latency-baseline', 'Workspace latency and memory baseline', () =>
-    runScaleAndLatencyWorkload(fixtureRoot, platform, version),
-  );
+  const scale = { id: 'scale-latency-baseline', scenario: 'Compare engine thread reads against v0.2.1',
+    platform, version };
+  if (options.scale && ((baseline && candidate) || scaleError)) {
+    await runCheck(scale.id, scale.scenario, async () => {
+      if (scaleError) throw scaleError;
+      return { ...scale, evidence: { baseline, candidate }, outcome: 'pass',
+        reason: 'Verified every message in both histories. Latency measures engine reads without inference.' };
+    });
+  } else {
+    results.push({ ...scale, evidence: {}, outcome: 'unrun',
+      reason: 'Requires --scale and a successful v0.2.1 installation via --real-upgrades' });
+  }
 
   // Archive staging check (only if --archive + --sha256 supplied)
   if (options?.archivePath && options?.sha256) {
@@ -370,19 +373,16 @@ export async function runQualification(options) {
     });
   }
 
-  // Deterministic privacy & redaction self-check
-  results.push({
-    id: 'privacy-redaction-check',
-    scenario: 'Redacted evidence contains zero secrets and zero unintended external requests',
-    platform,
-    version,
-    evidence: {
-      duplicateEffects,
-      unintendedRequests,
-      ...(options?.extraEvidenceSecret ? { sampleToken: options.extraEvidenceSecret } : {}),
-    },
-    outcome: 'pass',
-    reason: 'Zero duplicate effects and zero unintended provider requests observed',
+  const privacy = { id: 'privacy-redaction-check', platform, version,
+    scenario: 'Replay one request against a counted fake provider and check evidence redaction' };
+  await runCheck(privacy.id, privacy.scenario, async () => {
+    metrics = await measureReplay(fixtureRoot);
+    const sentinel = options.extraEvidenceSecret || 'sk-synthetic-redaction-test';
+    const sample = redactEvidence({ sampleToken: sentinel, message: 'prefix ' + sentinel }, [sentinel]);
+    const passed = metrics.observedProviderCalls === 1 && metrics.duplicateEffects === 0 &&
+      !JSON.stringify(sample).includes(sentinel);
+    return { ...privacy, evidence: { ...metrics, sample }, outcome: passed ? 'pass' : 'fail',
+      reason: 'Measured persisted user messages and fake provider calls for one accepted send and retry' };
   });
 
   // Explicit truthful `unrun` entries for physical, multi-device, and long-duration checks
@@ -430,10 +430,7 @@ export async function runQualification(options) {
     nodeVersion: process.versions.node,
     platform,
     version,
-    metrics: {
-      duplicateEffects,
-      unintendedRequests,
-    },
+    metrics,
     summary: summarizeRows(results),
     results,
   };
@@ -446,7 +443,7 @@ function parseCliArgs(argv) {
   let archivePath = '';
   let sha256 = '';
   let outPath = '';
-  let offline = false;
+  let offline = false, realUpgrades = false, scale = false;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -458,6 +455,10 @@ function parseCliArgs(argv) {
       sha256 = argv[++i] ?? '';
     } else if (arg === '--out') {
       outPath = argv[++i] ?? '';
+    } else if (arg === '--real-upgrades') {
+      realUpgrades = true;
+    } else if (arg === '--scale') {
+      scale = true;
     } else if (arg === '--offline') {
       offline = true;
     } else if (arg === '-h' || arg === '--help') {
@@ -466,7 +467,7 @@ function parseCliArgs(argv) {
       throw new Error(`Unknown argument: ${arg}`);
     }
   }
-  return { help: false, fixtureRoot, archivePath, sha256, outPath, offline };
+  return { help: false, fixtureRoot, archivePath, sha256, outPath, offline, realUpgrades, scale };
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
@@ -475,7 +476,7 @@ if (isMain) {
     const parsed = parseCliArgs(process.argv.slice(2));
     if (parsed.help) {
       process.stdout.write(
-        'Usage: node scripts/qualify.mjs --fixture <disposable-root> [--archive <path> --sha256 <hex>] [--offline] [--out <file>]\n',
+        'Usage: node scripts/qualify.mjs --fixture <disposable-root> [--archive <path> --sha256 <hex>] [--offline] [--real-upgrades] [--scale] [--out <file>]\n',
       );
       return;
     }
@@ -484,6 +485,8 @@ if (isMain) {
       archivePath: parsed.archivePath || undefined,
       sha256: parsed.sha256 || undefined,
       offline: parsed.offline,
+      realUpgrades: parsed.realUpgrades,
+      scale: parsed.scale,
     });
     const text = `${JSON.stringify(report, null, 2)}\n`;
     if (parsed.outPath) {

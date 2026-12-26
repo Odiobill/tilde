@@ -43,6 +43,11 @@ describe('qualification harness (M5.6)', () => {
       const unintendedRequests = report.metrics.unintendedRequests;
 
       assert.equal(results.find((r) => r.id === 'no-phone').outcome, 'unrun');
+      assert.equal(results.find(r => r.id === 'upgrade-v0.2.1')?.outcome, 'unrun');
+      assert.equal(results.find(r => r.id === 'upgrade-v0.2.0')?.outcome, 'unrun');
+      assert.equal(results.find(r => r.id === 'scale-latency-baseline')?.outcome, 'unrun');
+      assert.equal(report.metrics.expectedProviderCalls, 1);
+      assert.equal(report.metrics.observedProviderCalls, 1);
       assert.equal(duplicateEffects, 0);
       assert.equal(unintendedRequests, 0);
       assert.equal(redacted.includes(secret), false);

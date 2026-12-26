@@ -30,7 +30,7 @@ const SYNTHETIC_PROVIDER_ID = 'synthetic-legacy';
 const SYNTHETIC_MODEL_ID = 'synthetic-legacy-model';
 const SYNTHETIC_OWNER_PASSPHRASE = 'Synthetic-Fixture-Passphrase-021!';
 
-const SAMPLE_PROFILE = {
+export const SAMPLE_PROFILE = {
   hostname: 'tilde-fixture-host',
   distro: { id: 'debian', name: 'Debian GNU/Linux', version: '12', prettyName: 'Debian GNU/Linux 12' },
   kernel: '6.12.0-fixture',
@@ -63,12 +63,13 @@ export function buildFixtureEnv(root) {
   };
 }
 
-function buildSyntheticModels() {
+export function buildSyntheticModels(onRequest = () => {}) {
   const faux = fauxProvider({
     provider: SYNTHETIC_PROVIDER_ID,
     models: [{ id: SYNTHETIC_MODEL_ID, name: 'Synthetic Legacy Model' }],
   });
   const responder = async (ctx) => {
+    onRequest();
     faux.appendResponses([responder]);
     const last = ctx.messages[ctx.messages.length - 1];
     const prompt =
@@ -83,7 +84,7 @@ function buildSyntheticModels() {
   return models;
 }
 
-function waitForRunCompleted(engine, conversationId, timeoutMs = 10_000) {
+export function waitForRunCompleted(engine, conversationId, timeoutMs = 10_000) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       unsub();

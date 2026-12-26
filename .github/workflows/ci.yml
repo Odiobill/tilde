@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node-version: [22, 24]
+        node-version: ['22.19.0', 22, 24]
     steps:
       - uses: actions/checkout@v4
 
@@ -72,6 +72,29 @@ jobs:
             tilde daemon stop
           EOF
 
+  qualify-upgrades:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+      - name: Rehearse published upgrades and compare large histories
+        run: |
+          fixture=$(mktemp -d)
+          touch "$fixture/.tilde-fixture"
+          node scripts/package-release.mjs --output "$fixture/dist" --json
+          archive=$(find "$fixture/dist" -name 'tilde-*.tar.gz' -type f)
+          digest=$(cut -d' ' -f1 "$fixture/dist/SHA256SUMS")
+          node scripts/qualify.mjs --fixture "$fixture" --archive "$archive" --sha256 "$digest" \
+            --real-upgrades --scale --out "$fixture/results.json"
+
   qualify-browser:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -117,11 +140,21 @@ jobs:
           useradd -m -s /bin/sh tilde-cron
           cp -a . /home/tilde-cron/tilde
           chown -R tilde-cron:tilde-cron /home/tilde-cron/tilde
+          id -u tilde-cron > /run/tilde-ci-cron-uid
+          chmod 0444 /run/tilde-ci-cron-uid
+          /usr/sbin/cron
           sudo -u tilde-cron -H sh -eu <<'EOF'
             cd /home/tilde-cron/tilde
-            npm ci --ignore-scripts
-            npm run build
-            mkdir -p /tmp/tilde-qualify-cron
-            touch /tmp/tilde-qualify-cron/.tilde-fixture
-            TILDE_ALLOW_ISOLATED_CRON=1 node scripts/qualify-cron.mjs --fixture /tmp/tilde-qualify-cron
+            fixture=/tmp/tilde-qualify-cron
+            mkdir -m 0700 "$fixture"
+            touch "$fixture/.tilde-fixture"
+            sh scripts/install.sh --no-systemd --system-node --prefix "$fixture/install"
+            # Seed the new container account separately from the measured editor transaction.
+            if LC_ALL=C crontab -l > "$fixture/check" 2>&1; then exit 1; fi
+            grep -Fxq 'no crontab for tilde-cron' "$fixture/check"
+            printf '%s\n' 'MAILTO=""' '15 3 * * * /bin/true' > "$fixture/baseline"
+            crontab "$fixture/baseline"
+            TILDE_ALLOW_ISOLATED_CRON=1 node scripts/qualify-cron.mjs --fixture "$fixture"
+            crontab -l > "$fixture/after"
+            cmp "$fixture/baseline" "$fixture/after"
           EOF

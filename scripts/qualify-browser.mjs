@@ -7,11 +7,15 @@
  * Never imports Playwright from repo `node_modules`. Reports truthful `unrun` when external
  * browser tooling is unavailable.
  */
+import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
-import net from 'node:net';
+import { createModels, fauxProvider } from '@earendil-works/pi-ai';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createFrameDecoder, encodeFrame, resolveRuntimePaths } from '../packages/protocol/dist/index.js';
+import { connectDaemon, resolveRuntimePaths } from '../packages/protocol/dist/index.js';
+import { createAuthManager, createConfigStore, createTildeEngine } from '../packages/core/dist/index.js';
+import { createMemoryStore } from '../packages/linux/dist/index.js';
+import { createDaemonServer } from '../apps/daemon/dist/index.js';
 import { createWebBridgeServer } from '../apps/web/dist/server/index.js';
 import { assertDisposableFixtureRoot, redactEvidence } from './qualify.mjs';
 import { buildFixtureEnv } from './upgrade-fixture.mjs';
@@ -38,61 +42,123 @@ async function loadExternalPlaywright(toolsDir) {
   return undefined;
 }
 
-async function startDisposableDaemon(socketPath, version) {
-  await fs.mkdir(path.dirname(socketPath), { recursive: true, mode: 0o700 });
-  const server = net.createServer((socket) => {
-    const decode = createFrameDecoder(
-      (msg) => {
-        if (!msg || typeof msg !== 'object') return;
-        const req = msg;
-        if (req.id === undefined || typeof req.method !== 'string') return;
-        let result = { ok: true };
-        switch (req.method) {
-          case 'health':
-            result = { ok: true, pid: process.pid, version, epoch: 'qualify-1', capabilities: ['workspace.v12'] };
-            break;
-          case 'config.get':
-            result = { defaultProvider: 'local', defaultModel: 'synthetic-test' };
-            break;
-          case 'conversations.list':
-            result = [];
-            break;
-          case 'conversations.page':
-            result = { items: [], snapshotRevision: 'snap:1', indexing: false };
-            break;
-          case 'tasks.list':
-            result = [];
-            break;
-          case 'tasks.page':
-            result = { items: [], snapshotRevision: 'snap:1' };
-            break;
-          case 'auth.listProviders':
-            result = [];
-            break;
-          case 'memory.get':
-            result = { content: '# Notes\n', revision: 'mem:1', byteLength: 8 };
-            break;
-          case 'skills.list':
-            result = { items: [], roots: [], catalogTruncated: false };
-            break;
-          case 'schedules.list':
-            result = { hostZone: 'UTC', items: [] };
-            break;
-          default:
-            result = { ok: true };
-        }
-        socket.write(encodeFrame({ jsonrpc: '2.0', id: req.id, result }));
-      },
-      () => {},
-    );
-    socket.on('data', (chunk) => decode(chunk));
+async function startDisposableDaemon(paths, env) {
+  const config = createConfigStore(paths);
+  const provider = 'browser-fixture';
+  const model = 'local';
+  await config.update({
+    defaultProvider: provider, defaultModel: model,
+    customProviders: [{
+      id: provider, name: 'Browser fixture', baseUrl: 'http://127.0.0.1:1/v1',
+      keyless: true, models: [model],
+    }],
   });
-  await new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(socketPath, () => resolve());
+  const auth = createAuthManager({ paths, config, env });
+  const memory = createMemoryStore(paths.memoryPath);
+  const models = createModels();
+  models.setProvider(fauxProvider({ provider, models: [{ id: model, name: 'Local' }] }).provider);
+  const engine = await createTildeEngine({
+    paths, config, auth, memory, modelsFactory: async () => models,
+    profile: {
+      hostname: 'fixture', distro: { id: 'linux', name: 'Linux', version: '1', prettyName: 'Linux' },
+      kernel: 'linux', arch: process.arch, initSystem: 'container', packageManagers: [],
+      session: { sessionType: 'headless', desktop: '' }, shell: '/bin/sh',
+      cpuModel: 'test', memoryGb: 1, collectedAt: new Date().toISOString(),
+    },
   });
+  const server = createDaemonServer({ paths, engine, config, auth, memory });
+  const close = async () => {
+    await server.stop();
+    await engine.close();
+  };
+  try {
+    await engine.start();
+    await server.start();
+    return { close };
+  } catch (err) {
+    await close();
+    throw err;
+  }
+}
+
+async function checkWorkspace(page, bridge, peer, connection) {
+  page.setDefaultTimeout(10_000);
+  const errors = [];
+  page.on('pageerror', (err) => errors.push(err.message));
+  const { id } = await peer.call('conversations.create', { title: 'Qualification chat' });
+  assert.ok(id, 'The daemon must create a durable chat');
+  const { revision: contextRevision } = await peer.call('context.get', { conversationId: id });
+  const initial = await peer.call('drafts.get', { conversationId: id });
+  const save = (expectedRevision, text) => peer.call('drafts.save', {
+    conversationId: id, contextRevision, expectedRevision, text,
+  });
+  const draft = await save(initial.revision, 'Shared starting draft');
+  const url = new URL(bridge.url);
+  url.searchParams.set('conversation', id);
+  await page.goto(url.href, { waitUntil: 'networkidle' });
+  const composer = page.locator('.composer-input');
+  await composer.waitFor({ state: 'visible' });
+  const waitDraft = (text) => page.waitForFunction(
+    (expected) => document.querySelector('.composer-input')?.value === expected, text,
+  );
+  await waitDraft(draft.text);
+  const viewport = await page.evaluate(() => ({
+    width: innerWidth, height: innerHeight, contentWidth: document.documentElement.scrollWidth,
+  }));
+  assert.deepEqual(viewport, { width: 390, height: 844, contentWidth: 390 });
+
+  const palettes = [];
+  for (const [scheme, background, ink] of [
+    ['dark', 'rgb(25, 23, 21)', 'rgb(239, 233, 225)'],
+    ['light', 'rgb(248, 245, 239)', 'rgb(34, 31, 28)'],
+  ]) {
+    await page.emulateMedia({ colorScheme: scheme, reducedMotion: 'reduce' });
+    await page.waitForFunction(({ background, ink }) => {
+      const style = getComputedStyle(document.body);
+      return style.backgroundColor === background && style.color === ink;
+    }, { background, ink });
+    palettes.push(scheme);
+  }
+  const transition = () => page.locator('.composer').evaluate((node) =>
+    Number.parseFloat(getComputedStyle(node).transitionDuration));
+  const reducedSeconds = await transition();
+  assert.ok(reducedSeconds < 0.001, 'Reduced motion must suppress composer transitions');
+  await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'no-preference' });
+  const normalSeconds = await transition();
+  assert.ok(normalSeconds > reducedSeconds, 'Normal motion must restore transitions');
+
+  const open = page.getByRole('button', { name: 'Open settings' });
+  await open.focus();
+  await page.keyboard.press('Enter');
+  await page.locator('.settings-header button:focus').waitFor();
+  await page.keyboard.press('Escape');
+  await page.locator('.topbar-settings-toggle:focus').waitFor();
+
+  // Drop the real daemon socket while the second client is still able to edit.
+  const priorConnections = connection.count;
+  connection.drop();
+  try {
+    await page.locator('.connection-banner').waitFor();
+    await composer.fill('My offline draft');
+    await save(draft.revision, 'Remote edit');
+  } finally {
+    connection.resume();
+  }
+  await page.locator('.connection-banner').waitFor({ state: 'hidden' });
+  const conflict = page.getByRole('alert', { name: 'Draft conflict' });
+  await conflict.waitFor();
+  assert.ok(connection.count > priorConnections, 'No new daemon connection');
+  assert.deepEqual(await conflict.locator('.draft-conflict-text').allTextContents(), [
+    'My offline draft', 'Remote edit',
+  ]);
+  assert.equal((await peer.call('drafts.get', { conversationId: id })).draft.text, 'Remote edit');
+  await conflict.getByRole('button', { name: 'Use saved' }).click();
+  await waitDraft('Remote edit');
+  await conflict.waitFor({ state: 'hidden' });
+  assert.deepEqual(errors, []);
   return {
-    close: () => new Promise((resolve) => server.close(() => resolve())),
+    viewport, palettes, reducedSeconds, normalSeconds,
+    focusRestored: true, reconnects: connection.count - priorConnections, draftConflictResolved: true,
   };
 }
 
@@ -107,12 +173,12 @@ export async function runBrowserQualification(options) {
     {
       id: 'browser-chromium-themes-a11y',
       browser: 'chromium',
-      label: 'Chromium dark/light themes, keyboard focus, reduced motion, narrow portrait, reconnect',
+      label: 'Chromium dark/light themes, keyboard focus, reduced motion, narrow portrait, reconnect and draft conflict',
     },
     {
       id: 'browser-webkit-themes-a11y',
       browser: 'webkit',
-      label: 'WebKit dark/light themes, keyboard focus, reduced motion, narrow portrait, reconnect',
+      label: 'WebKit dark/light themes, keyboard focus, reduced motion, narrow portrait, reconnect and draft conflict',
     },
   ];
 
@@ -135,11 +201,32 @@ export async function runBrowserQualification(options) {
     });
   }
 
-  const runRoot = path.join(fixtureRoot, 'browser-run');
-  await fs.mkdir(runRoot, { recursive: true, mode: 0o700 });
-  const paths = resolveRuntimePaths(buildFixtureEnv(runRoot));
-  const daemon = await startDisposableDaemon(paths.socketPath, version);
-  const bridge = createWebBridgeServer({ paths, port: 0, notifications: false });
+  const runRoot = await fs.mkdtemp(path.join(fixtureRoot, 'browser-'));
+  const env = buildFixtureEnv(runRoot);
+  const paths = resolveRuntimePaths(env);
+  const daemon = await startDisposableDaemon(paths, env);
+  const peer = await connectDaemon(paths.socketPath);
+  const clients = new Set();
+  let disconnected = false;
+  const connection = {
+    count: 0,
+    drop() {
+      disconnected = true;
+      for (const client of clients) client.close();
+    },
+    resume() { disconnected = false; },
+  };
+  const bridge = createWebBridgeServer({
+    paths, port: 0, notifications: false,
+    connectDaemonFn: async (socketPath) => {
+      if (disconnected) throw new Error('Simulated daemon outage');
+      const client = await connectDaemon(socketPath);
+      connection.count++;
+      clients.add(client);
+      client.onClose(() => clients.delete(client));
+      return client;
+    },
+  });
   const results = [];
 
   try {
@@ -167,40 +254,16 @@ export async function runBrowserQualification(options) {
           reducedMotion: 'reduce',
         });
         const page = await context.newPage();
-        const consoleErrors = [];
-        page.on('pageerror', (e) => consoleErrors.push(e.message));
-        await page.goto(bridge.url, { waitUntil: 'networkidle' });
-        await page.waitForSelector('#app textarea, #app button', { timeout: 10_000 });
-        const title = await page.title();
-        const mountedChildren = await page.evaluate(() => document.getElementById('app')?.childElementCount ?? 0);
-        await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'reduce' });
-        await page.keyboard.press('Tab');
-        const activeTag = await page.evaluate(() => document.activeElement?.tagName ?? '');
-        // Verify offline/reconnect resilience without uncaught page errors
-        await context.setOffline(true);
-        await page.waitForTimeout(300);
-        await context.setOffline(false);
-        await page.waitForTimeout(500);
-        const stillMounted = await page.evaluate(() => (document.getElementById('app')?.childElementCount ?? 0) > 0);
+        const evidence = await checkWorkspace(page, bridge, peer, connection);
         await context.close();
-
-        const passed = consoleErrors.length === 0 && mountedChildren > 0 && stillMounted;
         results.push({
           id: s.id,
           scenario: s.label,
           platform,
           version,
-          evidence: {
-            title,
-            mountedChildren,
-            stillMountedAfterReconnect: stillMounted,
-            activeTag,
-            consoleErrors: consoleErrors.length,
-          },
-          outcome: passed ? 'pass' : 'fail',
-          reason: passed
-            ? `Verified ${s.browser} workspace mount, themes, reduced motion, narrow portrait, keyboard focus, and offline/reconnect`
-            : `Browser check failed (mounted=${mountedChildren}, reconnect=${stillMounted}, errors=${consoleErrors.join('; ')})`,
+          evidence,
+          outcome: 'pass',
+          reason: 'Verified colors, motion, portrait width, keyboard focus restoration and conflicting drafts after reconnect',
         });
       } catch (err) {
         results.push({
@@ -217,6 +280,7 @@ export async function runBrowserQualification(options) {
       }
     }
   } finally {
+    peer.close();
     await bridge.stop().catch(() => undefined);
     await daemon.close().catch(() => undefined);
   }
